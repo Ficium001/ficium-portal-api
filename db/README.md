@@ -164,7 +164,7 @@ where c.relkind in ('r','p') and not c.relispartition and a.attnum > 0
 
 ## Adding a table (Dec 2026)
 
-1. Copy `db/TEMPLATE_new_table.sql` to the next free `NNN_<what>.sql` and fill it in.
+1. Copy `db/templates/new_table.sql` to the next free `NNN_<what>.sql` and fill it in.
    It already has the house rules: uuid primary key, `institution_id` with
    `ON DELETE RESTRICT`, an index per foreign key, RLS enabled **and forced**, a
    tenant policy, the matching `GRANT`, a table comment, and the shared

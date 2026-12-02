@@ -1,6 +1,6 @@
 -- =============================================================================
 -- TEMPLATE — copy to db/NNN_<what_it_does>.sql (next free number) and edit.
--- Not a migration: migrate.py only applies files named NNN_*.sql.
+-- Not a migration: it lives in db/templates/, which migrate.py does not read.
 --
 -- Every rule below is checked in CI by scripts/schema_lint.py on a cell built
 -- from db/. Delete the comments you do not need; keep the header.
