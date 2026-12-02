@@ -162,6 +162,23 @@ where c.relkind in ('r','p') and not c.relispartition and a.attnum > 0
   and col_description(c.oid, a.attnum) is null;
 ```
 
+## Adding a table (Dec 2026)
+
+1. Copy `db/TEMPLATE_new_table.sql` to the next free `NNN_<what>.sql` and fill it in.
+   It already has the house rules: uuid primary key, `institution_id` with
+   `ON DELETE RESTRICT`, an index per foreign key, RLS enabled **and forced**, a
+   tenant policy, the matching `GRANT`, a table comment, and the shared
+   `public.set_updated_at()` trigger.
+2. A reference to a row in this database is a foreign key; anything else is a
+   plain uuid with a `COMMENT ON COLUMN` (see "References" above).
+3. Run it on a local cell: `migrate.py --cell local --apply --fresh`, then
+   `PORTAL_DB_DSN=... python scripts/schema_lint.py --warnings`.
+4. CI (`schema-baseline.yml`) builds a cell from every file in `db/` and runs the
+   same lint. Errors fail the PR: no primary key (E1), undeclared reference (E2),
+   unindexed foreign key (E3), RLS off (E4), policy without a GRANT (E5).
+5. Apply to live with `migrate.py --apply`, in the same change (see the incident
+   at the top of this file).
+
 ## Files
 
 | File | Purpose | Must run on Supabase? | Live as of Aug 3 2026? |

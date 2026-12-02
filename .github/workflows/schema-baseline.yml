@@ -125,6 +125,11 @@ jobs:
           PORTAL_DB_DSN="$SCRATCH_DSN" python scripts/migrate.py --apply
           PORTAL_DB_DSN="$SCRATCH_DSN" python scripts/migrate.py --check
 
+      - name: House rules for every table (scripts/schema_lint.py)
+        # On the cell built from every file in db/, so a new migration is checked before it
+        # reaches live: primary key, declared references, FK indexes, RLS, RLS + GRANT.
+        run: PORTAL_DB_DSN="$SCRATCH_DSN" python scripts/schema_lint.py --warnings
+
       - name: Commit the regenerated snapshot
         if: env.REGENERATE == 'true'
         env:
