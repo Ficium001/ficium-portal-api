@@ -20,6 +20,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.api_keys import generate_api_key
@@ -238,19 +239,29 @@ def delete_key(
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ):
-    """Delete a pending or revoked key entirely. Cannot delete active keys."""
+    """Delete a pending or revoked key entirely. Cannot delete active keys,
+    nor a key that booked loans or recorded credit decisions: that key is the
+    provenance of those records (db/077), so it stays, revoked."""
     iid = _get_institution_id(claims)
 
-    result = conn.execute(
-        text("""
-            DELETE FROM institution.api_key
-            WHERE id             = CAST(:kid AS uuid)
-              AND institution_id = CAST(:iid AS uuid)
-              AND (mc_status = 'pending_approval' OR revoked_at IS NOT NULL)
-            RETURNING id
-        """),
-        {"kid": key_id, "iid": iid},
-    ).fetchone()
+    try:
+        result = conn.execute(
+            text("""
+                DELETE FROM institution.api_key
+                WHERE id             = CAST(:kid AS uuid)
+                  AND institution_id = CAST(:iid AS uuid)
+                  AND (mc_status = 'pending_approval' OR revoked_at IS NOT NULL)
+                RETURNING id
+            """),
+            {"kid": key_id, "iid": iid},
+        ).fetchone()
+    except IntegrityError:
+        conn.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete: this key recorded bookings or credit decisions. "
+                   "It stays revoked so that history keeps its source.",
+        ) from None
 
     if result is None:
         raise HTTPException(
