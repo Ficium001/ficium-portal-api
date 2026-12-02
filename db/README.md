@@ -130,6 +130,38 @@ Still Supabase-shaped inside the snapshot, to retire over time:
   `http` extension is not installed on live, so the function cannot run.
   It is dead code; `045` only looked for `pg_net` calls.
 
+## References (Dec 2026, db/077)
+
+Every reference between two rows is one of two kinds, and you can tell which
+by looking at the schema alone:
+
+| Points at | How it is stored | Example |
+|---|---|---|
+| A row in **this** database | Declared `FOREIGN KEY`, `ON DELETE` written out, an index led by the column (`<table>_<col>_fk_idx`) | `loan_booking.institution_id -> institution.institution` |
+| Something **outside** this database | Plain `uuid`, no foreign key, and a `COMMENT ON COLUMN` saying what it is and why | identity subjects (`actor_id`, `committee_member.member_id`), borrower ids (`consumer_id`), `integration.*` contract ids |
+
+Delete rules: `institution_id` is always `RESTRICT` (a bank is offboarded by
+deleting its cell, never row by row); provenance and evidence (API key on a
+booking, rule version on an autobid decision, e-sign envelope) are
+`RESTRICT`; a row that only exists for its parent (an autobid claim) is
+`CASCADE`. Append-only ledgers and audit logs keep their subject as a plain
+uuid so they outlive it.
+
+A new `*_id uuid` column needs one of the two in the same migration. To list
+any that slipped through:
+
+```sql
+select n.nspname, c.relname, a.attname
+from pg_attribute a join pg_class c on c.oid = a.attrelid
+join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r','p') and not c.relispartition and a.attnum > 0
+  and not a.attisdropped and a.atttypid = 'uuid'::regtype and a.attname ~ '_id$'
+  and n.nspname not in ('pg_catalog','information_schema','auth','storage')
+  and not exists (select 1 from pg_constraint k where k.conrelid = c.oid
+                  and k.contype = 'f' and a.attnum = any(k.conkey))
+  and col_description(c.oid, a.attnum) is null;
+```
+
 ## Files
 
 | File | Purpose | Must run on Supabase? | Live as of Aug 3 2026? |
