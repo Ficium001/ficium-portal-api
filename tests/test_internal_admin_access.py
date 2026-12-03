@@ -29,14 +29,16 @@ NEW_INST = "66666666-6666-6666-6666-666666666666"
 class AccessConn(FakeConn):
     def __init__(
         self, status: str = "submitted", email_taken: bool = False, dup: bool = False,
+        taken: str | None = None,
     ) -> None:
         super().__init__()
-        self.email_taken, self.dup = email_taken, dup
+        self.email_taken, self.dup, self.taken = email_taken, dup, taken
         self.req = {
             "id": REQ, "reference": "AB12CD34EF", "institution_name": "ZZ Bank",
             "institution_type": "commercial_bank", "country": "MU", "reg_number": "C1234",
             "regulator": "Bank of Mauritius", "website": "https://zzbank.mu",
             "contact_name": "Ada Lovelace", "contact_email": "Ada@ZZBank.mu", "contact_phone": None,
+            "second_admin_name": "Grace Hopper", "second_admin_email": "grace@zzbank.mu",
             "status": status, "verified_at": datetime.now(UTC),
         }
 
@@ -51,7 +53,7 @@ class AccessConn(FakeConn):
             return _Res([SimpleNamespace(_mapping=row)])
         if "FROM auth_portal.auth_users WHERE lower(email)" in q:
             self.sql.append((q, p))
-            return _Res([(1,)] if self.email_taken else [])
+            return _Res([(1,)] if self.email_taken or p.get("e") == self.taken else [])
         if "FROM institution.institution WHERE lower(name)" in q:
             self.sql.append((q, p))
             return _Res([(1,)] if self.dup else [])
@@ -184,8 +186,8 @@ def test_provision_creates_unapproved_bank_unusable_login_and_primary_admin() ->
     assert r.status_code == 200, r.text
     assert conn.created() == [
         "INSERT INTO institution.institution",
-        "INSERT INTO auth_portal.auth_users",
-        "INSERT INTO institution.member",
+        "INSERT INTO auth_portal.auth_users", "INSERT INTO institution.member",   # first admin
+        "INSERT INTO auth_portal.auth_users", "INSERT INTO institution.member",   # second admin
     ]
     q_inst = next(q for q, _ in conn.nsql() if q.startswith("INSERT INTO institution.institution"))
     assert "'registered', 'not_submitted', false" in q_inst          # unapproved, onboarding starts
@@ -194,13 +196,18 @@ def test_provision_creates_unapproved_bank_unusable_login_and_primary_admin() ->
     assert login["iid"] == NEW_INST
     q_login = next(q for q, _ in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users"))
     assert "'institution_admin'" in q_login
-    member = next(q for q, _ in conn.nsql() if q.startswith("INSERT INTO institution.member"))
-    assert "'admin', true, true" in member                              # primary admin, active
+    members = [p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
+    assert [(m["email"], m["primary"]) for m in members] == [
+        ("ada@zzbank.mu", True), ("grace@zzbank.mu", False)]             # two active admins
+    logins = [p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users")]
+    assert all(lg["pw"] == "!invited-not-activated" for lg in logins)
     upd = next(p for q, p in conn.nsql() if q.startswith("UPDATE institution.access_request"))
     assert upd["by"] == CHECKER and upd["iid"] == NEW_INST and upd["contract"] == "MSA-2026-014"
     assert conn.actions() == ["institution.provisioned", "access_request.provisioned"]
     data = r.json()["data"]
     assert data["institution_id"] == NEW_INST and data["admin_email"] == "ada@zzbank.mu"
+    assert [a["email"] for a in data["admins"]] == ["ada@zzbank.mu", "grace@zzbank.mu"]
+    assert upd["a2email"] == "grace@zzbank.mu"                       # saved on the application
     assert "!invited" not in r.text  # the marker never leaves the API
 
 
@@ -228,9 +235,11 @@ def test_provision_replay_returns_the_same_result_and_creates_nothing_more() -> 
 # ── invite_admin: a first admin for an existing institution that has none ─────────
 
 class OrphanConn(FakeConn):
-    def __init__(self, has_admin: bool = False, email_taken: bool = False) -> None:
+    def __init__(
+        self, admins: int = 0, has_primary: bool = False, email_taken: bool = False,
+    ) -> None:
         super().__init__()
-        self.has_admin, self.email_taken = has_admin, email_taken
+        self.admins, self.has_primary, self.email_taken = admins, has_primary, email_taken
 
     def nsql(self) -> list[tuple[str, dict]]:
         return [(" ".join(q.split()), p) for q, p in self.sql]
@@ -240,9 +249,9 @@ class OrphanConn(FakeConn):
         if "FROM institution.institution WHERE id" in q:
             self.sql.append((q, p))
             return _Res([SimpleNamespace(id=uuid.UUID(NEW_INST), name="MCB")])
-        if "FROM institution.member WHERE institution_id" in q:
+        if "FROM institution.member m LEFT JOIN portal_admin.user_groups" in q:
             self.sql.append((q, p))
-            return _Res([(1,)] if self.has_admin else [])
+            return _Res([SimpleNamespace(n=self.admins, has_primary=self.has_primary)])
         if "FROM auth_portal.auth_users WHERE lower(email)" in q:
             self.sql.append((q, p))
             return _Res([(1,)] if self.email_taken else [])
@@ -283,9 +292,9 @@ def test_invite_admin_creates_an_unusable_primary_admin_only_for_an_orphan() -> 
 
 
 @pytest.mark.parametrize("kw,code", [
-    ({"has_admin": True}, "has_admin"), ({"email_taken": True}, "email_in_use"),
+    ({"admins": 2, "has_primary": True}, "has_admins"), ({"email_taken": True}, "email_in_use"),
 ])
-def test_invite_admin_refuses_a_bank_with_an_admin_or_a_used_email(kw: dict, code: str) -> None:
+def test_invite_admin_refuses_a_bank_with_two_admins_or_a_used_email(kw: dict, code: str) -> None:
     conn = OrphanConn(**kw)
     with chan(conn) as c:  # type: ignore[arg-type]
         r = call(c, "commands", invite())
@@ -299,3 +308,62 @@ def test_invite_admin_validates(over: dict) -> None:
     with chan(conn) as c:  # type: ignore[arg-type]
         r = call(c, "commands", invite(**over))
     assert r.status_code == 422 and _inserts(conn) == []
+
+
+# --- Two administrators per bank (db/082) ------------------------------------------------------
+
+def test_provision_lets_staff_correct_the_second_admin() -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(second_admin_name="Alan Turing",
+                                          second_admin_email=" Alan@ZZBank.mu "))
+    assert r.status_code == 200, r.text
+    members = [p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
+    assert members[1]["email"] == "alan@zzbank.mu" and members[1]["name"] == "Alan Turing"
+
+
+@pytest.mark.parametrize("over,code,status", [
+    ({"second_admin_email": "ADA@zzbank.mu"}, "same_admin", 422),
+    ({"second_admin_email": "nope"}, "invalid_field", 422),
+])
+def test_provision_needs_two_different_valid_admins(over: dict, code: str, status: int) -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(**over))
+    assert r.status_code == status and r.json()["error"] == code and conn.created() == []
+
+
+def test_provision_refuses_when_the_second_admin_email_is_taken() -> None:
+    conn = AccessConn(status="approved", taken="grace@zzbank.mu")
+    with chan(conn) as c:
+        r = call(c, "commands", provision())
+    assert r.status_code == 409 and r.json()["error"] == "email_in_use"
+    assert "grace@zzbank.mu" in r.json()["detail"] and conn.created() == []
+
+
+def test_provision_refuses_an_application_without_a_second_admin() -> None:
+    conn = AccessConn(status="approved")
+    conn.req["second_admin_name"] = conn.req["second_admin_email"] = None
+    with chan(conn) as c:
+        r = call(c, "commands", provision())
+    assert r.status_code == 422 and conn.created() == []
+
+
+@pytest.mark.parametrize("admins,has_primary,primary", [(0, False, True), (1, True, False)])
+def test_invite_admin_fills_a_bank_up_to_two(admins: int, has_primary: bool, primary: bool) -> None:
+    conn = OrphanConn(admins=admins, has_primary=has_primary)
+    with chan(conn) as c:  # type: ignore[arg-type]
+        r = call(c, "commands", invite())
+    assert r.status_code == 200, r.text
+    member = next(p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member"))
+    assert member["primary"] is primary and r.json()["data"]["primary"] is primary
+
+
+def test_staff_see_both_admins_and_a_domain_warning() -> None:
+    from app.api.internal_admin import _admin_domain_warning
+    ok = {"website": "https://www.zzbank.mu/", "contact_email": "a@zzbank.mu",
+          "second_admin_email": "b@mail.zzbank.mu"}
+    assert _admin_domain_warning(ok) is None
+    assert _admin_domain_warning({**ok, "second_admin_email": "b@gmail.com"}) == \
+        "Not on zzbank.mu: b@gmail.com"
+    assert _admin_domain_warning({**ok, "website": None}) is None
