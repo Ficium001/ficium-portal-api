@@ -399,7 +399,8 @@ def _q_products_list(conn: Session, args: dict, actor: str) -> list[dict]:
     return [dict(r._mapping) for r in rows]
 
 
-# Institution applications (db/060). Staff never see unconfirmed ones.
+# Institution applications (db/060, db/085). New ones arrive as 'submitted'; the few left
+# 'unverified' by the pre-085 flow are not shown.
 ACCESS_VISIBLE = ("submitted", "in_review", "info_requested", "approved", "rejected", "provisioned")
 ACCESS_FILTERS = {
     "open": ("submitted", "in_review", "info_requested", "approved"),
@@ -415,7 +416,7 @@ def _q_access_requests_list(conn: Session, args: dict, actor: str) -> list[dict]
     rows = conn.execute(text("""
         SELECT id AS request_id, reference, institution_name, institution_type, country,
                reg_number, regulator, website, contact_name, contact_email, contact_phone,
-               contact_role, second_admin_name, second_admin_email,
+               contact_role, second_admin_name, second_admin_email, provisioned_admins,
                message, status, verified_at, reviewed_by, reviewed_at, review_note,
                provisioned_by, provisioned_at, contract_reference, institution_id,
                created_at, updated_at
@@ -423,7 +424,7 @@ def _q_access_requests_list(conn: Session, args: dict, actor: str) -> list[dict]
          WHERE status = ANY(CAST(:st AS text[]))
          ORDER BY CASE status WHEN 'submitted' THEN 0 WHEN 'info_requested' THEN 1
                               WHEN 'in_review' THEN 2 WHEN 'approved' THEN 3 ELSE 4 END,
-                  verified_at DESC NULLS LAST
+                  coalesce(verified_at, created_at) DESC
          LIMIT 300
     """), {"st": list(ACCESS_FILTERS[which])}).fetchall()
     return [{**dict(r._mapping), "admin_domain_warning": _admin_domain_warning(dict(r._mapping))}
@@ -977,18 +978,10 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
     req = _access_request(conn, rid)
     if req["status"] != "approved":
         raise ChannelError(409, "not_approved", "Only an approved application can be provisioned.")
-    email = req["contact_email"].strip().lower()
-    # Two admins, because user changes are four-eyes (db/082). Staff may correct the second
-    # admin here; the change is part of this four-eyes request and is saved on the application.
-    a2_email = _valid_email(args.get("second_admin_email") or req.get("second_admin_email"),
-                            "second_admin_email")
-    a2_name = _valid_name(args.get("second_admin_name") or req.get("second_admin_name"),
-                          "second_admin_name")
-    if a2_email == email:
-        raise ChannelError(422, "same_admin", "The two administrators must be different people.")
-    for e in (email, a2_email):
-        if _email_in_use(conn, e):
-            raise ChannelError(409, "email_in_use", f"{e} already has a portal account.")
+    admins = _provision_admins(args, req)
+    for a in admins:
+        if _email_in_use(conn, a["email"]):
+            raise ChannelError(409, "email_in_use", f"{a['email']} already has a portal account.")
     if conn.execute(text("""
         SELECT 1 FROM institution.institution
          WHERE lower(name) = lower(:n)
@@ -1009,38 +1002,76 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
         RETURNING id
     """), {"name": req["institution_name"], "type": req["institution_type"],
            "country": req["country"], "reg": req["reg_number"], "regulator": req["regulator"],
-           "website": req["website"], "model": model, "email": email,
-           "cname": req["contact_name"], "phone": req["contact_phone"],
+           "website": req["website"], "model": model, "email": admins[0]["email"],
+           "cname": admins[0]["name"],
+           "phone": req["contact_phone"] if admins[0]["email"] == req["contact_email"].strip().lower()
+           else None,
            "meta": json.dumps({"access_request_id": rid, "access_reference": req["reference"],
                                "contract_reference": contract, "provisioned_by": ctx["checker"],
                                "requested_by": ctx["maker"]})}).fetchone()
     if inst is None:
         raise ChannelError(500, "provision_failed", "The institution could not be created.")
     iid = str(inst.id)
-    login_id = _create_bank_admin(conn, iid, email, req["contact_name"], primary=True)
-    login2_id = _create_bank_admin(conn, iid, a2_email, a2_name, primary=False)
+    created = [{**a, "login_id": _create_bank_admin(conn, iid, a["email"], a["name"], a["primary"])}
+               for a in admins]
+    # second_admin_* records the first created admin other than the contact (082 requires one
+    # on a provisioned application); provisioned_admins records all of them.
+    contact = req["contact_email"].strip().lower()
+    second = next(a for a in admins if a["email"] != contact)
     conn.execute(text("""
         UPDATE institution.access_request
            SET status = 'provisioned', provisioned_by = CAST(:by AS uuid), provisioned_at = now(),
                contract_reference = :contract, institution_id = CAST(:iid AS uuid),
                second_admin_name = :a2name, second_admin_email = :a2email,
+               provisioned_admins = CAST(:admins AS jsonb),
                updated_at = now()
          WHERE id = CAST(:id AS uuid)
     """), {"by": ctx["checker"], "contract": contract, "iid": iid, "id": rid,
-           "a2name": a2_name, "a2email": a2_email})
+           "a2name": second["name"], "a2email": second["email"], "admins": json.dumps(admins)})
 
+    emails = [a["email"] for a in admins]
     meta = {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reference": req["reference"],
-            "contract_reference": contract, "deployment_model": model, "admin_email": email,
-            "second_admin_email": a2_email}
+            "contract_reference": contract, "deployment_model": model, "admin_email": emails[0],
+            "admin_emails": emails}
     _audit(conn, ctx["checker"], "institution.provisioned", "institution", iid, iid,
            {**meta, "access_request_id": rid})
     _audit(conn, ctx["checker"], "access_request.provisioned", "access_request", rid, iid, meta)
     return {"institution_id": iid, "institution_name": req["institution_name"],
-            "admin_email": email, "admin_login_id": login_id,
-            "admins": [{"email": email, "login_id": login_id, "primary": True},
-                       {"email": a2_email, "login_id": login2_id, "primary": False}],
+            "admin_email": emails[0], "admin_login_id": created[0]["login_id"],
+            "admins": [{"email": c["email"], "name": c["name"], "login_id": c["login_id"],
+                        "primary": c["primary"]} for c in created],
             "reference": req["reference"],
             "deployment_model": model, "onboarding_stage": "registered"}
+
+
+MAX_PROVISION_ADMINS = 10
+
+
+def _provision_admins(args: dict, req: dict) -> list[dict]:
+    """The bank's administrators to create: args.admins [{name, email}] if staff gave the list
+    (first = primary), otherwise the application's two (staff may still correct the second via
+    second_admin_*). 2-10 different people: a bank needs two because user changes are
+    four-eyes (db/082). Non-admin users are added later by the bank's own admins."""
+    raw = args.get("admins")
+    if raw is None:
+        raw = [
+            {"name": req["contact_name"], "email": req["contact_email"]},
+            {"name": args.get("second_admin_name") or req.get("second_admin_name"),
+             "email": args.get("second_admin_email") or req.get("second_admin_email")},
+        ]
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_PROVISION_ADMINS:
+        raise ChannelError(422, "invalid_field",
+                           f"admins must list 2 to {MAX_PROVISION_ADMINS} administrators")
+    admins: list[dict] = []
+    for i, a in enumerate(raw):
+        if not isinstance(a, dict):
+            raise ChannelError(422, "invalid_field", f"admins[{i}] is not valid")
+        admins.append({"name": _valid_name(a.get("name"), f"admins[{i}].name"),
+                       "email": _valid_email(a.get("email"), f"admins[{i}].email"),
+                       "primary": i == 0})
+    if len({a["email"] for a in admins}) != len(admins):
+        raise ChannelError(422, "same_admin", "Each administrator must be a different person.")
+    return admins
 
 
 def _c_institution_invite_admin(conn: Session, args: dict, ctx: dict) -> dict:

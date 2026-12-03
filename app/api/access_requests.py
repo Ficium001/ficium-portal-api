@@ -2,19 +2,18 @@
 Institution applications: the ONLY public way a financial institution asks to join.
 
     POST /access-requests          submit (record only, 202, same answer every time)
-    POST /access-requests/verify   confirm with the emailed link
+    POST /access-requests/verify   confirm an emailed link (applications made before db/085)
 
 KJ (2026-11-13): the portal is restrictive, SaaS-like. Applying creates NO
-institution, NO login and NO member. It stores the application as 'unverified'
-and emails a single-use confirmation link (24 h) to the contact address. Only a
-confirmed application ('submitted') reaches Ficium staff on the admin site. After
-the contract is signed, two admins provision it (internal_admin institution.provision).
+institution, NO login and NO member. KJ (2026-12-03): the application goes
+straight to Ficium staff on the portal admin site as 'submitted' (db/085), with
+no email-confirmation step. Email ownership is still proven before anything is
+usable: after the contract, two Ficium admins provision the bank and every
+administrator must open their invitation to set a password.
 
-Abuse: 5 submissions/hour/IP, a honeypot field, the email round-trip (so staff
-never see unconfirmed spam), and one open application per email. The submit
-answer is identical whether the email is new, already applying or invalid, so the
-endpoint cannot be used to learn who has applied. The link token is stored only as
-a SHA-256 hash.
+Abuse: 5 submissions/hour, a honeypot field, and one open application per contact
+email. The submit answer is identical whether the email is new, already applying or
+invalid, so the endpoint cannot be used to learn who has applied.
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ import html
 import ipaddress
 import json
 import re
-import secrets
 import uuid
 from typing import Any
 
@@ -32,6 +30,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from ..core.config import settings
 from ..core.db import service_session
@@ -49,8 +48,7 @@ _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
 
 RECEIVED = {
     "status": "received",
-    "message": "If the details are valid, we have emailed a link to confirm your application. "
-               "It expires in 24 hours.",
+    "message": "Thank you. Your application is with the Ficium team, who will be in touch.",
 }
 
 
@@ -149,23 +147,6 @@ def _client_ip(request: Request) -> str | None:
         return None
 
 
-def _confirm_email(name: str, url: str) -> str:
-    n = html.escape(name)
-    u = html.escape(url, quote=True)
-    return f"""<!DOCTYPE html><html><body style="font-family:sans-serif;color:#0A0A1A;padding:32px 16px">
-<div style="max-width:480px;margin:0 auto">
-  <h2 style="margin:0 0 12px">Confirm your application to Ficium</h2>
-  <p style="color:#4a4a63;line-height:1.6">We received an application for <strong>{n}</strong> to join
-  the Ficium institution portal. Confirm it with the button below so our team can review it.
-  The link expires in 24 hours and works once.</p>
-  <p><a href="{u}" style="display:inline-block;background:#2A1FE6;color:#fff;padding:12px 24px;
-  border-radius:8px;text-decoration:none;font-weight:600">Confirm application</a></p>
-  <p style="color:#6B6B85;font-size:13px">Applying does not create an account. If the application
-  is accepted and a contract is signed, your administrator receives a separate invitation.</p>
-  <p style="color:#6B6B85;font-size:13px">Not you? Ignore this email; nothing happens.</p>
-</div></body></html>"""
-
-
 @router.post("", status_code=202)
 @limiter.limit("5/hour")
 async def submit(request: Request, response: Response, body: AccessRequestBody) -> dict[str, Any]:
@@ -174,81 +155,66 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
         return RECEIVED
 
     ip = _client_ip(request)
-    raw = secrets.token_urlsafe(32)
-    expires = settings.access_request_verify_ttl
-    send_to: str | None = None
-
-    with service_session() as conn:
-        open_row = conn.execute(
-            text("""
-                SELECT id, status, verify_expires_at < now() AS link_expired
-                  FROM institution.access_request
-                 WHERE lower(contact_email) = :e AND status = ANY(CAST(:open AS text[]))
-                 FOR UPDATE
-            """),
-            {"e": body.contact_email, "open": list(OPEN_STATUSES)},
-        ).fetchone()
-
-        if open_row is not None and open_row.status == "unverified" and not open_row.link_expired:
-            # Same person trying again before confirming: replace the link, keep one row.
-            conn.execute(
+    reference: str | None = None
+    try:
+        with service_session() as conn:
+            # One open application per contact email: a repeat is answered the same way and
+            # changes nothing (no enumeration, no duplicate work for staff).
+            if conn.execute(
                 text("""
-                    UPDATE institution.access_request
-                       SET verify_token_hash = :h,
-                           verify_expires_at = now() + make_interval(secs => :ttl),
-                           updated_at = now()
-                     WHERE id = :id
+                    SELECT 1 FROM institution.access_request
+                     WHERE lower(contact_email) = :e AND status = ANY(CAST(:open AS text[]))
                 """),
-                {"h": token_hash(raw), "ttl": expires, "id": open_row.id},
-            )
-            send_to = body.contact_email
-        elif open_row is not None and open_row.status != "unverified":
-            # Already confirmed and with staff: say nothing more (no enumeration, no spam).
-            pass
-        else:
-            if open_row is not None:   # an unconfirmed link that ran out
-                conn.execute(
-                    text("""UPDATE institution.access_request
-                               SET status = 'expired', verify_token_hash = NULL, updated_at = now()
-                             WHERE id = :id"""),
-                    {"id": open_row.id},
-                )
-            rid = str(uuid.uuid4())
-            conn.execute(
-                text("""
-                    INSERT INTO institution.access_request
-                      (id, institution_name, institution_type, country, reg_number, regulator,
-                       website, contact_name, contact_email, contact_phone, contact_role,
-                       second_admin_name, second_admin_email, message,
-                       verify_token_hash, verify_expires_at, submit_ip)
-                    VALUES
-                      (CAST(:id AS uuid), :name, :type, :country, :reg, :regulator,
-                       :website, :cname, :email, :phone, :role,
-                       :a2name, :a2email, :message,
-                       :h, now() + make_interval(secs => :ttl), CAST(:ip AS inet))
-                """),
-                {"id": rid, "name": body.institution_name, "type": body.institution_type,
-                 "country": body.country, "reg": _opt(body.reg_number),
-                 "regulator": _opt(body.regulator), "website": body.website,
-                 "cname": body.contact_name, "email": body.contact_email,
-                 "phone": _opt(body.contact_phone), "role": _opt(body.contact_role),
-                 "a2name": body.second_admin_name, "a2email": body.second_admin_email,
-                 "message": _opt(body.message), "h": token_hash(raw), "ttl": expires, "ip": ip},
-            )
-            _audit(conn, "access_request.received", rid,
-                   {"institution_name": body.institution_name, "type": body.institution_type}, ip)
-            send_to = body.contact_email
+                {"e": body.contact_email, "open": list(OPEN_STATUSES)},
+            ).fetchone() is None:
+                rid = str(uuid.uuid4())
+                row = conn.execute(
+                    text("""
+                        INSERT INTO institution.access_request
+                          (id, institution_name, institution_type, country, reg_number, regulator,
+                           website, contact_name, contact_email, contact_phone, contact_role,
+                           second_admin_name, second_admin_email, message, status, submit_ip)
+                        VALUES
+                          (CAST(:id AS uuid), :name, :type, :country, :reg, :regulator,
+                           :website, :cname, :email, :phone, :role,
+                           :a2name, :a2email, :message, 'submitted', CAST(:ip AS inet))
+                        RETURNING reference
+                    """),
+                    {"id": rid, "name": body.institution_name, "type": body.institution_type,
+                     "country": body.country, "reg": _opt(body.reg_number),
+                     "regulator": _opt(body.regulator), "website": body.website,
+                     "cname": body.contact_name, "email": body.contact_email,
+                     "phone": _opt(body.contact_phone), "role": _opt(body.contact_role),
+                     "a2name": body.second_admin_name, "a2email": body.second_admin_email,
+                     "message": _opt(body.message), "ip": ip},
+                ).fetchone()
+                reference = row.reference if row is not None else None
+                _audit(conn, "access_request.submitted", rid,
+                       {"institution_name": body.institution_name, "type": body.institution_type,
+                        "reference": reference}, ip)
+    except IntegrityError:
+        # The same email applied at the same moment: the other request stored it.
+        log.info("access_request_concurrent_duplicate")
+        return RECEIVED
 
-    if send_to:
-        base = (settings.public_site_url or settings.portal_public_url).rstrip("/")
-        url = f"{base}/request-access/verify?token={raw}"
-        try:
-            await send_email(send_to, "Confirm your application to Ficium",
-                             _confirm_email(body.institution_name, url))
-        except EmailNotSent:
-            # Same answer either way; the applicant can submit again to get a new link.
-            log.error("access_request_confirm_email_failed")
+    if reference is not None:
+        await _notify_staff(reference, body.institution_name)
     return RECEIVED
+
+
+async def _notify_staff(reference: str, institution_name: str) -> None:
+    """Best effort: the application is already stored and visible on the admin site."""
+    if not settings.access_request_notify_email:
+        return
+    try:
+        await send_email(
+            settings.access_request_notify_email,
+            f"New institution application {reference}",
+            f"<p>{html.escape(institution_name)} applied (reference {html.escape(reference)}). "
+            f"Review it on the portal admin site.</p>",
+        )
+    except EmailNotSent:
+        log.error("access_request_notify_failed", reference=reference)
 
 
 class VerifyBody(BaseModel):
@@ -278,16 +244,7 @@ async def verify(request: Request, response: Response, body: VerifyBody) -> dict
         _audit(conn, "access_request.submitted", str(row.id), {"reference": row.reference},
                _client_ip(request))
 
-    if settings.access_request_notify_email:
-        try:
-            await send_email(
-                settings.access_request_notify_email,
-                f"New institution application {row.reference}",
-                f"<p>{html.escape(row.institution_name)} confirmed an application "
-                f"(reference {html.escape(row.reference)}). Review it on the portal admin site.</p>",
-            )
-        except EmailNotSent:
-            log.error("access_request_notify_failed", reference=row.reference)
+    await _notify_staff(row.reference, row.institution_name)
 
     return {"status": "submitted", "reference": row.reference,
             "institution_name": row.institution_name}

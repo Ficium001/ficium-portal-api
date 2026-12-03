@@ -7,6 +7,7 @@ login cannot sign in until the invitee sets a password from ficium-auth's link.
 
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -367,3 +368,61 @@ def test_staff_see_both_admins_and_a_domain_warning() -> None:
     assert _admin_domain_warning({**ok, "second_admin_email": "b@gmail.com"}) == \
         "Not on zzbank.mu: b@gmail.com"
     assert _admin_domain_warning({**ok, "website": None}) is None
+
+
+# --- Staff choose the administrators when provisioning (db/085) -------------------------------
+
+THREE = [{"name": "Ada Lovelace", "email": "ada@zzbank.mu"},
+         {"name": "Alan Turing", "email": " Alan@ZZBank.mu "},
+         {"name": "Grace Hopper", "email": "grace@zzbank.mu"}]
+
+
+def test_provision_creates_every_listed_admin_first_is_primary() -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(admins=THREE))
+    assert r.status_code == 200, r.text
+    members = [p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
+    assert [(m["email"], m["primary"]) for m in members] == [
+        ("ada@zzbank.mu", True), ("alan@zzbank.mu", False), ("grace@zzbank.mu", False)]
+    logins = [p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users")]
+    assert len(logins) == 3 and all(p["pw"] == "!invited-not-activated" for p in logins)
+    out = r.json()["data"]
+    assert [a["email"] for a in out["admins"]] == [
+        "ada@zzbank.mu", "alan@zzbank.mu", "grace@zzbank.mu"]
+    upd = next(p for q, p in conn.nsql() if q.startswith("UPDATE institution.access_request"))
+    assert [a["email"] for a in json.loads(upd["admins"])] == [m["email"] for m in members]
+    assert upd["a2email"] == "alan@zzbank.mu"     # first admin other than the contact
+
+
+def test_staff_may_replace_the_applicants_admins() -> None:
+    conn = AccessConn(status="approved")
+    people = [{"name": "Linus Torvalds", "email": "linus@zzbank.mu"},
+              {"name": "Ken Thompson", "email": "ken@zzbank.mu"}]
+    with chan(conn) as c:
+        r = call(c, "commands", provision(admins=people))
+    assert r.status_code == 200, r.text
+    members = [p["email"] for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
+    assert members == ["linus@zzbank.mu", "ken@zzbank.mu"]
+
+
+@pytest.mark.parametrize("admins,code", [
+    ([THREE[0]], "invalid_field"),                                   # one admin is never enough
+    ([THREE[0], {**THREE[1], "email": "ADA@zzbank.mu"}], "same_admin"),
+    ([THREE[0], {"name": "x", "email": "x@zzbank.mu"}], "invalid_field"),
+    ([THREE[0], {"name": "Bob Smith", "email": "nope"}], "invalid_field"),
+    ([{"name": f"Person {i}", "email": f"p{i}@zzbank.mu"} for i in range(11)], "invalid_field"),
+    ("ada@zzbank.mu", "invalid_field"),
+])
+def test_provision_admins_list_is_validated(admins: Any, code: str) -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(admins=admins))
+    assert r.status_code == 422 and r.json()["error"] == code and conn.created() == []
+
+
+def test_provision_refuses_when_any_listed_admin_email_is_taken() -> None:
+    conn = AccessConn(status="approved", taken="grace@zzbank.mu")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(admins=THREE))
+    assert r.status_code == 409 and r.json()["error"] == "email_in_use" and conn.created() == []
