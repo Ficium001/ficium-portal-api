@@ -72,10 +72,10 @@ class AccessRequestBody(BaseModel):
     contact_email:    str = Field(max_length=254)
     contact_phone:    str | None = Field(default=None, max_length=40)
     contact_role:     str | None = Field(default=None, max_length=100)
-    # Second administrator: user changes are four-eyes, so a bank needs two admins from day one
-    # (one cannot approve their own request). db/082.
-    second_admin_name:  str = Field(min_length=2, max_length=200)
-    second_admin_email: str = Field(max_length=254)
+    # Optional since 2026-12-03: Ficium staff name the bank's administrators (2 or more) when
+    # they create the bank (institution.provision, db/085). Still accepted if a caller sends it.
+    second_admin_name:  str | None = Field(default=None, max_length=200)
+    second_admin_email: str | None = Field(default=None, max_length=254)
     message:          str | None = Field(default=None, max_length=2000)
     # Honeypot: hidden in the form. People leave it empty; form-filling bots don't.
     company_fax:      str | None = Field(default=None, max_length=200)
@@ -87,12 +87,31 @@ class AccessRequestBody(BaseModel):
             raise ValueError(f"institution_type must be one of {sorted(INSTITUTION_TYPES)}")
         return v
 
-    @field_validator("contact_email", "second_admin_email")
+    @field_validator("contact_email")
     @classmethod
     def _email(cls, v: str) -> str:
         v = v.strip().lower()
         if not _EMAIL.match(v):
             raise ValueError("Enter a valid email address")
+        return v
+
+    @field_validator("second_admin_email")
+    @classmethod
+    def _second_email(cls, v: str | None) -> str | None:
+        v = _opt(v)
+        if v is None:
+            return None
+        v = v.lower()
+        if not _EMAIL.match(v):
+            raise ValueError("Enter a valid email address")
+        return v
+
+    @field_validator("second_admin_name")
+    @classmethod
+    def _second_name(cls, v: str | None) -> str | None:
+        v = _opt(v)
+        if v is not None and len(v) < 2:
+            raise ValueError("Too short")
         return v
 
     @field_validator("country")
@@ -110,11 +129,13 @@ class AccessRequestBody(BaseModel):
 
     @model_validator(mode="after")
     def _two_people(self) -> AccessRequestBody:
-        if self.second_admin_email == self.contact_email:
+        if (self.second_admin_name is None) != (self.second_admin_email is None):
+            raise ValueError("Give the second administrator's name and email, or neither")
+        if self.second_admin_email is not None and self.second_admin_email == self.contact_email:
             raise ValueError("The second administrator must be a different person with their own email")
         return self
 
-    @field_validator("institution_name", "contact_name", "second_admin_name")
+    @field_validator("institution_name", "contact_name")
     @classmethod
     def _trim(cls, v: str) -> str:
         v = v.strip()
