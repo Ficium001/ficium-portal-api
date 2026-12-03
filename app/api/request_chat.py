@@ -32,6 +32,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from ..core.db import service_session
+from ..core.live import require_live
 from ..deps import current_claims
 
 router = APIRouter(prefix="/marketplace/requests", tags=["marketplace"])
@@ -104,7 +105,7 @@ async def list_messages(request_id: UUID, claims: dict = Depends(current_claims)
     return {"messages": [_mask(r) for r in rows], **state}
 
 
-@router.post("/{request_id}/messages", status_code=201)
+@router.post("/{request_id}/messages", status_code=201, dependencies=[Depends(require_live)])
 async def send_message(
     request_id: UUID,
     body: dict = Body(...),

@@ -38,6 +38,7 @@ from ...core.booking import (
 )
 from ...core.credit_decision import CreditDecisionInput, has_decision_permission, record_decision
 from ...core.db import service_session as _svc
+from ...core.live import require_live_api
 from ...core.ratelimit import limiter
 from ...core.webhooks import dispatch_event
 from ...deps import api_or_jwt_claims, require_scope
@@ -57,7 +58,7 @@ def _institution_id_from_claims(claims: dict[str, Any]) -> str:
 # GET /v1/requests — Browse marketplace requests eligible for this institution
 # ---------------------------------------------------------------------------
 
-@router.get("/requests", dependencies=[Depends(require_scope("marketplace:read"))])
+@router.get("/requests", dependencies=[Depends(require_scope("marketplace:read")), Depends(require_live_api)])
 def list_requests(
     claims: dict[str, Any] = Depends(api_or_jwt_claims),
     product_type: str | None = Query(default=None, max_length=40),
@@ -189,7 +190,8 @@ class BidSubmitRequest(BaseModel):
     fee_structure: dict | None = None
 
 
-@router.post("/bids", status_code=201, dependencies=[Depends(require_scope("bids:write"))])
+@router.post("/bids", status_code=201,
+             dependencies=[Depends(require_scope("bids:write")), Depends(require_live_api)])
 @limiter.limit("60/minute")  # tighter than global default — bid writes are the key abuse vector
 def submit_bid(
     request: Request,  # required by slowapi's per-route limiter
