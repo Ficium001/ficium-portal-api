@@ -35,6 +35,7 @@ concurrency:
 jobs:
   baseline:
     runs-on: ubuntu-latest
+    environment: ci   # Doppler github-ci syncs the DB secrets into this environment
     timeout-minutes: 20
     permissions:
       contents: write   # only to commit a regenerated snapshot to a schema-baseline/* PR branch
