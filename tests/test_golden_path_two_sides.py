@@ -42,7 +42,6 @@ from sqlalchemy import create_engine, text
 from tests.test_golden_path import (  # noqa: F401  (journey is a fixture)
     ACCEPT_KEY,
     B2I_KEY,
-    MCB,
     Journey,
     _person,
     _sqlalchemy_dsn,
@@ -126,9 +125,9 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
 
     if not j.sql(
         "SELECT can_bid FROM institution.compliance WHERE institution_id = CAST(:i AS uuid)",
-        {"i": MCB},
+        {"i": j.bank},
     )[0][0]:
-        j.say("0. MCB has no approved compliance documents: adding them for this run only")
+        j.say("0. The bank has no approved compliance documents: adding them for this run only")
         j.sql(
             """INSERT INTO institution.doc
                    (institution_id, doc_type_id, storage_path, file_name, mime_type,
@@ -138,7 +137,7 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
                    FROM institution.doc_type dt
                   WHERE dt.code = ANY (SELECT unnest(missing_docs) FROM institution.compliance
                                         WHERE institution_id = CAST(:i AS uuid))""",
-            {"i": MCB},
+            {"i": j.bank},
         )
 
     # 1 ── A borrower in the App DB creates a request ────────────────────────────
@@ -217,7 +216,7 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
         j.sql(
             """SELECT id FROM marketplace.bid
                 WHERE request_id = CAST(:r AS uuid) AND institution_id = CAST(:i AS uuid)""",
-            {"r": request_id, "i": MCB},
+            {"r": request_id, "i": j.bank},
         )[0][0]
     )
 
@@ -258,11 +257,11 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
         "accept",
     )
     fc.validate_acceptance_response(first)
-    assert first["institution"]["institution_id"] == MCB
+    assert first["institution"]["institution_id"] == j.bank
     pipeline_id = first["pipeline_id"]
     app.sql(
         "SELECT integration_complete_acceptance(:ref, 'accepted', CAST(:i AS uuid))",
-        {"ref": prep["consent_ref"], "i": MCB},
+        {"ref": prep["consent_ref"], "i": j.bank},
     )
     state = app.sql(
         """SELECT status::text, accepted_bid_id::text FROM public.requests
@@ -280,7 +279,7 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
     assert NAME in json.dumps(rev), f"4: identity not revealed to the winner: {rev}"
 
     # 5 ── The bank works the deal ───────────────────────────────────────────────
-    j.say("5. MCB works every stage of the deal")
+    j.say("5. The bank works every stage of the deal")
     work_deal(j, pipeline_id, anon_id)
     ok(
         j.call(
