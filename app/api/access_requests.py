@@ -30,7 +30,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 from ..core.config import settings
@@ -74,6 +74,10 @@ class AccessRequestBody(BaseModel):
     contact_email:    str = Field(max_length=254)
     contact_phone:    str | None = Field(default=None, max_length=40)
     contact_role:     str | None = Field(default=None, max_length=100)
+    # Second administrator: user changes are four-eyes, so a bank needs two admins from day one
+    # (one cannot approve their own request). db/082.
+    second_admin_name:  str = Field(min_length=2, max_length=200)
+    second_admin_email: str = Field(max_length=254)
     message:          str | None = Field(default=None, max_length=2000)
     # Honeypot: hidden in the form. People leave it empty; form-filling bots don't.
     company_fax:      str | None = Field(default=None, max_length=200)
@@ -85,7 +89,7 @@ class AccessRequestBody(BaseModel):
             raise ValueError(f"institution_type must be one of {sorted(INSTITUTION_TYPES)}")
         return v
 
-    @field_validator("contact_email")
+    @field_validator("contact_email", "second_admin_email")
     @classmethod
     def _email(cls, v: str) -> str:
         v = v.strip().lower()
@@ -106,7 +110,13 @@ class AccessRequestBody(BaseModel):
             raise ValueError("Website must start with http:// or https://")
         return v
 
-    @field_validator("institution_name", "contact_name")
+    @model_validator(mode="after")
+    def _two_people(self) -> AccessRequestBody:
+        if self.second_admin_email == self.contact_email:
+            raise ValueError("The second administrator must be a different person with their own email")
+        return self
+
+    @field_validator("institution_name", "contact_name", "second_admin_name")
     @classmethod
     def _trim(cls, v: str) -> str:
         v = v.strip()
@@ -208,11 +218,13 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
                 text("""
                     INSERT INTO institution.access_request
                       (id, institution_name, institution_type, country, reg_number, regulator,
-                       website, contact_name, contact_email, contact_phone, contact_role, message,
+                       website, contact_name, contact_email, contact_phone, contact_role,
+                       second_admin_name, second_admin_email, message,
                        verify_token_hash, verify_expires_at, submit_ip)
                     VALUES
                       (CAST(:id AS uuid), :name, :type, :country, :reg, :regulator,
-                       :website, :cname, :email, :phone, :role, :message,
+                       :website, :cname, :email, :phone, :role,
+                       :a2name, :a2email, :message,
                        :h, now() + make_interval(secs => :ttl), CAST(:ip AS inet))
                 """),
                 {"id": rid, "name": body.institution_name, "type": body.institution_type,
@@ -220,6 +232,7 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
                  "regulator": _opt(body.regulator), "website": body.website,
                  "cname": body.contact_name, "email": body.contact_email,
                  "phone": _opt(body.contact_phone), "role": _opt(body.contact_role),
+                 "a2name": body.second_admin_name, "a2email": body.second_admin_email,
                  "message": _opt(body.message), "h": token_hash(raw), "ttl": expires, "ip": ip},
             )
             _audit(conn, "access_request.received", rid,

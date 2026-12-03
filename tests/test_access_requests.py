@@ -26,6 +26,7 @@ from app.main import app
 GOOD = {
     "institution_name": "ZZ Bank", "institution_type": "commercial_bank", "country": "mu",
     "contact_name": "Ada Lovelace", "contact_email": " Ada@ZZBank.mu ",
+    "second_admin_name": "Grace Hopper", "second_admin_email": "Grace@ZZBank.mu",
     "regulator": "Bank of Mauritius", "website": "https://zzbank.mu",
 }
 
@@ -134,6 +135,9 @@ def test_a_mail_failure_does_not_change_the_answer() -> None:
 
 @pytest.mark.parametrize("field,value", [
     ("contact_email", "not-an-email"),
+    ("second_admin_email", "not-an-email"),
+    ("second_admin_email", "ada@zzbank.mu"),      # same person as the first admin
+    ("second_admin_name", " "),
     ("institution_type", "casino"),
     ("website", "zzbank.mu"),
     ("institution_name", " "),
