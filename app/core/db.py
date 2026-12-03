@@ -134,13 +134,6 @@ def _session_or_raise() -> sessionmaker:
     return _SessionLocal
 
 
-# Undo what an earlier client of a pooled connection can leave behind (pg_dump sets
-# both for its session; Supabase's pooler does not reset them). Transaction-scoped.
-_RESET_POOLED_SETTINGS = (
-    "SELECT set_config('row_security', 'on', true), "
-    "CASE WHEN current_setting('restrict_nonsystem_relation_kind', true) IS NOT NULL "
-    "THEN set_config('restrict_nonsystem_relation_kind', '', true) END"
-)
 
 
 @contextmanager
@@ -201,12 +194,26 @@ def tenant_session(claims: dict[str, Any]) -> Generator[Session]:
 
 @contextmanager
 def service_session() -> Generator[Session]:
-    """Privileged session for admin operations outside tenant RLS scope."""
+    """
+    Privileged session for platform work outside one tenant's RLS scope.
+
+    SET LOCAL ROLE portal_service (db/081): reads and writes Ficium tables and
+    bypasses RLS, but owns nothing and cannot change structure. The login
+    (portal_api) holds no rights of its own, so a session that skipped this
+    switch would fail rather than run as the table owner. Transaction-scoped,
+    like tenant_session(), so it resets on COMMIT or ROLLBACK.
+    """
     SessionLocal = _session_or_raise()
     session = SessionLocal()
     try:
-        # Same carried-over settings as in tenant_session(): views would be refused.
-        session.execute(text(_RESET_POOLED_SETTINGS))
+        # One round trip: the role switch, plus the same carried-over settings as in
+        # tenant_session() (views would otherwise be refused).
+        session.execute(text(
+            "SELECT set_config('role', 'portal_service', true), "
+            "set_config('row_security', 'on', true), "
+            "CASE WHEN current_setting('restrict_nonsystem_relation_kind', true) IS NOT NULL "
+            "THEN set_config('restrict_nonsystem_relation_kind', '', true) END"
+        ))
         yield session
         session.commit()
     except Exception:
