@@ -10,6 +10,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
+from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..core.webhooks import dispatch_event
 from ..deps import current_claims, tenant_conn
@@ -19,7 +20,7 @@ router = APIRouter(prefix="/marketplace", tags=["marketplace"])
 def _row(r) -> dict: return dict(r._mapping)
 
 # ── GET /marketplace/requests ─────────────────────────────────────────────────
-@router.get("/requests")
+@router.get("/requests", dependencies=[Depends(require_live)])
 async def list_requests(
     product_type: str | None = Query(default=None),
     conn: Session = Depends(tenant_conn),
@@ -99,7 +100,7 @@ def _load_intelligence() -> dict:
     return shape(built, demand)
 
 
-@router.get("/intelligence")
+@router.get("/intelligence", dependencies=[Depends(require_live)])
 async def market_intelligence(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -138,7 +139,7 @@ async def list_my_bids(
     return [_row(r) for r in conn.execute(text(sql), params).fetchall()]
 
 # ── POST /marketplace/bids ────────────────────────────────────────────────────
-@router.post("/bids")
+@router.post("/bids", dependencies=[Depends(require_live)])
 async def submit_bid(
     body: dict = Body(...),
     claims: dict = Depends(current_claims),
@@ -308,7 +309,7 @@ async def get_bid_reveal(
 
 
 # ── POST /marketplace/requests/{request_id}/reject ──────────────────────────
-@router.post("/requests/{request_id}/reject")
+@router.post("/requests/{request_id}/reject", dependencies=[Depends(require_live)])
 async def reject_request(
     request_id: str,
     body: dict = Body(default={}),

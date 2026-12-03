@@ -128,6 +128,7 @@ def _notify_new_request(request_id: str) -> None:
         institutions = [row.institution_id for row in s.execute(text("""
             SELECT DISTINCT institution_id FROM institution.product_config
              WHERE enabled AND product_id = :p
+               AND institution.is_live(institution_id)   -- db/086: only live banks
         """), {"p": req.product_id})]
     payload = {"request_id": str(req.id), "product_type": req.product_type,
                "amount": float(req.amount or 0), "term_months": req.term_months, "source": "integration"}

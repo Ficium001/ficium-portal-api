@@ -50,7 +50,7 @@ log = structlog.get_logger(__name__)
 
 MODULE = "AUTOBID"
 
-# Banks that may auto-bid on this request: autobid on, licensed, the product
+# Banks that may auto-bid on this request: live (db/086), autobid on, licensed, the product
 # enabled for the bank (and in its autobid product list, if it set one), no bid yet.
 _ELIGIBLE_SQL = """
     SELECT c.institution_id, c.decision_mode, c.approval_mode, c.engine_url,
@@ -65,6 +65,7 @@ _ELIGIBLE_SQL = """
         ON pc.institution_id = c.institution_id AND pc.product_id = CAST(:pid AS uuid)
        AND pc.enabled = true
      WHERE c.enabled = true
+       AND institution.is_live(c.institution_id)
        AND (c.product_codes IS NULL OR :ptype = ANY (c.product_codes))
        AND NOT EXISTS (SELECT 1 FROM marketplace.bid b
                         WHERE b.institution_id = c.institution_id
@@ -568,6 +569,7 @@ _SWEEP_SQL = """
        AND EXISTS (
          SELECT 1 FROM autobid.institution_config c
           WHERE c.enabled
+            AND institution.is_live(c.institution_id)
             AND NOT EXISTS (SELECT 1 FROM autobid.claim k
                              WHERE k.institution_id = c.institution_id AND k.request_id = r.id))
      ORDER BY r.created_at
