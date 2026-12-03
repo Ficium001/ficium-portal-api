@@ -228,6 +228,10 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
                i.primary_contact_name, i.primary_contact_email, i.created_at,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
+               (SELECT count(*) FROM institution.member m
+                  LEFT JOIN portal_admin.user_groups g ON g.id = m.group_id
+                 WHERE m.institution_id = i.id AND m.active AND m.deactivated_at IS NULL
+                   AND (m.role = 'admin' OR g.slug = 'institution_admin')) AS active_admins,
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
                           'module_code', e.module_code, 'status', e.status, 'plan_tier', e.plan_tier,
                           'valid_to', e.valid_to) ORDER BY e.module_code)
