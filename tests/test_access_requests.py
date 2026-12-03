@@ -1,14 +1,13 @@
-"""Institution applications (/access-requests): a record only, confirmed by email.
+"""Institution applications (/access-requests): a record only, straight to staff (db/085).
 
 Applying must never create an institution, a login or a member; must answer the
-same whatever the email's history (no enumeration); and must store the link
-token only as a hash.
+same whatever the email's history (no enumeration); and goes to Ficium staff as
+'submitted' with no confirmation email to the applicant.
 """
 
 from __future__ import annotations
 
 import hashlib
-import re
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -41,8 +40,10 @@ class Svc:
         q, p = " ".join(str(stmt).split()), params or {}
         self.sql.append((q, p))
         row = None
-        if "FROM institution.access_request" in q and "FOR UPDATE" in q:
+        if q.startswith("SELECT 1 FROM institution.access_request"):
             row = self.open_row
+        elif q.startswith("INSERT INTO institution.access_request"):
+            row = SimpleNamespace(reference="AB12CD34EF")
         elif "SET status = 'submitted'" in q:
             row = (SimpleNamespace(id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
                                    reference="AB12CD34EF", institution_name="ZZ Bank")
@@ -75,24 +76,28 @@ def _call(
     return r, mail
 
 
-def _token_from(mail: AsyncMock) -> str:
-    html = mail.await_args.args[2]
-    return re.search(r"token=([A-Za-z0-9_\-]+)", html).group(1)
-
-
-def test_new_application_is_a_record_only_and_emails_a_hashed_link() -> None:
+def test_new_application_goes_straight_to_staff_and_creates_nothing_else() -> None:
     svc = Svc()
     r, mail = _call(svc, "/access-requests", GOOD)
     assert r.status_code == 202 and r.json() == ar.RECEIVED
     assert svc.writes() == ["INSERT INTO institution.access_request", "INSERT INTO audit.event"]
     assert not any("institution.institution" in q or "auth_portal" in q or "institution.member" in q
                    for q, _ in svc.sql)
-    ins = next(p for q, p in svc.sql if q.startswith("INSERT INTO institution.access_request"))
+    q, ins = next((q, p) for q, p in svc.sql
+                  if q.startswith("INSERT INTO institution.access_request"))
+    assert "'submitted'" in q and "verify_token_hash" not in q
     assert ins["email"] == "ada@zzbank.mu" and ins["country"] == "MU"
-    token = _token_from(mail)
-    assert ins["h"] == hashlib.sha256(token.encode()).hexdigest() and token not in str(ins)
-    assert mail.await_args.args[0] == "ada@zzbank.mu"
-    assert f"{settings.portal_public_url}/request-access/verify?token=" in mail.await_args.args[2]
+    assert ins["a2email"] == "grace@zzbank.mu"
+    audit_q, audit = next((q, p) for q, p in svc.sql if q.startswith("INSERT INTO audit.event"))
+    assert "'public'" in audit_q and audit["action"] == "access_request.submitted"
+    assert mail.await_count == 0            # nothing is emailed to the applicant
+
+
+def test_staff_are_notified_when_an_address_is_configured() -> None:
+    with patch.object(settings, "access_request_notify_email", "ops@ficium.test"):
+        _, mail = _call(Svc(), "/access-requests", GOOD)
+    assert mail.await_args.args[0] == "ops@ficium.test"
+    assert "AB12CD34EF" in mail.await_args.args[1]
 
 
 def test_honeypot_gets_the_same_answer_and_nothing_happens() -> None:
@@ -102,34 +107,20 @@ def test_honeypot_gets_the_same_answer_and_nothing_happens() -> None:
     assert svc.sql == [] and mail.await_count == 0
 
 
-def test_resubmitting_before_confirming_replaces_the_link_not_the_row() -> None:
-    svc = Svc(open_row=SimpleNamespace(id="x", status="unverified", link_expired=False))
-    r, mail = _call(svc, "/access-requests", GOOD)
-    assert r.json() == ar.RECEIVED and mail.await_count == 1
-    assert svc.writes() == ["UPDATE institution.access_request"]
-
-
-def test_an_application_already_with_staff_gets_the_same_answer_and_no_mail() -> None:
-    svc = Svc(open_row=SimpleNamespace(id="x", status="in_review", link_expired=None))
+@pytest.mark.parametrize("status", ["unverified", "submitted", "in_review", "approved"])
+def test_an_open_application_for_the_same_email_gets_the_same_answer_and_no_new_row(
+    status: str,
+) -> None:
+    svc = Svc(open_row=SimpleNamespace(status=status))
     r, mail = _call(svc, "/access-requests", GOOD)
     assert r.status_code == 202 and r.json() == ar.RECEIVED
     assert svc.writes() == [] and mail.await_count == 0
 
 
-def test_an_expired_unconfirmed_one_is_closed_and_a_new_one_opened() -> None:
-    svc = Svc(open_row=SimpleNamespace(id="x", status="unverified", link_expired=True))
-    _, mail = _call(svc, "/access-requests", GOOD)
-    assert svc.writes() == [
-        "UPDATE institution.access_request",
-        "INSERT INTO institution.access_request",
-        "INSERT INTO audit.event",
-    ]
-    assert "status = 'expired'" in next(q for q, _ in svc.sql if q.startswith("UPDATE"))
-    assert mail.await_count == 1
-
-
-def test_a_mail_failure_does_not_change_the_answer() -> None:
-    r, _ = _call(Svc(), "/access-requests", GOOD, mail=AsyncMock(side_effect=EmailNotSent("down")))
+def test_a_staff_mail_failure_does_not_change_the_answer() -> None:
+    with patch.object(settings, "access_request_notify_email", "ops@ficium.test"):
+        r, _ = _call(Svc(), "/access-requests", GOOD,
+                     mail=AsyncMock(side_effect=EmailNotSent("down")))
     assert r.status_code == 202 and r.json() == ar.RECEIVED
 
 
@@ -174,16 +165,11 @@ def test_a_wrong_or_used_link_is_refused() -> None:
     assert not any(q.startswith("INSERT INTO audit.event") for q, _ in svc.sql)
 
 
-def test_the_confirmation_link_points_at_the_public_site_when_configured() -> None:
-    with patch.object(settings, "public_site_url", "https://site.example/"):
-        _, mail = _call(Svc(), "/access-requests", GOOD)
-    assert "https://site.example/request-access/verify?token=" in mail.await_args.args[2]
-
-
 @pytest.mark.parametrize("path", ["/access-requests", "/access-requests/verify"])
 def test_the_public_endpoints_grant_no_browser_origin_of_their_own(path: str) -> None:
-    """The public site reaches these through its own same-origin proxy (vercel rewrite), so the
-    browser never calls this API cross-origin and no origin is allowed beyond the portal's."""
+    """The public site reaches these through its own same-origin proxy (the borrower API's
+    /api/institution-apply), so the browser never calls this API cross-origin and no origin is
+    allowed beyond the portal's."""
     c = TestClient(app, raise_server_exceptions=False)
     pre = c.options(path, headers={"Origin": "https://site.example",
                                    "Access-Control-Request-Method": "POST"})
