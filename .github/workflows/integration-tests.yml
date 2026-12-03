@@ -5,9 +5,13 @@ name: integration-tests
 # connection strings, port 5432 — NOT the transaction pooler, since the tests
 # use SET ROLE inside a transaction).
 #
-# Required repository secrets:
-#   PORTAL_DB_DSN   postgresql://postgres.<ref>:<pw>@<host>:5432/postgres
-#   APP_DB_DSN      postgresql://postgres.<ref>:<pw>@<host>:5432/postgres
+# Repository secrets (Doppler github-ci/uat syncs them):
+#   PORTAL_DB_DSN, APP_DB_DSN            role ci_readonly (db/079): read-only checks
+#   PORTAL_DB_TEST_DSN, APP_DB_TEST_DSN  the test suites below, which write rows
+#                                        (rolled back) and SET ROLE. Until these two
+#                                        are set, the suites fall back to the
+#                                        *_DB_DSN pair, which only works while that
+#                                        pair is still the postgres credential.
 
 on:
   push:
@@ -80,20 +84,20 @@ jobs:
 
       - name: Run integration suite
         env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
+          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
           APP_SERVICE_SECRET: integration-test-secret
-          APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
+          APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
         run: pytest tests/test_integration.py -v --tb=short
 
       - name: Golden path (one deal end to end on MCB's live setup, rolled back)
         env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
+          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
         run: pytest tests/test_golden_path.py -v -s --tb=short
 
       - name: Golden path, both sides (App DB's own SQL + portal API, both rolled back)
         env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
+          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
+          APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
         # A skip would look green: fail unless the journey actually ran.
         run: |
           pytest tests/test_golden_path_two_sides.py -v -s --tb=short --junitxml=two_sides.xml
