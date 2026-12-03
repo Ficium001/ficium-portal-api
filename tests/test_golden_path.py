@@ -11,16 +11,18 @@ Golden path: one deal, end to end, through the real API.
           credit approval through the bank's committee, maker-checker sign-offs)
       -> deal booked in the bank's core system
 
-It runs as MCB, on MCB's live configuration (templates, document checklist,
-credit-approval rules, committee), so it answers "would a real deal at MCB go
-through today?". Nothing persists:
+It runs as a real bank on that bank's live configuration (templates, document
+checklist, credit-approval rules, committee), so it answers "would a real deal at
+this bank go through today?". The bank is GOLDEN_BANK_ID if set, otherwise the
+earliest-approved active bank that has a deal template and a credit-approval
+template. With no such bank the test is skipped, not failed. Nothing persists:
 
   * Every request the API makes uses ONE database connection held inside a
     transaction that is always rolled back. Each API session becomes a savepoint;
     the connection's role/JWT claims are re-applied per statement, so tenant
     sessions still run under RLS and service sessions still run privileged.
   * The people acting (officers, checker, credit officer) are created inside
-    that transaction. Committee approvers are MCB's real committee members,
+    that transaction. Committee approvers are the bank's real committee members,
     impersonated inside the transaction only.
   * Every outbound HTTP call (webhooks, storage, email, the borrower app) is
     intercepted: nothing leaves the test. Outbox rows are uncommitted, so the
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import uuid
 from collections.abc import Iterator
@@ -49,7 +52,6 @@ from sqlalchemy.orm import Session
 
 from tests.test_integration import PORTAL_DSN, requires_portal
 
-MCB = "f192050a-dfdd-4da7-874e-c3db88f11e41"
 B2I_KEY = b"golden-b2i"
 ACCEPT_KEY = b"golden-accept"
 PDF = b"%PDF-1.4\n% golden path test file\n" + b"0" * 2048
@@ -67,6 +69,7 @@ class Journey:
         self.c, self.conn, self.outbound = client, conn, outbound
         self.people: dict[str, dict[str, Any]] = {}
         self.webhooks: list[tuple[str, str]] = []
+        self.bank, self.bank_name = "", ""
 
     def say(self, msg: str) -> None:
         print(f"  {msg}", file=sys.stderr)
@@ -110,7 +113,7 @@ def _person(
     member_id: str | None = None,
     auth_uid: str | None = None,
 ) -> None:
-    """A portal user at MCB in the given group with the given maker/checker role
+    """A portal user at the bank under test in the given group with the given maker/checker role
     (created in-transaction unless ids given). member_role is what the approval
     engine checks: a credit step with approver_role 'checker' needs a checker."""
     if member_id is None:
@@ -120,7 +123,7 @@ def _person(
             """INSERT INTO auth_portal.auth_users (id, institution_id, email, password_hash)
                  VALUES (CAST(:a AS uuid), CAST(:i AS uuid), :e, 'x')
                  ON CONFLICT (id) DO NOTHING""",
-            {"a": auth_uid, "i": MCB, "e": email},
+            {"a": auth_uid, "i": j.bank, "e": email},
         )
         j.sql(
             """INSERT INTO institution.member (id, institution_id, auth_user_id, email, full_name,
@@ -129,7 +132,7 @@ def _person(
                          (SELECT id FROM portal_admin.user_groups WHERE slug = :g), :r)""",
             {
                 "m": member_id,
-                "i": MCB,
+                "i": j.bank,
                 "a": auth_uid,
                 "e": email,
                 "n": f"Golden {key}",
@@ -147,7 +150,7 @@ def _person(
     j.people[key] = {
         "sub": auth_uid,
         "member_id": member_id,
-        "institution_id": MCB,
+        "institution_id": j.bank,
         "email": email,
         "user_role": slug,
         "role": "authenticated",
@@ -262,6 +265,7 @@ def journey(monkeypatch: pytest.MonkeyPatch) -> Iterator[Journey]:
     j.webhooks = webhook_events
     j_holder["j"] = j
     try:
+        j.bank, j.bank_name = _bank_under_test(j)
         yield j
     finally:
         m.app.dependency_overrides.pop(deps.current_claims, None)
@@ -283,6 +287,32 @@ def _replace_everywhere(mp: pytest.MonkeyPatch, swaps: dict[Any, Any]) -> None:
     assert targets, "nothing to patch"
     for mod, attr, new in targets:
         mp.setattr(mod, attr, new)
+
+
+# Active, configured banks: approved, not suspended or offboarded, with a deal
+# template and a credit-approval template to run the journey through.
+_BANK_SQL = """
+SELECT i.id::text, i.name
+  FROM institution.institution i
+ WHERE i.approved AND i.suspended_at IS NULL AND i.offboarded_at IS NULL
+   AND EXISTS (SELECT 1 FROM institution.pipeline_template t WHERE t.institution_id = i.id)
+   AND EXISTS (SELECT 1 FROM institution.approval_template t WHERE t.institution_id = i.id)
+   AND (CAST(:want AS uuid) IS NULL OR i.id = CAST(:want AS uuid))
+ ORDER BY i.approved_at NULLS LAST, i.created_at
+ LIMIT 1
+"""
+
+
+def _bank_under_test(j: Journey) -> tuple[str, str]:
+    want = os.environ.get("GOLDEN_BANK_ID") or None
+    rows = j.sql(_BANK_SQL, {"want": want})
+    if not rows:
+        pytest.skip(
+            f"bank {want} is not an active, configured bank"
+            if want
+            else "no active bank with a deal template and credit-approval template yet"
+        )
+    return rows[0][0], rows[0][1]
 
 
 def _sqlalchemy_dsn(dsn: str) -> str:
@@ -307,11 +337,11 @@ def test_golden_path(journey: Journey) -> None:
     request_id, anon_id = str(uuid.uuid4()), str(uuid.uuid4())
     if not j.sql(
         "SELECT can_bid FROM institution.compliance WHERE institution_id = CAST(:i AS uuid)",
-        {"i": MCB},
+        {"i": j.bank},
     )[0][0]:
-        # Reported separately by test_mcb_can_bid_today. Here MCB gets its documents
+        # Reported separately by test_go_live. Here the bank gets its documents
         # (inside the rolled-back transaction) so the rest of the journey is tested.
-        j.say("0. MCB has no approved compliance documents: adding them for this run only")
+        j.say("0. The bank has no approved compliance documents: adding them for this run only")
         j.sql(
             """INSERT INTO institution.doc
                    (institution_id, doc_type_id, storage_path, file_name, mime_type,
@@ -321,7 +351,7 @@ def test_golden_path(journey: Journey) -> None:
                    FROM institution.doc_type dt
                   WHERE dt.code = ANY (SELECT unnest(missing_docs) FROM institution.compliance
                                         WHERE institution_id = CAST(:i AS uuid))""",
-            {"i": MCB},
+            {"i": j.bank},
         )
 
     # 1 ── Borrower publishes a request (signed contract event) ───────────────
@@ -405,7 +435,7 @@ def test_golden_path(journey: Journey) -> None:
     bid = j.sql(
         """SELECT id, status, rate FROM marketplace.bid
                    WHERE request_id = CAST(:r AS uuid) AND institution_id = CAST(:i AS uuid)""",
-        {"r": request_id, "i": MCB},
+        {"r": request_id, "i": j.bank},
     )
     assert bid and bid[0][1] in ("submitted", "under_review"), (
         f"3: no live bid after approval: {bid}"
@@ -431,10 +461,10 @@ def test_golden_path(journey: Journey) -> None:
     assert out, f"4: no bid.placed event queued for the borrower app (publisher errors: {errs})"
     offer = out[-1][0]
     fc.validate_event(offer)
-    assert "MCB" not in json.dumps(offer["data"].get("phase1", {})), offer
+    assert j.bank_name not in json.dumps(offer["data"].get("phase1", {})), offer
 
     # 5 ── Acceptance: the one synchronous call ──────────────────────────────
-    j.say("5. Borrower accepts; identity released to MCB only")
+    j.say("5. Borrower accepts; identity released to the bank only")
     accept = {
         "bid_id": bid_id,
         "request_id": request_id,
@@ -454,7 +484,7 @@ def test_golden_path(journey: Journey) -> None:
     )
     fc.validate_acceptance_response(first)
     pipeline_id = first["pipeline_id"]
-    assert first["institution"]["institution_id"] == MCB
+    assert first["institution"]["institution_id"] == j.bank
     again = ok(
         j.signed("/integration/v1/acceptances", accept, ACCEPT_KEY, **{"Idempotency-Key": idem}),
         "accept replay",
@@ -462,14 +492,14 @@ def test_golden_path(journey: Journey) -> None:
     assert again == first, "5: a retried acceptance gave a different answer"
 
     # 6 ── Reveal to the winning bank ────────────────────────────────────────
-    j.say("6. MCB sees who the borrower is")
+    j.say("6. The bank sees who the borrower is")
     rev = ok(j.call("officer", "GET", f"/marketplace/bids/{bid_id}/reveal"), "reveal")
     assert "Golden Path Borrower" in json.dumps(rev), (
         f"6: identity not revealed to the winner: {rev}"
     )
 
-    # 7 ── Work the deal through MCB's own stages ────────────────────────────
-    j.say("7. Deal opens on MCB's template; working every stage")
+    # 7 ── Work the deal through the bank's own stages ────────────────────────────
+    j.say("7. Deal opens on the bank's template; working every stage")
     work_deal(j, pipeline_id, anon_id)
 
     # 8 ── Booked in the core system ─────────────────────────────────────────
@@ -699,7 +729,7 @@ def _approve_stage(j: Journey, pipeline_id: str, stage_id: str, stage: dict[str,
             )[0][0]
             if st == "approved":
                 return
-            raise AssertionError(f"7: credit approval is '{st}' and nobody at MCB can act on it")
+            raise AssertionError(f"7: credit approval is '{st}' and nobody can act on it")
         asi, member_id, auth_uid, slug, step, mrole = pending[0]
         key = f"approver-{str(member_id)[:6]}"
         if key not in j.people:
