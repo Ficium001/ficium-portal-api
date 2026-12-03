@@ -90,19 +90,23 @@ jobs:
           APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
         run: pytest tests/test_integration.py -v --tb=short
 
-      - name: Golden path (one deal end to end on MCB's live setup, rolled back)
+      - name: Golden path (one deal end to end on a live bank's setup, rolled back)
         env:
           PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
-        run: pytest tests/test_golden_path.py -v -s --tb=short
+        run: |
+          pytest tests/test_golden_path.py -v -s --tb=short --junitxml=golden.xml
+          python scripts/require_ran.py golden.xml
 
       - name: Golden path, both sides (App DB's own SQL + portal API, both rolled back)
         env:
           PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
           APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
-        # A skip would look green: fail unless the journey actually ran.
+        # A skip would look green: fail unless the journey actually ran. The one
+        # accepted skip is "no configured bank yet" (fresh database before the
+        # first bank is onboarded); it prints a warning so it stays visible.
         run: |
           pytest tests/test_golden_path_two_sides.py -v -s --tb=short --junitxml=two_sides.xml
-          python -c "import xml.etree.ElementTree as E; s=E.parse('two_sides.xml').getroot().find('testsuite') or E.parse('two_sides.xml').getroot(); n,k=int(s.get('tests')),int(s.get('skipped')); print(f'ran {n-k} of {n}'); exit(0 if n>0 and k==0 else 1)"
+          python scripts/require_ran.py two_sides.xml
 
       - name: API roles hold no owner-level privileges (both DBs)
         # TRUNCATE ignores RLS and Supabase grants it (plus TRIGGER, REFERENCES,
@@ -116,7 +120,7 @@ jobs:
         run: python scripts/check_privileges.py
 
   go-live-readiness:
-    # Live configuration the pilot needs (e.g. MCB's compliance documents).
+    # Live configuration every active bank needs (e.g. its compliance documents).
     # Red here means "fix the setup", not "the code is broken". So it runs on the
     # daily schedule and on demand (Actions > integration-tests > Run workflow),
     # never on pushes and PRs: until the pilot bank is set up it would mark every
