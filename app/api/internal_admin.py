@@ -411,7 +411,8 @@ def _q_access_requests_list(conn: Session, args: dict, actor: str) -> list[dict]
     rows = conn.execute(text("""
         SELECT id AS request_id, reference, institution_name, institution_type, country,
                reg_number, regulator, website, contact_name, contact_email, contact_phone,
-               contact_role, message, status, verified_at, reviewed_by, reviewed_at, review_note,
+               contact_role, second_admin_name, second_admin_email,
+               message, status, verified_at, reviewed_by, reviewed_at, review_note,
                provisioned_by, provisioned_at, contract_reference, institution_id,
                created_at, updated_at
           FROM institution.access_request
@@ -421,7 +422,23 @@ def _q_access_requests_list(conn: Session, args: dict, actor: str) -> list[dict]
                   verified_at DESC NULLS LAST
          LIMIT 300
     """), {"st": list(ACCESS_FILTERS[which])}).fetchall()
-    return [dict(r._mapping) for r in rows]
+    return [{**dict(r._mapping), "admin_domain_warning": _admin_domain_warning(dict(r._mapping))}
+            for r in rows]
+
+
+def _site_domain(website: str | None) -> str | None:
+    host = re.sub(r"^https?://", "", (website or "").strip().lower()).split("/")[0].split(":")[0]
+    return host[4:] if host.startswith("www.") else (host or None)
+
+
+def _admin_domain_warning(req: dict) -> str | None:
+    """For staff, not a block: admins whose email domain is not the bank's website domain."""
+    site = _site_domain(req.get("website"))
+    if not site:
+        return None
+    off = [e for e in (req.get("contact_email"), req.get("second_admin_email"))
+           if e and not e.lower().rsplit("@", 1)[-1].endswith(site)]
+    return f"Not on {site}: {', '.join(off)}" if off else None
 
 
 def _q_traffic_overview(conn: Session, args: dict, actor: str) -> dict:
@@ -901,6 +918,49 @@ def _c_access_request_review(conn: Session, args: dict, ctx: dict) -> dict:
     return {"request_id": rid, "reference": req["reference"], "status": to, "review_note": note}
 
 
+def _email_in_use(conn: Session, email: str) -> bool:
+    return conn.execute(text("""
+        SELECT 1 FROM auth_portal.auth_users WHERE lower(email) = :e OR lower(username) = :e
+        UNION ALL SELECT 1 FROM institution.member WHERE lower(email) = :e LIMIT 1
+    """), {"e": email}).fetchone() is not None
+
+
+def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: bool) -> str:
+    """A bank administrator: an unusable ficium-auth login (the invite sets the password) and an
+    active member in the institution_admin group. Returns the login id."""
+    login_id = str(uuid.uuid4())
+    conn.execute(text("""
+        INSERT INTO auth_portal.auth_users
+            (id, email, username, role, institution_id, password_hash, is_active,
+             email_verified, must_change_password, created_at, updated_at)
+        VALUES (CAST(:id AS uuid), :email, :email, 'institution_admin', CAST(:iid AS uuid),
+                :pw, true, false, false, now(), now())
+    """), {"id": login_id, "email": email, "iid": iid, "pw": UNUSABLE_PASSWORD})
+    conn.execute(text("""
+        INSERT INTO institution.member
+          (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active,
+           group_id, invited_at)
+        VALUES (CAST(:iid AS uuid), CAST(:uid AS uuid), :email, :name, 'admin', :primary, true,
+                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin' LIMIT 1),
+                now())
+    """), {"iid": iid, "uid": login_id, "email": email, "name": name, "primary": primary})
+    return login_id
+
+
+def _valid_email(raw: Any, field: str) -> str:
+    email = str(raw or "").strip().lower()
+    if not (3 <= len(email) <= 254 and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)):
+        raise ChannelError(422, "invalid_field", f"{field} is not valid")
+    return email
+
+
+def _valid_name(raw: Any, field: str) -> str:
+    name = str(raw or "").strip()
+    if not 2 <= len(name) <= 200:
+        raise ChannelError(422, "invalid_field", f"{field} must be 2-200 characters")
+    return name
+
+
 def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
     rid = _uuid(args.get("request_id"), "request_id")
     contract = str(args.get("contract_reference") or "").strip()
@@ -914,12 +974,17 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
     if req["status"] != "approved":
         raise ChannelError(409, "not_approved", "Only an approved application can be provisioned.")
     email = req["contact_email"].strip().lower()
-
-    if conn.execute(text("""
-        SELECT 1 FROM auth_portal.auth_users WHERE lower(email) = :e OR lower(username) = :e
-        UNION ALL SELECT 1 FROM institution.member WHERE lower(email) = :e LIMIT 1
-    """), {"e": email}).fetchone():
-        raise ChannelError(409, "email_in_use", "That contact email already has a portal account.")
+    # Two admins, because user changes are four-eyes (db/082). Staff may correct the second
+    # admin here; the change is part of this four-eyes request and is saved on the application.
+    a2_email = _valid_email(args.get("second_admin_email") or req.get("second_admin_email"),
+                            "second_admin_email")
+    a2_name = _valid_name(args.get("second_admin_name") or req.get("second_admin_name"),
+                          "second_admin_name")
+    if a2_email == email:
+        raise ChannelError(422, "same_admin", "The two administrators must be different people.")
+    for e in (email, a2_email):
+        if _email_in_use(conn, e):
+            raise ChannelError(409, "email_in_use", f"{e} already has a portal account.")
     if conn.execute(text("""
         SELECT 1 FROM institution.institution
          WHERE lower(name) = lower(:n)
@@ -948,55 +1013,46 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
     if inst is None:
         raise ChannelError(500, "provision_failed", "The institution could not be created.")
     iid = str(inst.id)
-    login_id = str(uuid.uuid4())
-    conn.execute(text("""
-        INSERT INTO auth_portal.auth_users
-            (id, email, username, role, institution_id, password_hash, is_active,
-             email_verified, must_change_password, created_at, updated_at)
-        VALUES (CAST(:id AS uuid), :email, :email, 'institution_admin', CAST(:iid AS uuid),
-                :pw, true, false, false, now(), now())
-    """), {"id": login_id, "email": email, "iid": iid, "pw": UNUSABLE_PASSWORD})
-    conn.execute(text("""
-        INSERT INTO institution.member
-          (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active,
-           group_id, invited_at)
-        VALUES (CAST(:iid AS uuid), CAST(:uid AS uuid), :email, :name, 'admin', true, true,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin' LIMIT 1),
-                now())
-    """), {"iid": iid, "uid": login_id, "email": email, "name": req["contact_name"]})
+    login_id = _create_bank_admin(conn, iid, email, req["contact_name"], primary=True)
+    login2_id = _create_bank_admin(conn, iid, a2_email, a2_name, primary=False)
     conn.execute(text("""
         UPDATE institution.access_request
            SET status = 'provisioned', provisioned_by = CAST(:by AS uuid), provisioned_at = now(),
                contract_reference = :contract, institution_id = CAST(:iid AS uuid),
+               second_admin_name = :a2name, second_admin_email = :a2email,
                updated_at = now()
          WHERE id = CAST(:id AS uuid)
-    """), {"by": ctx["checker"], "contract": contract, "iid": iid, "id": rid})
+    """), {"by": ctx["checker"], "contract": contract, "iid": iid, "id": rid,
+           "a2name": a2_name, "a2email": a2_email})
 
     meta = {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reference": req["reference"],
-            "contract_reference": contract, "deployment_model": model, "admin_email": email}
+            "contract_reference": contract, "deployment_model": model, "admin_email": email,
+            "second_admin_email": a2_email}
     _audit(conn, ctx["checker"], "institution.provisioned", "institution", iid, iid,
            {**meta, "access_request_id": rid})
     _audit(conn, ctx["checker"], "access_request.provisioned", "access_request", rid, iid, meta)
     return {"institution_id": iid, "institution_name": req["institution_name"],
-            "admin_email": email, "admin_login_id": login_id, "reference": req["reference"],
+            "admin_email": email, "admin_login_id": login_id,
+            "admins": [{"email": email, "login_id": login_id, "primary": True},
+                       {"email": a2_email, "login_id": login2_id, "primary": False}],
+            "reference": req["reference"],
             "deployment_model": model, "onboarding_stage": "registered"}
 
 
 def _c_institution_invite_admin(conn: Session, args: dict, ctx: dict) -> dict:
-    """A first admin for an EXISTING institution that has none (e.g. after a data reset).
+    """An administrator for an EXISTING bank that has fewer than two (db/082).
 
-    Only when no active primary admin exists, so staff can never add themselves to a
-    working bank. Same unusable login + ficium-auth invite as institution.provision.
+    A bank needs two admins because user changes are four-eyes; with one, it cannot add
+    anyone. Refused once two are active, so staff can never add themselves to a working
+    bank: from then on the bank's own admins invite their users. The new admin becomes the
+    primary admin only when the bank has none. Same unusable login + ficium-auth invite as
+    institution.provision.
     """
     iid = _uuid(args.get("institution_id"), "institution_id")
     if iid == settings.platform_institution_id:
         raise ChannelError(422, "invalid_field", "Ficium staff are invited from the Team page.")
-    email = str(args.get("email") or "").strip().lower()
-    if not (3 <= len(email) <= 254 and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)):
-        raise ChannelError(422, "invalid_field", "email is not valid")
-    name = str(args.get("full_name") or "").strip()
-    if not 2 <= len(name) <= 200:
-        raise ChannelError(422, "invalid_field", "full_name must be 2-200 characters")
+    email = _valid_email(args.get("email"), "email")
+    name = _valid_name(args.get("full_name"), "full_name")
     reason = _reason(args.get("reason"))
 
     inst = conn.execute(text("""
@@ -1004,41 +1060,27 @@ def _c_institution_invite_admin(conn: Session, args: dict, ctx: dict) -> dict:
     """), {"iid": iid}).fetchone()
     if inst is None:
         raise ChannelError(404, "not_found", "Institution not found.")
-    if conn.execute(text("""
-        SELECT 1 FROM institution.member
-         WHERE institution_id = CAST(:iid AS uuid) AND is_primary_admin AND active
-           AND deactivated_at IS NULL LIMIT 1
-    """), {"iid": iid}).fetchone():
-        raise ChannelError(409, "has_admin",
-                           "This institution already has an active administrator; they invite their own users.")
-    if conn.execute(text("""
-        SELECT 1 FROM auth_portal.auth_users WHERE lower(email) = :e OR lower(username) = :e
-        UNION ALL SELECT 1 FROM institution.member WHERE lower(email) = :e LIMIT 1
-    """), {"e": email}).fetchone():
+    admins = conn.execute(text("""
+        SELECT count(*) AS n, coalesce(bool_or(m.is_primary_admin), false) AS has_primary
+          FROM institution.member m
+          LEFT JOIN portal_admin.user_groups g ON g.id = m.group_id
+         WHERE m.institution_id = CAST(:iid AS uuid) AND m.active AND m.deactivated_at IS NULL
+           AND (m.role = 'admin' OR g.slug = 'institution_admin')
+    """), {"iid": iid}).fetchone()
+    if admins is not None and admins.n >= 2:
+        raise ChannelError(409, "has_admins",
+                           "This bank already has two active administrators; they invite their own users.")
+    if _email_in_use(conn, email):
         raise ChannelError(409, "email_in_use", "That email already has a portal account.")
 
-    login_id = str(uuid.uuid4())
-    conn.execute(text("""
-        INSERT INTO auth_portal.auth_users
-            (id, email, username, role, institution_id, password_hash, is_active,
-             email_verified, must_change_password, created_at, updated_at)
-        VALUES (CAST(:id AS uuid), :email, :email, 'institution_admin', CAST(:iid AS uuid),
-                :pw, true, false, false, now(), now())
-    """), {"id": login_id, "email": email, "iid": iid, "pw": UNUSABLE_PASSWORD})
-    conn.execute(text("""
-        INSERT INTO institution.member
-          (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active,
-           group_id, invited_at)
-        VALUES (CAST(:iid AS uuid), CAST(:uid AS uuid), :email, :name, 'admin', true, true,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin' LIMIT 1),
-                now())
-    """), {"iid": iid, "uid": login_id, "email": email, "name": name})
+    primary = not (admins is not None and admins.has_primary)
+    login_id = _create_bank_admin(conn, iid, email, name, primary=primary)
     _audit(conn, ctx["checker"], "institution.admin_invited", "institution", iid, iid,
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "admin_email": email,
+            "primary": primary, "admins_before": admins.n if admins is not None else 0,
             "reason": reason})
     return {"institution_id": iid, "institution_name": inst.name, "admin_email": email,
-            "admin_login_id": login_id}
-
+            "admin_login_id": login_id, "primary": primary}
 
 def _c_api_channel(state: str):
     def run(conn: Session, args: dict, ctx: dict) -> dict:
