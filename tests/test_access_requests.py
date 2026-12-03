@@ -100,6 +100,22 @@ def test_staff_are_notified_when_an_address_is_configured() -> None:
     assert "AB12CD34EF" in mail.await_args.args[1]
 
 
+def test_the_second_administrator_is_optional() -> None:
+    svc = Svc()
+    body = {k: v for k, v in GOOD.items() if not k.startswith("second_admin")}
+    r, _ = _call(svc, "/access-requests", body)
+    assert r.status_code == 202
+    ins = next(p for q, p in svc.sql if q.startswith("INSERT INTO institution.access_request"))
+    assert ins["a2name"] is None and ins["a2email"] is None
+
+
+@pytest.mark.parametrize("over", [{"second_admin_email": ""}, {"second_admin_name": ""}])
+def test_a_half_given_second_administrator_is_refused(over: dict[str, str]) -> None:
+    svc = Svc()
+    r, _ = _call(svc, "/access-requests", {**GOOD, **over})
+    assert r.status_code == 422 and svc.sql == []
+
+
 def test_honeypot_gets_the_same_answer_and_nothing_happens() -> None:
     svc = Svc()
     r, mail = _call(svc, "/access-requests", {**GOOD, "company_fax": "+230 000"})
@@ -128,7 +144,7 @@ def test_a_staff_mail_failure_does_not_change_the_answer() -> None:
     ("contact_email", "not-an-email"),
     ("second_admin_email", "not-an-email"),
     ("second_admin_email", "ada@zzbank.mu"),      # same person as the first admin
-    ("second_admin_name", " "),
+    ("second_admin_name", "G"),
     ("institution_type", "casino"),
     ("website", "zzbank.mu"),
     ("institution_name", " "),
