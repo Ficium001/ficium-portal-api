@@ -94,8 +94,7 @@ jobs:
         env:
           PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
         run: |
-          pytest tests/test_golden_path.py -v -s --tb=short --junitxml=golden.xml
-          python scripts/require_ran.py golden.xml
+          python scripts/require_ran.py tests/test_golden_path.py -v -s --tb=short
 
       - name: Golden path, both sides (App DB's own SQL + portal API, both rolled back)
         env:
@@ -105,8 +104,7 @@ jobs:
         # accepted skip is "no configured bank yet" (fresh database before the
         # first bank is onboarded); it prints a warning so it stays visible.
         run: |
-          pytest tests/test_golden_path_two_sides.py -v -s --tb=short --junitxml=two_sides.xml
-          python scripts/require_ran.py two_sides.xml
+          python scripts/require_ran.py tests/test_golden_path_two_sides.py -v -s --tb=short
 
       - name: API roles hold no owner-level privileges (both DBs)
         # TRUNCATE ignores RLS and Supabase grants it (plus TRIGGER, REFERENCES,
