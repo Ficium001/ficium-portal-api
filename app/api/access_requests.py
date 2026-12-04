@@ -66,7 +66,8 @@ class AccessRequestBody(BaseModel):
     institution_type: str = Field(default="commercial_bank")
     country:          str = Field(default="MUS", min_length=2, max_length=3, pattern=r"^[A-Za-z]+$")
     reg_number:       str | None = Field(default=None, max_length=100)
-    regulator:        str | None = Field(default=None, max_length=100)
+    # A catalog.regulator code (BOM, FSC, ...), from GET /access-requests/regulators (db/097).
+    regulator:        str | None = Field(default=None, max_length=10)
     website:          str | None = Field(default=None, max_length=300)
     contact_name:     str = Field(min_length=2, max_length=200)
     contact_email:    str = Field(max_length=254)
@@ -85,6 +86,17 @@ class AccessRequestBody(BaseModel):
     def _type(cls, v: str) -> str:
         if v not in INSTITUTION_TYPES:
             raise ValueError(f"institution_type must be one of {sorted(INSTITUTION_TYPES)}")
+        return v
+
+    @field_validator("regulator")
+    @classmethod
+    def _regulator(cls, v: str | None) -> str | None:
+        v = _opt(v)
+        if v is None:
+            return None
+        v = v.upper()
+        if not re.fullmatch(r"[A-Z]{2,10}", v):
+            raise ValueError("Choose your regulator from the list")
         return v
 
     @field_validator("contact_email")
@@ -179,6 +191,13 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
     reference: str | None = None
     try:
         with service_session() as conn:
+            # Checked here, not left to the foreign key: an IntegrityError below means "the same
+            # email applied at the same moment" and is answered as received, which would drop
+            # the application silently.
+            if body.regulator is not None and conn.execute(
+                text("SELECT 1 FROM catalog.regulator WHERE code = :c"), {"c": body.regulator},
+            ).fetchone() is None:
+                raise HTTPException(status_code=422, detail="Choose your regulator from the list.")
             # One open application per contact email: a repeat is answered the same way and
             # changes nothing (no enumeration, no duplicate work for staff).
             if conn.execute(
@@ -203,7 +222,7 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
                     """),
                     {"id": rid, "name": body.institution_name, "type": body.institution_type,
                      "country": body.country, "reg": _opt(body.reg_number),
-                     "regulator": _opt(body.regulator), "website": body.website,
+                     "regulator": body.regulator, "website": body.website,
                      "cname": body.contact_name, "email": body.contact_email,
                      "phone": _opt(body.contact_phone), "role": _opt(body.contact_role),
                      "a2name": body.second_admin_name, "a2email": body.second_admin_email,
@@ -236,6 +255,18 @@ async def _notify_staff(reference: str, institution_name: str) -> None:
         )
     except EmailNotSent:
         log.error("access_request_notify_failed", reference=reference)
+
+
+@router.get("/regulators")
+@limiter.limit("60/minute")
+async def regulators(request: Request, response: Response) -> list[dict[str, str]]:
+    """The picklist for the application form (public, like the form). catalog.regulator."""
+    with service_session() as conn:
+        rows = conn.execute(text(
+            "SELECT code, name, country FROM catalog.regulator ORDER BY country, name"
+        )).mappings().all()
+    response.headers["Cache-Control"] = "public, max-age=3600"
+    return [dict(r) for r in rows]
 
 
 class VerifyBody(BaseModel):

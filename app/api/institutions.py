@@ -52,6 +52,8 @@ async def get_my_institution(
                     reg_number,
                     country,
                     regulator,
+                    (SELECT r.name FROM catalog.regulator r
+                      WHERE r.code = institution.regulator) AS regulator_name,
                     website,
                     deployment_model,
                     modules,
@@ -96,7 +98,8 @@ async def get_my_institution(
         "institution_type":      r["institution_type"],
         "reg_number":            r["reg_number"],
         "country":               r["country"],
-        "regulator":             r["regulator"],
+        "regulator":             r["regulator"],        # catalog.regulator code (db/097)
+        "regulator_name":        r["regulator_name"],
         "website":               r["website"],
         "deployment_model":      r["deployment_model"],
         "modules":               r["modules"] if isinstance(r["modules"], list) else [],

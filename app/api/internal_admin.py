@@ -480,7 +480,10 @@ def _q_access_requests_list(conn: Session, args: dict, actor: str) -> list[dict]
         raise ChannelError(422, "invalid_field", f"status must be one of {sorted(ACCESS_FILTERS)}")
     rows = conn.execute(text("""
         SELECT id AS request_id, reference, institution_name, institution_type, country,
-               reg_number, regulator, website, contact_name, contact_email, contact_phone,
+               reg_number, regulator,
+               (SELECT r.name FROM catalog.regulator r WHERE r.code = access_request.regulator)
+                 AS regulator_name,
+               website, contact_name, contact_email, contact_phone,
                contact_role, second_admin_name, second_admin_email, provisioned_admins,
                message, status, verified_at, reviewed_by, reviewed_at, review_note,
                provisioned_by, provisioned_at, contract_reference, institution_id,
