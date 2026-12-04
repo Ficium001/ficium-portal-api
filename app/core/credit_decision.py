@@ -104,7 +104,8 @@ def list_decisions(conn: Session, institution_id: str, pipeline_id: str) -> list
         text("""
             SELECT cd.id, cd.outcome, cd.conditions, cd.reason, cd.external_reference,
                    cd.source, cd.decided_at, cd.created_at, cd.approval_instance_id,
-                   portal_admin.get_user_display_name(cd.recorded_by) AS recorded_by_name
+                   institution.user_display_name(cd.institution_id, cd.recorded_by)
+                     AS recorded_by_name
               FROM marketplace.credit_decision cd
              WHERE cd.pipeline_id = CAST(:pid AS uuid)
                AND cd.institution_id = CAST(:iid AS uuid)

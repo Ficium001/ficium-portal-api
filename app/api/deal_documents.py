@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
@@ -106,8 +107,28 @@ def _doc(conn: Session, iid: str, pid: str, doc_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
 def _prefix(iid: str, pid: str, doc_id: str) -> str:
-    return f"{iid}/deals/{pid}/{doc_id}/"
+    """Every id is normalised through uuid.UUID so nothing but hex and dashes reaches
+    a storage key (CAST accepts '{...}' and upper case; a key must not)."""
+    try:
+        ids = [str(uuid.UUID(str(v))) for v in (iid, pid, doc_id)]
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Document not found.") from None
+    return "{}/deals/{}/{}/".format(*ids)
+
+
+def _safe_ext(name: str) -> str:
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return ext if re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
+
+
+def _is_own_file(path: str, iid: str, pid: str, doc_id: str) -> bool:
+    """Exactly the shape upload-url hands out — no '..', no extra folders."""
+    return re.fullmatch(re.escape(_prefix(iid, pid, doc_id)) + _UUID + r"\.[a-z0-9]{1,8}",
+                        path) is not None
 
 
 # ── Deal checklist ────────────────────────────────────────────────────────────
@@ -124,8 +145,10 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
                    dd.uploaded_at, dd.reviewed_at, dd.review_note,
                    dd.uploaded_by, dd.reviewed_by,
                    dd.uploaded_via, dd.source, dd.document_date,
-                   portal_admin.get_user_display_name(dd.uploaded_by) AS uploaded_by_name,
-                   portal_admin.get_user_display_name(dd.reviewed_by) AS reviewed_by_name,
+                   institution.user_display_name(dd.institution_id, dd.uploaded_by)
+                     AS uploaded_by_name,
+                   institution.user_display_name(dd.institution_id, dd.reviewed_by)
+                     AS reviewed_by_name,
                    r.id AS requirement_id, r.name, r.description, r.provided_by, r.mandatory,
                    r.position, r.stage_def_id, r.document_type, r.max_age_days,
                    sd.label AS stage_label, sd.position AS stage_position,
@@ -157,8 +180,7 @@ async def deal_document_upload_url(
         doc = _doc(conn, iid, pipeline_id, doc_id)
     if doc["status"] == "verified":
         raise HTTPException(status_code=409, detail=_ERRORS["DOC_ALREADY_VERIFIED"][1])
-    name = str(body.get("file_name") or "file")
-    ext = name.rsplit(".", 1)[-1].lower()[:8] if "." in name else "bin"
+    ext = _safe_ext(str(body.get("file_name") or "file"))
     return await storage_signed_upload_url(f"{_prefix(iid, pipeline_id, doc_id)}{uuid.uuid4()}.{ext}")
 
 
@@ -168,7 +190,7 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
         _doc(conn, iid, pipeline_id, doc_id)
         if action == "receive":
             path = str(body.get("storage_path") or "")
-            if not path.startswith(_prefix(iid, pipeline_id, doc_id)):
+            if not _is_own_file(path, iid, pipeline_id, doc_id):
                 raise HTTPException(status_code=422, detail="That file doesn't belong to this document.")
         try:
             result = conn.execute(text("""

@@ -98,20 +98,19 @@ def _conn(session):
     return _dep
 
 
-def test_platform_admin_group_comes_from_portal_admin():
-    grp = {"slug": "super_admin", "module_permissions": ["*"], "user_type": "admin"}
-    session = RecordingSession(_Result(row=SimpleNamespace(grp=grp)))
+def test_my_group_never_reads_the_retired_admin_tables():
+    """Ficium staff are not portal members; the old admin_users path (always empty) is gone
+    (db/091). A login with no membership simply has no group."""
+    session = RecordingSession(_Result(), _Result())
     app.dependency_overrides[current_claims] = _claims()
     app.dependency_overrides[tenant_conn] = _conn(session)
     try:
         r = TestClient(app, raise_server_exceptions=False).get("/members/my-group")
     finally:
         app.dependency_overrides.clear()
-    assert r.status_code == 200
-    assert r.json()["module_permissions"] == ["*"]
+    assert r.status_code == 200 and r.json() is None
     sql = " ".join(session.sql)
-    assert "portal_admin.admin_users" in sql and "portal_admin.user_groups" in sql
-    assert "u.group_id" in sql  # the new link; the old one was system_group_id
+    assert "admin_users" not in sql and "institution.member" in sql
 
 
 def test_member_login_history_reads_auth_portal_and_keeps_its_shape():
@@ -162,3 +161,22 @@ def test_member_login_history_reads_auth_portal_and_keeps_its_shape():
     sql = " ".join(service.sql)
     assert "auth_portal.auth_audit_events" in sql and "'login.success', 'login.failed'" in sql
     assert not any("auth_portal" in q for q in tenant.sql), "tenant must not touch auth_portal"
+
+
+# Dropped by db/092 (legacy in-database admin model). portal_admin.user_groups,
+# commission_event and set_updated_at remain until phase B3.
+_DROPPED_092 = re.compile(
+    r"portal_admin\.(?:admin_users|admin_roles|admin_sessions|admin_dual_control_actions|"
+    r"admin_audit_log|is_admin|has_permission|my_role_slug|my_permissions|get_user_display_name|"
+    r"get_my_group|get_user_groups|get_institutions|admin_\w+_dual_control)\b"
+    r"|\bget_admin_(?:audit|dual_control|me|metrics|roles|sessions|users)\b|\bdetect_portal_user_type\b"
+)
+
+
+def test_no_code_uses_the_legacy_admin_model_dropped_by_092():
+    offenders = []
+    for path in APP_DIR.rglob("*.py"):
+        for no, line in enumerate(path.read_text().splitlines(), 1):
+            if _DROPPED_092.search(line.split("#", 1)[0]):
+                offenders.append(f"{path.relative_to(APP_DIR.parent)}:{no}: {line.strip()}")
+    assert not offenders, "Objects dropped by db/092 still referenced:\n" + "\n".join(offenders)

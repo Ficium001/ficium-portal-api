@@ -53,6 +53,7 @@ from ..core import api_traffic
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.security import TokenError, verify_token
+from ..core.storage import DOC_UPLOAD_TYPES
 
 log = structlog.get_logger()
 router = APIRouter(prefix="/internal/admin/v1", tags=["internal-admin"], include_in_schema=False)
@@ -227,7 +228,7 @@ async def _q_document_download(conn: Session, args: dict, actor: str) -> dict:
 DOC_CODE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 INSTITUTION_TYPES = ("commercial_bank", "fintech", "micro_credit", "leasing", "insurance",
                      "cooperative", "other")
-UPLOAD_TYPES = {"application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg"}
+UPLOAD_TYPES = DOC_UPLOAD_TYPES
 
 
 def _q_doc_types_list(conn: Session, args: dict, actor: str) -> list[dict]:
@@ -631,7 +632,7 @@ def _c_document_register(conn: Session, args: dict, ctx: dict) -> dict:
             storage_path = EXCLUDED.storage_path, file_name = EXCLUDED.file_name,
             mime_type = EXCLUDED.mime_type, status = 'pending', expiry_date = EXCLUDED.expiry_date,
             uploaded_by = NULL, uploaded_by_staff = EXCLUDED.uploaded_by_staff, uploaded_at = now(),
-            rejection_reason = NULL, reviewed_by = NULL, reviewed_by_staff = NULL, reviewed_at = NULL
+            rejection_reason = NULL, reviewed_by_staff = NULL, reviewed_at = NULL
         RETURNING id, institution_id, status, file_name, expiry_date, uploaded_at
     """), {"iid": iid, "dt": dt, "path": path, "name": name, "mime": mime,
            "expiry": expiry, "by": ctx["checker"]}).fetchone()
