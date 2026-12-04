@@ -34,6 +34,11 @@ def _creds() -> tuple[str, str]:
 
 
 def _headers(key: str, **extra: str) -> dict[str, str]:
+    """Supabase's secret keys (sb_secret_...) are not JWTs and go on the apikey header only;
+    sent as a Bearer token they are rejected. The legacy service_role key is a JWT and keeps
+    both headers, so the key can be swapped in Doppler with no code change either way."""
+    if key.startswith("sb_"):
+        return {"apikey": key, **extra}
     return {"apikey": key, "Authorization": f"Bearer {key}", **extra}
 
 
