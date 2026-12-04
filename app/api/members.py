@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
+from ..core.pending import pending_actions
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
 
@@ -168,32 +169,8 @@ async def list_members(
 async def list_pending_member_actions(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
-    """Pending user.create and user.assign_group actions for this institution."""
-    rows = conn.execute(
-        text("""
-            SELECT
-                id, action_category, action_status, maker_id, maker_role,
-                institution_id, initiated_at, resource_type, resource_id,
-                payload, payload_before, checker_id, checker_role,
-                checker_note, checked_at, expires_at, executed_at,
-                execution_error, created_at
-            FROM institution.pending_actions
-            WHERE action_status = 'pending'
-              AND action_category IN ('user.create', 'user.assign_group')
-            ORDER BY initiated_at DESC
-        """)
-    ).fetchall()
-    result = []
-    for r in rows:
-        m = dict(r._mapping)
-        for k in ("id", "maker_id", "institution_id", "checker_id", "resource_id"):
-            if m.get(k) is not None:
-                m[k] = str(m[k])
-        for k in ("initiated_at", "checked_at", "expires_at", "executed_at", "created_at"):
-            if m.get(k) is not None:
-                m[k] = m[k].isoformat()
-        result.append(m)
-    return result
+    """Pending user changes (four-eyes) for this institution, from governance.action."""
+    return pending_actions(conn, "user.")
 
 
 # =============================================================================
