@@ -8,9 +8,14 @@ refused (mark a test with @pytest.mark.real_live_check to do the same).
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import pytest
+
+# Route tests have no database: the approval outbox loop (app/core/approval_outbox.py)
+# would start with every TestClient and fail against it. Its own tests call it directly.
+os.environ.setdefault("APPROVAL_OUTBOX_ENABLED", "false")
 
 
 def pytest_configure(config: pytest.Config) -> None:
