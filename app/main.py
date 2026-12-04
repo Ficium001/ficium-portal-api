@@ -48,7 +48,7 @@ from .api.product_limits import router as product_limits_router
 from .api.request_chat import router as request_chat_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.webhooks import router as webhooks_router
-from .core import api_traffic
+from .core import api_traffic, approval_outbox
 from .core.config import settings
 from .core.db import close_pool, init_pool
 from .core.observability import (
@@ -76,6 +76,9 @@ async def lifespan(app: FastAPI):
     maintenance_task: asyncio.Task[None] | None = None
     if settings.maintenance_close_expired_enabled:
         maintenance_task = asyncio.create_task(maintenance.run_forever(stop))
+    outbox_task: asyncio.Task[None] | None = None
+    if settings.approval_outbox_enabled:
+        outbox_task = asyncio.create_task(approval_outbox.run_forever(stop))
     # Origination stops at the bid without these: borrowers get 503 on accept, uploads are off.
     # Loud on every boot in production so a missing env var can't hide.
     if settings.env == "production":
@@ -89,6 +92,7 @@ async def lifespan(app: FastAPI):
              integration_acceptance=settings.integration_acceptance_enabled,
              integration_documents=settings.integration_documents_enabled,
              maintenance_close_expired=settings.maintenance_close_expired_enabled,
+             approval_outbox=settings.approval_outbox_enabled,
              integration_inbound=bool(settings.integration_inbound_keys))
     yield
     stop.set()
@@ -96,6 +100,8 @@ async def lifespan(app: FastAPI):
         await dispatcher
     if maintenance_task is not None:
         await maintenance_task
+    if outbox_task is not None:
+        await outbox_task
     await traffic_task
     close_pool()
     log.info("portal_api_stopped")
