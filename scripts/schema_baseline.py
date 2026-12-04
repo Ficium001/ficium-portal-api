@@ -65,7 +65,6 @@ SCHEMAS = (
     "integration",
     "marketplace",
     "ops",
-    "portal_admin",
     "public",
 )
 PG_IMAGE = "postgres:17-alpine"
