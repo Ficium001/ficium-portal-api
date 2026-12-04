@@ -118,6 +118,12 @@ class Settings(BaseSettings):
     maintenance_close_expired_enabled: bool = False
     maintenance_interval_s: float = 300.0
 
+    # ── Approval / e-sign outbox -> portal notifications, plus the SLA and expiry sweeps
+    #    (app/core/approval_outbox.py). Only writes notifications and the engine's own
+    #    overdue transitions; safe with several replicas.
+    approval_outbox_enabled: bool = True
+    approval_outbox_interval_s: float = 60.0
+
     # ── Autobid engine (app/core/autobid_engine.py). Global kill switch; each bank still has
     #    to be licensed (AUTOBID) and switch autobid on with four eyes before anything happens.
     autobid_engine_enabled: bool = True
