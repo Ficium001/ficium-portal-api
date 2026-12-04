@@ -26,8 +26,10 @@ GOOD = {
     "institution_name": "ZZ Bank", "institution_type": "commercial_bank", "country": "mu",
     "contact_name": "Ada Lovelace", "contact_email": " Ada@ZZBank.mu ",
     "second_admin_name": "Grace Hopper", "second_admin_email": "Grace@ZZBank.mu",
-    "regulator": "Bank of Mauritius", "website": "https://zzbank.mu",
+    "regulator": "bom", "website": "https://zzbank.mu",
 }
+REGULATORS = [{"code": "BOM", "name": "Bank of Mauritius", "country": "MU"},
+              {"code": "FSC", "name": "Financial Services Commission", "country": "MU"}]
 
 
 class Svc:
@@ -40,7 +42,11 @@ class Svc:
         q, p = " ".join(str(stmt).split()), params or {}
         self.sql.append((q, p))
         row = None
-        if q.startswith("SELECT 1 FROM institution.access_request"):
+        if q.startswith("SELECT 1 FROM catalog.regulator"):
+            row = SimpleNamespace(x=1) if p.get("c") in {r["code"] for r in REGULATORS} else None
+        elif q.startswith("SELECT code, name, country FROM catalog.regulator"):
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: REGULATORS))
+        elif q.startswith("SELECT 1 FROM institution.access_request"):
             row = self.open_row
         elif q.startswith("INSERT INTO institution.access_request"):
             row = SimpleNamespace(reference="AB12CD34EF")
@@ -192,3 +198,50 @@ def test_the_public_endpoints_grant_no_browser_origin_of_their_own(path: str) ->
     post = c.post(path, json={}, headers={"Origin": "https://site.example"})
     assert "access-control-allow-origin" not in pre.headers
     assert "access-control-allow-origin" not in post.headers
+
+
+# ── Regulator picklist (db/097) ───────────────────────────────────────────────
+
+def _insert_params(svc: Svc) -> dict[str, Any]:
+    return next(p for q, p in svc.sql if q.startswith("INSERT INTO institution.access_request"))
+
+
+def test_regulator_is_stored_as_its_catalog_code() -> None:
+    svc = Svc()
+    r, _ = _call(svc, "/access-requests", GOOD)
+    assert r.status_code == 202, r.text
+    assert _insert_params(svc)["regulator"] == "BOM"
+
+
+def test_regulator_may_be_left_out() -> None:
+    svc = Svc()
+    r, _ = _call(svc, "/access-requests", {**GOOD, "regulator": "  "})
+    assert r.status_code == 202 and _insert_params(svc)["regulator"] is None
+
+
+@pytest.mark.parametrize("value", ["Bank of Mauritius", "B0M", "X"])
+def test_free_text_regulator_is_refused(value: str) -> None:
+    r, _ = _call(Svc(), "/access-requests", {**GOOD, "regulator": value})
+    assert r.status_code == 422
+
+
+def test_unknown_regulator_code_is_refused_not_silently_dropped() -> None:
+    # The FK would raise IntegrityError, which this endpoint answers as "received" (duplicate
+    # race). The explicit check makes it a clear 422 and nothing is written.
+    svc = Svc()
+    r, _ = _call(svc, "/access-requests", {**GOOD, "regulator": "ZZZ"})
+    assert r.status_code == 422 and "regulator" in r.text
+    assert svc.writes() == []
+
+
+def test_regulator_picklist_is_public_and_cacheable() -> None:
+    svc = Svc()
+
+    @contextmanager
+    def _session():  # noqa: ANN202
+        yield svc
+
+    with patch.object(ar, "service_session", _session):
+        r = TestClient(app).get("/access-requests/regulators")
+    assert r.status_code == 200 and r.json() == REGULATORS
+    assert "max-age=3600" in r.headers["cache-control"]
