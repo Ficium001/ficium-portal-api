@@ -132,7 +132,7 @@ jobs:
         with:
           python-version: "3.15"
       - run: pip install -r requirements-dev.txt
-      - name: Pilot bank is ready
+      - name: Every live bank can bid (documents approved or waived)
         env:
           PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
         run: pytest tests/test_go_live.py -v --tb=short
