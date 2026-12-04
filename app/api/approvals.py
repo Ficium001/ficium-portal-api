@@ -502,7 +502,7 @@ async def provision_user_from_action(
              group_id)
         VALUES (:iid, :uid, :email, :full_name, 'member',
                 false, true, :cgid, :mrole,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin' LIMIT 1))
+                (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1))
     """)
     member_params = {"iid": institution_id, "email": email, "full_name": full_name,
                      "cgid": custom_group_id, "mrole": member_role}

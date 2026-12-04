@@ -156,9 +156,9 @@ def tenant_session(claims: dict[str, Any]) -> Generator[Session]:
     session state between transactions anyway.
 
     NOTE: `authenticated` must hold USAGE + the necessary table grants on
-    every schema the routers touch (admin, catalog, identity, institution,
-    marketplace, governance, portal_admin). Migrations 09 and 10 establish
-    these grants and the catalog read policies. Privileged work that must
+    every schema the routers touch (catalog, institution, marketplace,
+    governance, billing, audit). Migrations establish these grants and the
+    read policies. Privileged work that must
     bypass RLS uses service_session() instead.
     """
     SessionLocal = _session_or_raise()

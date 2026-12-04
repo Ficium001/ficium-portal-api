@@ -432,7 +432,7 @@ def _v1_require_booking_permission(claims: dict[str, Any]) -> bool:
                     SELECT COALESCE(cg.module_permissions, pg.module_permissions, '{}'::text[]) AS modules
                       FROM institution.member m
                       LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
-                      LEFT JOIN portal_admin.user_groups pg ON pg.id = m.group_id
+                      LEFT JOIN institution.system_group pg ON pg.id = m.group_id
                      WHERE m.auth_user_id = CAST(:uid AS uuid) AND m.active
                      LIMIT 1
                 """),
@@ -580,7 +580,7 @@ def record_pipeline_credit_decision(
                     SELECT COALESCE(cg.module_permissions, pg.module_permissions, '{}'::text[]) AS modules
                       FROM institution.member m
                       LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
-                      LEFT JOIN portal_admin.user_groups pg ON pg.id = m.group_id
+                      LEFT JOIN institution.system_group pg ON pg.id = m.group_id
                      WHERE m.auth_user_id = CAST(:uid AS uuid) AND m.active
                      LIMIT 1
                 """),

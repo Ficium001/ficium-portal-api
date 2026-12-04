@@ -73,7 +73,7 @@ def _seed_tenant(cur) -> None:
           (id, institution_id, auth_user_id, email, full_name, role,
            is_primary_admin, active, group_id)
         VALUES (%s,%s,%s,'seed@zz.mu','Seed Admin','admin',true,true,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin'))
+                (SELECT id FROM institution.system_group WHERE slug = 'institution_admin'))
         ON CONFLICT (id) DO NOTHING
     """, (MCB_ADMIN_MEMBER_ID, MCB_INSTITUTION_ID, MCB_ADMIN_AUTH_UID))
     make_compliant(cur, MCB_INSTITUTION_ID)
@@ -104,7 +104,7 @@ def add_member(cur, *, admin: bool, modules_group: str | None = None) -> tuple[s
           (id, institution_id, auth_user_id, email, full_name, role,
            is_primary_admin, active, group_id)
         VALUES (%s,%s,%s,%s,'ZZ','member',false,true,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = %s))
+                (SELECT id FROM institution.system_group WHERE slug = %s))
     """, (member_id, MCB_INSTITUTION_ID, auth_uid, f"zz-{member_id[:8]}@zz.mu", slug))
     return member_id, auth_uid
 

@@ -294,7 +294,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m
-                  LEFT JOIN portal_admin.user_groups g ON g.id = m.group_id
+                  LEFT JOIN institution.system_group g ON g.id = m.group_id
                  WHERE m.institution_id = i.id AND m.active AND m.deactivated_at IS NULL
                    AND (m.role = 'admin' OR g.slug = 'institution_admin')) AS active_admins,
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
@@ -327,7 +327,7 @@ def _q_groups_list(conn: Session, args: dict, actor: str) -> list[dict]:
                                           ORDER BY k)
                            FROM unnest(g.module_permissions) k
                            LEFT JOIN catalog.module cm ON cm.key = k), '[]'::jsonb) AS modules
-          FROM portal_admin.user_groups g
+          FROM institution.system_group g
          ORDER BY g.user_type, g.slug
     """)).fetchall()
     return [dict(r._mapping) for r in rows]
@@ -413,7 +413,7 @@ def _q_commission_statement(conn: Session, args: dict, actor: str) -> dict:
                e.deal_amount, e.commission_rate, e.commission_amt, e.currency,
                e.basis, e.fee_base, e.calc, e.clawback_until,
                e.status, e.invoice_ref, e.invoiced_at, e.paid_at
-          FROM portal_admin.commission_event e
+          FROM billing.commission_event e
           LEFT JOIN marketplace.request r ON r.id = e.request_id
           LEFT JOIN catalog.product p ON p.id = r.product_id
          WHERE e.institution_id = CAST(:i AS uuid)
@@ -429,7 +429,7 @@ def _q_commission_statement(conn: Session, args: dict, actor: str) -> dict:
         SELECT a.id AS adjustment_id, a.commission_id, a.pipeline_id, a.kind, a.amount, a.currency,
                a.effective_on, a.reason, a.calc, p.code AS product_code, p.label AS product_name
           FROM billing.commission_adjustment a
-          JOIN portal_admin.commission_event e ON e.id = a.commission_id
+          JOIN billing.commission_event e ON e.id = a.commission_id
           LEFT JOIN marketplace.request r ON r.id = e.request_id
           LEFT JOIN catalog.product p ON p.id = r.product_id
          WHERE a.institution_id = CAST(:i AS uuid)
@@ -1134,7 +1134,7 @@ def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: 
           (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active,
            group_id, invited_at)
         VALUES (CAST(:iid AS uuid), CAST(:uid AS uuid), :email, :name, 'admin', :primary, true,
-                (SELECT id FROM portal_admin.user_groups WHERE slug = 'institution_admin' LIMIT 1),
+                (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1),
                 now())
     """), {"iid": iid, "uid": login_id, "email": email, "name": name, "primary": primary})
     return login_id
@@ -1286,7 +1286,7 @@ def _c_institution_invite_admin(conn: Session, args: dict, ctx: dict) -> dict:
     admins = conn.execute(text("""
         SELECT count(*) AS n, coalesce(bool_or(m.is_primary_admin), false) AS has_primary
           FROM institution.member m
-          LEFT JOIN portal_admin.user_groups g ON g.id = m.group_id
+          LEFT JOIN institution.system_group g ON g.id = m.group_id
          WHERE m.institution_id = CAST(:iid AS uuid) AND m.active AND m.deactivated_at IS NULL
            AND (m.role = 'admin' OR g.slug = 'institution_admin')
     """), {"iid": iid}).fetchone()

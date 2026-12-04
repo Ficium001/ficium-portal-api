@@ -250,7 +250,7 @@ class OrphanConn(FakeConn):
         if "FROM institution.institution WHERE id" in q:
             self.sql.append((q, p))
             return _Res([SimpleNamespace(id=uuid.UUID(NEW_INST), name="MCB")])
-        if "FROM institution.member m LEFT JOIN portal_admin.user_groups" in q:
+        if "FROM institution.member m LEFT JOIN institution.system_group" in q:
             self.sql.append((q, p))
             return _Res([SimpleNamespace(n=self.admins, has_primary=self.has_primary)])
         if "FROM auth_portal.auth_users WHERE lower(email)" in q:
