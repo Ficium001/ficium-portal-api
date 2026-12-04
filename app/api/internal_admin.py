@@ -7,12 +7,12 @@ endpoints here, both POST with a JSON body:
     POST /internal/admin/v1/query     read-only ops (one row set per call)
     POST /internal/admin/v1/commands  changes; idempotent by command_id
 
-Ops: compliance.overview, documents.list, document.download, institutions.list,
-entitlements.catalog, groups.list, audit.search, access_requests.list, commission.rules,
-commission.statement, commission.preview (queries);
-document.review, access_request.review (one person); waiver.grant, waiver.revoke,
-institution.approve, institution.suspend, entitlement.set, institution.provision,
-institution.invite_admin (four-eyes).
+Ops: compliance.overview, documents.list, document.download, document.upload_url,
+doc_types.list, institutions.list, entitlements.catalog, groups.list, audit.search,
+access_requests.list, commission.rules, commission.statement, commission.preview (queries);
+document.review, document.register, access_request.review (one person); waiver.grant,
+waiver.revoke, institution.approve, institution.suspend, entitlement.set,
+institution.provision, institution.invite_admin, doc_type.set (four-eyes).
 
 Every call must pass BOTH checks, so neither a leaked signing key nor a stolen
 staff token is enough on its own:
@@ -65,6 +65,7 @@ FOUR_EYES_OPS = frozenset({
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin",
     "api_channel.resume",
+    "doc_type.set",
 })
 MAX_WAIVER_DAYS = 180
 
@@ -193,7 +194,7 @@ def _q_documents_list(conn: Session, args: dict, actor: str) -> list[dict]:
         SELECT d.id, d.institution_id, i.name AS institution_name,
                dt.code AS doc_type_code, dt.label AS doc_type_label, dt.is_mandatory,
                d.file_name, d.mime_type, d.status, d.expiry_date, d.rejection_reason,
-               d.uploaded_at, d.reviewed_at, d.reviewed_by_staff
+               d.uploaded_at, d.reviewed_at, d.reviewed_by_staff, d.uploaded_by_staff
           FROM institution.doc d
           JOIN institution.institution i ON i.id = d.institution_id
           JOIN institution.doc_type dt   ON dt.id = d.doc_type_id
@@ -219,6 +220,69 @@ async def _q_document_download(conn: Session, args: dict, actor: str) -> dict:
     _audit(conn, actor, "compliance.document_viewed", "institution_doc", doc_id,
            str(row.institution_id), {})
     return {"url": await storage_signed_url(row.storage_path, 300), "file_name": row.file_name}
+
+
+# ── Required documents and staff uploads (db/087) ─────────────────────────────
+
+DOC_CODE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
+INSTITUTION_TYPES = ("commercial_bank", "fintech", "micro_credit", "leasing", "insurance",
+                     "cooperative", "other")
+UPLOAD_TYPES = {"application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg"}
+
+
+def _q_doc_types_list(conn: Session, args: dict, actor: str) -> list[dict]:
+    rows = conn.execute(text("""
+        SELECT id, code, label, description, is_mandatory, applies_to, sort_order,
+               retired_at, updated_at, updated_by,
+               (SELECT count(*) FROM institution.doc d WHERE d.doc_type_id = dt.id) AS documents
+          FROM institution.doc_type dt
+         ORDER BY retired_at NULLS FIRST, sort_order, code
+    """)).fetchall()
+    return [dict(r._mapping) for r in rows]
+
+
+def _active_doc_type(conn: Session, doc_type_id: str) -> Any:
+    row = conn.execute(text("""
+        SELECT id, code FROM institution.doc_type
+         WHERE id = CAST(:id AS uuid) AND retired_at IS NULL
+    """), {"id": doc_type_id}).fetchone()
+    if row is None:
+        raise ChannelError(422, "invalid_field", "That document type does not exist or is retired.")
+    return row
+
+
+def _institution_exists(conn: Session, iid: str) -> None:
+    if conn.execute(text("SELECT 1 FROM institution.institution WHERE id = CAST(:i AS uuid)"),
+                    {"i": iid}).fetchone() is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+
+
+def _file_name(v: Any) -> str:
+    name = str(v or "").strip()
+    if not 1 <= len(name) <= 200 or "/" in name or "\\" in name or name.startswith("."):
+        raise ChannelError(422, "invalid_field", "file_name is not valid")
+    return name
+
+
+def _staff_upload_prefix(iid: str, doc_type_id: str) -> str:
+    return f"{iid}/staff/{doc_type_id}/"
+
+
+async def _q_document_upload_url(conn: Session, args: dict, actor: str) -> dict:
+    """A one-time link for Ficium staff to upload a bank's document straight to storage.
+    Nothing is recorded as the bank's document until document.register."""
+    from ..core.storage import storage_signed_upload_url
+
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    dt = _uuid(args.get("doc_type_id"), "doc_type_id")
+    _file_name(args.get("file_name"))
+    ext = UPLOAD_TYPES.get(str(args.get("mime_type") or ""))
+    if ext is None:
+        raise ChannelError(422, "invalid_field", "Upload a PDF, PNG or JPEG file.")
+    _institution_exists(conn, iid)
+    _active_doc_type(conn, dt)
+    path = f"{_staff_upload_prefix(iid, dt)}{uuid.uuid4()}.{ext}"
+    return await storage_signed_upload_url(path, upsert=False)
 
 
 def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
@@ -453,6 +517,7 @@ def _q_traffic_overview(conn: Session, args: dict, actor: str) -> dict:
 SYNC_QUERIES: dict[str, Callable[[Session, dict, str], Any]] = {
     "compliance.overview": _q_compliance_overview,
     "documents.list": _q_documents_list,
+    "doc_types.list": _q_doc_types_list,
     "institutions.list": _q_institutions_list,
     "access_requests.list": _q_access_requests_list,
     "entitlements.catalog": _q_entitlements_catalog,
@@ -473,6 +538,8 @@ async def query(request: Request) -> JSONResponse:
         with service_session() as conn:
             if op == "document.download":
                 result = await _q_document_download(conn, body["args"], claims["sub"])
+            elif op == "document.upload_url":
+                result = await _q_document_upload_url(conn, body["args"], claims["sub"])
             elif op in SYNC_QUERIES:
                 result = SYNC_QUERIES[op](conn, body["args"], claims["sub"])
             else:
@@ -508,6 +575,12 @@ def _c_document_review(conn: Session, args: dict, ctx: dict) -> dict:
             expiry = date.fromisoformat(str(expiry))
         except ValueError as e:
             raise ChannelError(422, "invalid_field", "expiry_date must be YYYY-MM-DD") from e
+    up = conn.execute(text(
+        "SELECT uploaded_by_staff FROM institution.doc WHERE id = CAST(:id AS uuid)"
+    ), {"id": doc_id}).fetchone()
+    uploader = getattr(up, "uploaded_by_staff", None) if up is not None else None
+    if uploader is not None and str(uploader) == ctx["checker"]:
+        raise ChannelError(409, "four_eyes", "You uploaded this document, so someone else must review it.")
     row = conn.execute(text("""
         UPDATE institution.doc
            SET status = :status, rejection_reason = :reason,
@@ -524,6 +597,120 @@ def _c_document_review(conn: Session, args: dict, ctx: dict) -> dict:
            str(out["institution_id"]),
            {"command_id": ctx["command_id"], "rejection_reason": reason})
     out["compliance"] = _compliance(conn, str(out["institution_id"]))
+    return out
+
+
+def _c_document_register(conn: Session, args: dict, ctx: dict) -> dict:
+    """Record a file Ficium staff uploaded for a bank (document.upload_url first). It is the
+    bank's document for that type from now on, pending review by someone else."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    dt = _uuid(args.get("doc_type_id"), "doc_type_id")
+    name = _file_name(args.get("file_name"))
+    mime = str(args.get("mime_type") or "")
+    if mime not in UPLOAD_TYPES:
+        raise ChannelError(422, "invalid_field", "Upload a PDF, PNG or JPEG file.")
+    path = str(args.get("storage_path") or "")
+    prefix = _staff_upload_prefix(iid, dt)
+    if not re.fullmatch(re.escape(prefix) + r"[0-9a-f-]{36}\.(pdf|png|jpg)", path):
+        raise ChannelError(422, "invalid_field", "storage_path does not belong to this upload.")
+    expiry = args.get("expiry_date")
+    if expiry is not None:
+        try:
+            expiry = date.fromisoformat(str(expiry))
+        except ValueError as e:
+            raise ChannelError(422, "invalid_field", "expiry_date must be YYYY-MM-DD") from e
+    _institution_exists(conn, iid)
+    code = _active_doc_type(conn, dt).code
+    row = conn.execute(text("""
+        INSERT INTO institution.doc
+            (institution_id, doc_type_id, storage_path, file_name, mime_type, status,
+             expiry_date, uploaded_by, uploaded_by_staff, uploaded_at)
+        VALUES (CAST(:iid AS uuid), CAST(:dt AS uuid), :path, :name, :mime, 'pending',
+                CAST(:expiry AS date), NULL, CAST(:by AS uuid), now())
+        ON CONFLICT (institution_id, doc_type_id) DO UPDATE SET
+            storage_path = EXCLUDED.storage_path, file_name = EXCLUDED.file_name,
+            mime_type = EXCLUDED.mime_type, status = 'pending', expiry_date = EXCLUDED.expiry_date,
+            uploaded_by = NULL, uploaded_by_staff = EXCLUDED.uploaded_by_staff, uploaded_at = now(),
+            rejection_reason = NULL, reviewed_by = NULL, reviewed_by_staff = NULL, reviewed_at = NULL
+        RETURNING id, institution_id, status, file_name, expiry_date, uploaded_at
+    """), {"iid": iid, "dt": dt, "path": path, "name": name, "mime": mime,
+           "expiry": expiry, "by": ctx["checker"]}).fetchone()
+    if row is None:
+        raise ChannelError(500, "register_failed", "The document could not be recorded.")
+    out = dict(row._mapping)
+    _audit(conn, ctx["checker"], "compliance.document_uploaded_by_staff", "institution_doc",
+           str(out["id"]), iid,
+           {"command_id": ctx["command_id"], "doc_type": code, "file_name": name})
+    out["compliance"] = _compliance(conn, iid)
+    return out
+
+
+def _c_doc_type_set(conn: Session, args: dict, ctx: dict) -> dict:
+    """Create or change a required-document type, or retire / restore it. Four-eyes: it
+    changes what every bank of that type must hold to bid (institution.compliance)."""
+    code = str(args.get("code") or "").strip()
+    if not DOC_CODE.fullmatch(code):
+        raise ChannelError(422, "invalid_field",
+                           "code must be 3-41 lower-case letters, digits or _ and start with a letter")
+    label = str(args.get("label") or "").strip()
+    if not 2 <= len(label) <= 120:
+        raise ChannelError(422, "invalid_field", "label must be 2-120 characters")
+    description = str(args.get("description") or "").strip() or None
+    if description is not None and len(description) > 500:
+        raise ChannelError(422, "invalid_field", "description must be at most 500 characters")
+    mandatory = args.get("is_mandatory")
+    if not isinstance(mandatory, bool):
+        raise ChannelError(422, "invalid_field", "is_mandatory must be true or false")
+    applies = args.get("applies_to")
+    if applies is not None:
+        if (not isinstance(applies, list) or not applies
+                or any(a not in INSTITUTION_TYPES for a in applies) or len(set(applies)) != len(applies)):
+            raise ChannelError(422, "invalid_field",
+                               f"applies_to must be null or a list of {', '.join(INSTITUTION_TYPES)}")
+    order = args.get("sort_order", 0)
+    if not isinstance(order, int) or isinstance(order, bool) or not 0 <= order <= 1000:
+        raise ChannelError(422, "invalid_field", "sort_order must be 0-1000")
+    retired = args.get("retired", False)
+    if not isinstance(retired, bool):
+        raise ChannelError(422, "invalid_field", "retired must be true or false")
+
+    existing = conn.execute(text(
+        "SELECT id, retired_at FROM institution.doc_type WHERE code = :c FOR UPDATE"
+    ), {"c": code}).fetchone()
+    params = {"c": code, "l": label, "d": description, "m": mandatory, "a": applies,
+              "o": order, "by": ctx["checker"]}
+    if existing is None:
+        if retired:
+            raise ChannelError(422, "invalid_field", "A new document type cannot start retired.")
+        row = conn.execute(text("""
+            INSERT INTO institution.doc_type
+                (code, label, description, is_mandatory, applies_to, sort_order, updated_by)
+            VALUES (:c, :l, :d, :m, CAST(:a AS text[]), :o, CAST(:by AS uuid))
+            RETURNING *
+        """), params).fetchone()
+        action = "created"
+    else:
+        row = conn.execute(text("""
+            UPDATE institution.doc_type
+               SET label = :l, description = :d, is_mandatory = :m,
+                   applies_to = CAST(:a AS text[]), sort_order = :o,
+                   retired_at = CASE WHEN :r THEN coalesce(retired_at, now()) ELSE NULL END,
+                   updated_at = now(), updated_by = CAST(:by AS uuid)
+             WHERE code = :c
+            RETURNING *
+        """), {**params, "r": retired}).fetchone()
+        action = ("retired" if retired and existing.retired_at is None
+                  else "restored" if not retired and existing.retired_at is not None else "updated")
+    if row is None:
+        raise ChannelError(500, "doc_type_failed", "The document type could not be saved.")
+    out = dict(row._mapping)
+    # Which banks it now holds back from bidding (compliance is computed, nothing to rewrite).
+    out["banks_missing_it"] = conn.execute(text("""
+        SELECT count(*) FROM institution.compliance c WHERE :c = ANY (c.missing_docs)
+    """), {"c": code}).scalar()
+    _audit(conn, ctx["checker"], f"compliance.doc_type_{action}", "doc_type", str(out["id"]), None,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "code": code,
+            "label": label, "is_mandatory": mandatory, "applies_to": applies, "retired": retired})
     return out
 
 
@@ -1133,6 +1320,8 @@ def _c_api_channel(state: str):
 
 COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "document.review": _c_document_review,
+    "document.register": _c_document_register,
+    "doc_type.set": _c_doc_type_set,
     "waiver.grant": _c_waiver_grant,
     "waiver.revoke": _c_waiver_revoke,
     "institution.approve": _c_institution_approve,

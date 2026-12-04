@@ -59,7 +59,7 @@ async def list_doc_types(
     """Ficium-seeded required document types."""
     _require_module(claims)
     result = conn.execute(
-        text("SELECT * FROM institution.doc_type ORDER BY sort_order")
+        text("SELECT * FROM institution.doc_type WHERE retired_at IS NULL ORDER BY sort_order")
     )
     return _rows(result)
 
@@ -143,7 +143,7 @@ async def register_document(
 
     # Validate doc_type exists
     dt = conn.execute(
-        text("SELECT id FROM institution.doc_type WHERE id = :id"),
+        text("SELECT id FROM institution.doc_type WHERE id = :id AND retired_at IS NULL"),
         {"id": body["doc_type_id"]},
     ).fetchone()
     if dt is None:
