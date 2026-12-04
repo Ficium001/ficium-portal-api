@@ -170,7 +170,7 @@ async def list_pending_member_actions(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """Pending user changes (four-eyes) for this institution, from governance.action."""
-    return pending_actions(conn, "category LIKE 'user.%%'", {})
+    return pending_actions(conn, "user.")
 
 
 # =============================================================================

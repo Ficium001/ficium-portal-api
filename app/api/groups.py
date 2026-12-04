@@ -66,7 +66,7 @@ async def list_pending_group_actions(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """Pending group changes (four-eyes) for this institution, from governance.action."""
-    return pending_actions(conn, "category LIKE 'group.%%'", {})
+    return pending_actions(conn, "group.")
 
 
 @router.get("/my-modules")
