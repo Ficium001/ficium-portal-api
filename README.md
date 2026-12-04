@@ -220,7 +220,7 @@ Maintenance loop (in-process, app/maintenance.py; needs MAINTENANCE_CLOSE_EXPIRE
 pip install -r requirements.txt
 pip install -r requirements-dev.txt
 
-cp .env.example .env   # fill in DATABASE_URL, APP_DATABASE_URL, etc.
+cp .env.example .env   # fill in DATABASE_URL etc.
 
 uvicorn app.main:app --reload --port 8000
 ```
@@ -243,7 +243,6 @@ CI runs ruff + mypy + pytest on every push.
 | Variable | Required | Notes |
 |---|---|---|
 | `DATABASE_URL` | Yes | Institution Supabase transaction pooler (`postgres.<ref>:6543`) |
-| `APP_DATABASE_URL` | Yes | App Supabase connection (sync + Phase 2 PII fetch) |
 | `APP_SERVICE_SECRET` | Yes | Shared secret for `X-Service-Secret` s2s auth |
 | `AUTH_JWKS_URL` | Yes | `https://ficium-auth-production.up.railway.app/.well-known/jwks.json` |
 | `AUTH_ISSUER` | Yes | `ficium-auth` |
