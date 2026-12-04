@@ -1,6 +1,8 @@
 # ADR-002: Identity Migration — Supabase auth.users → ficium-auth auth_portal.auth_users
 
-**Status:** Accepted  
+**Status:** Accepted — completed. The backfill script and its log table
+(`public._identity_migration_log`) were removed in db/095 (2026-12-04); see git
+history for `scripts/identity_backfill.py`.  
 **Date:** 2026-06-21
 
 ## Context
