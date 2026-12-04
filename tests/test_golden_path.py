@@ -129,7 +129,7 @@ def _person(
             """INSERT INTO institution.member (id, institution_id, auth_user_id, email, full_name,
                  is_primary_admin, active, group_id, member_role)
                  VALUES (CAST(:m AS uuid), CAST(:i AS uuid), CAST(:a AS uuid), :e, :n, false, true,
-                         (SELECT id FROM portal_admin.user_groups WHERE slug = :g), :r)""",
+                         (SELECT id FROM institution.system_group WHERE slug = :g), :r)""",
             {
                 "m": member_id,
                 "i": j.bank,
@@ -145,7 +145,7 @@ def _person(
             "SELECT email FROM institution.member WHERE id = CAST(:m AS uuid)", {"m": member_id}
         )[0][0]
     perms = j.sql(
-        "SELECT module_permissions FROM portal_admin.user_groups WHERE slug = :g", {"g": slug}
+        "SELECT module_permissions FROM institution.system_group WHERE slug = :g", {"g": slug}
     )
     j.people[key] = {
         "sub": auth_uid,
@@ -711,7 +711,7 @@ def _approve_stage(j: Journey, pipeline_id: str, stage_id: str, stage: dict[str,
               JOIN institution.approval_instance ai ON ai.id = asi.instance_id
               JOIN institution.approval_stage_def sd ON sd.id = asi.stage_def_id
               JOIN institution.member m ON m.institution_id = ai.institution_id AND m.active
-              LEFT JOIN portal_admin.user_groups g ON g.id = m.group_id
+              LEFT JOIN institution.system_group g ON g.id = m.group_id
              WHERE asi.instance_id = CAST(:i AS uuid) AND asi.status = 'active'
                -- the engine's own rule, not a copy of it: whoever approvals_cast would accept
                AND m.auth_user_id IS DISTINCT FROM ai.entity_maker_id

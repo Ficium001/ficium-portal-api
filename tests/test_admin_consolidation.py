@@ -163,7 +163,7 @@ def test_member_login_history_reads_auth_portal_and_keeps_its_shape():
     assert not any("auth_portal" in q for q in tenant.sql), "tenant must not touch auth_portal"
 
 
-# Dropped by db/092 (legacy in-database admin model). portal_admin.user_groups,
+# Dropped by db/092 (legacy in-database admin model). institution.system_group,
 # commission_event and set_updated_at remain until phase B3.
 _DROPPED_092 = re.compile(
     r"portal_admin\.(?:admin_users|admin_roles|admin_sessions|admin_dual_control_actions|"
@@ -180,3 +180,14 @@ def test_no_code_uses_the_legacy_admin_model_dropped_by_092():
             if _DROPPED_092.search(line.split("#", 1)[0]):
                 offenders.append(f"{path.relative_to(APP_DIR.parent)}:{no}: {line.strip()}")
     assert not offenders, "Objects dropped by db/092 still referenced:\n" + "\n".join(offenders)
+
+
+def test_no_code_uses_the_portal_admin_schema():
+    """db/093 moved the last live tables out (institution.system_group,
+    billing.commission_event); db/094 drops the schema."""
+    offenders = []
+    for path in APP_DIR.rglob("*.py"):
+        for no, line in enumerate(path.read_text().splitlines(), 1):
+            if re.search(r"\bportal_admin\.", line.split("#", 1)[0]):
+                offenders.append(f"{path.relative_to(APP_DIR.parent)}:{no}: {line.strip()}")
+    assert not offenders, "portal_admin still referenced:\n" + "\n".join(offenders)

@@ -529,7 +529,7 @@ def _q(conn: FakeConn, body: dict):
 def test_groups_list_is_read_only_and_has_no_command() -> None:
     conn = FakeConn()
     assert _q(conn, {"op": "groups.list"}).status_code == 200
-    assert any("FROM portal_admin.user_groups" in q for q, _ in conn.sql)
+    assert any("FROM institution.system_group" in q for q, _ in conn.sql)
     assert "group.set_modules" not in internal_admin.COMMANDS
     assert not any(op.startswith("group.") for op in internal_admin.COMMANDS)
 

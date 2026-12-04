@@ -94,7 +94,7 @@ async def get_my_group(
     if row and row.grp:
         return row.grp
 
-    # 2. Platform system group fallback (group_id -> portal_admin.user_groups)
+    # 2. Ficium system group fallback (member.group_id -> institution.system_group)
     row = conn.execute(
         text("""
             SELECT jsonb_build_object(
@@ -107,7 +107,7 @@ async def get_my_group(
                 'is_system',          ug.is_system
             ) AS grp
             FROM  institution.member im
-            JOIN  portal_admin.user_groups ug ON ug.id = im.group_id
+            JOIN  institution.system_group ug ON ug.id = im.group_id
             WHERE im.auth_user_id = :uid
               AND im.active       = true
             LIMIT 1
