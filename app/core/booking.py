@@ -128,7 +128,8 @@ def get_booking(conn: Session, institution_id: str, pipeline_id: str) -> dict[st
                    b.disbursed_on, b.monthly_amount, b.term_months, b.notes, b.source,
                    b.corrected_count, b.closed_on, b.closure_reason, b.closed_source,
                    b.created_at, b.updated_at,
-                   portal_admin.get_user_display_name(b.recorded_by) AS recorded_by_name
+                   institution.user_display_name(b.institution_id, b.recorded_by)
+                     AS recorded_by_name
               FROM marketplace.loan_booking b
              WHERE b.pipeline_id = CAST(:pid AS uuid)
                AND b.institution_id = CAST(:iid AS uuid)

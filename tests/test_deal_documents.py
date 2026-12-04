@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
@@ -150,6 +151,17 @@ def test_upload_url_rejects_unsupported_type_and_size() -> None:
     assert ok.status_code == 200 and ok.json()["storage_path"].startswith(PREFIX)
 
 
+def test_upload_url_file_name_cannot_steer_the_storage_key() -> None:
+    signer = AsyncMock(return_value={"upload_url": "u", "storage_path": "p"})
+    with client(Fake()) as c, patch("app.api.deal_documents.storage_signed_upload_url", signer):
+        r = c.post(f"/pipelines/{DEAL}/documents/{DOC}/upload-url",
+                   json={"file_name": "a.pdf/../../x", "mime_type": "application/pdf",
+                         "file_size": 10})
+    assert r.status_code == 200
+    path = signer.await_args.args[0]
+    assert path.startswith(PREFIX) and ".." not in path and path.endswith(".bin")
+
+
 def test_upload_url_refused_for_verified_document() -> None:
     with client(Fake(doc_status="verified")) as c:
         r = c.post(f"/pipelines/{DEAL}/documents/{DOC}/upload-url",
@@ -170,10 +182,25 @@ def test_receive_accepts_its_own_file_and_audits() -> None:
     f = Fake()
     with client(f) as c:
         r = c.post(f"/pipelines/{DEAL}/documents/{DOC}/receive",
-                   json={"storage_path": PREFIX + "x.pdf", "file_name": "x.pdf",
-                         "mime_type": "application/pdf", "file_size": 1000})
+                   json={"storage_path": PREFIX + "0b6f3c1e-5d2a-4c8e-9f10-1a2b3c4d5e6f.pdf",
+                         "file_name": "x.pdf", "mime_type": "application/pdf", "file_size": 1000})
     assert r.status_code == 200, r.text
     assert any("audit.event" in q for q in f.sql)
+
+
+@pytest.mark.parametrize("tail", [
+    "x.pdf",                                                   # not a name upload-url hands out
+    "../../../other-bank/doc.pdf",                             # climbs out of the prefix
+    "0b6f3c1e-5d2a-4c8e-9f10-1a2b3c4d5e6f.pdf/../../x.pdf",
+    "sub/0b6f3c1e-5d2a-4c8e-9f10-1a2b3c4d5e6f.pdf",
+])
+def test_receive_accepts_only_the_exact_upload_shape(tail: str) -> None:
+    f = Fake()
+    with client(f) as c:
+        r = c.post(f"/pipelines/{DEAL}/documents/{DOC}/receive",
+                   json={"storage_path": PREFIX + tail, "file_name": "x.pdf"})
+    assert r.status_code == 422
+    assert not any("deal_document_act" in q for q in f.sql)
 
 
 def test_rule_errors_are_mapped() -> None:

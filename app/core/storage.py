@@ -20,6 +20,9 @@ from fastapi import HTTPException
 
 BUCKET = "institution-docs"
 
+# Compliance files a bank or Ficium staff may upload: mime type -> stored extension.
+DOC_UPLOAD_TYPES = {"application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg"}
+
 
 def _creds() -> tuple[str, str]:
     url = os.environ.get("PORTAL_SUPABASE_URL")

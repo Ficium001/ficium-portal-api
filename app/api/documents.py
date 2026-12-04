@@ -2,7 +2,6 @@
 # ficium-portal-api — Documents router
 #
 # Module gate:  inst:documents  (institution members)
-#               admin role      (approve / reject)
 #
 # Storage:      Supabase Storage — files uploaded client-side via signed URL.
 #               This router manages the metadata row only.
@@ -12,24 +11,30 @@
 #   GET  /documents                    — institution's documents + status
 #   POST /documents                    — register uploaded doc (metadata only)
 #   GET  /documents/compliance         — compliance gate status for caller's institution
-#   POST /documents/{id}/review        — admin: approve or reject a document
+#   POST /documents/upload-url         — one-time signed upload slot in the bank's own folder
+#   GET  /documents/{id}/download      — short-lived signed link to the bank's own file
+#
+# Review (approve / reject) is Ficium staff only, four-eyes, through the admin
+# channel (internal_admin command document.review). Banks never review.
 # =============================================================================
 
 from __future__ import annotations
+
+import re
+import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..core.db import service_session
-from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..core.storage import storage_signed_upload_url, storage_signed_url
+from ..core.storage import DOC_UPLOAD_TYPES, storage_signed_upload_url, storage_signed_url
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
-_MODULE  = "inst:documents"
-_ADMINS  = INSTITUTION_ADMIN_ROLES
+_MODULE = "inst:documents"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_EXTS = "|".join(sorted(set(DOC_UPLOAD_TYPES.values())))
 
 
 def _rows(result) -> list[dict]:
@@ -47,6 +52,26 @@ def _institution_id(claims: dict) -> str:
     if not iid:
         raise HTTPException(status_code=403, detail="No institution context.")
     return iid
+
+
+def _doc_type_id(v: object) -> str:
+    """A doc type id goes into a storage path, so it must be a plain uuid."""
+    try:
+        return str(uuid.UUID(str(v)))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid doc_type_id.") from None
+
+
+def _upload_path(institution_id: str, doc_type_id: str) -> str:
+    """The only shape a bank's own compliance file may have: its folder, the type's
+    folder, a fresh uuid. Built here, checked again at register, so a bank can never
+    point its row at another bank's file (download signs whatever the row holds)."""
+    return f"{institution_id}/{doc_type_id}/"
+
+
+def _owns_path(institution_id: str, doc_type_id: str, path: str) -> bool:
+    prefix = re.escape(_upload_path(institution_id, doc_type_id))
+    return re.fullmatch(prefix + _UUID + rf"\.({_EXTS})", path) is not None
 
 
 # ─── GET /documents/types ──────────────────────────────────────────────────────
@@ -141,10 +166,17 @@ async def register_document(
     if missing:
         raise HTTPException(status_code=422, detail=f"Missing fields: {sorted(missing)}")
 
-    # Validate doc_type exists
+    doc_type_id  = _doc_type_id(body["doc_type_id"])
+    storage_path = str(body["storage_path"])
+    if not _owns_path(str(institution_id), doc_type_id, storage_path):
+        raise HTTPException(status_code=422, detail="That file doesn't belong to this upload.")
+    file_name = str(body["file_name"]).strip()
+    if not 1 <= len(file_name) <= 200 or "/" in file_name or "\\" in file_name:
+        raise HTTPException(status_code=422, detail="Invalid file_name.")
+
     dt = conn.execute(
         text("SELECT id FROM institution.doc_type WHERE id = :id AND retired_at IS NULL"),
-        {"id": body["doc_type_id"]},
+        {"id": doc_type_id},
     ).fetchone()
     if dt is None:
         raise HTTPException(status_code=422, detail="Invalid doc_type_id.")
@@ -172,16 +204,16 @@ async def register_document(
                 expiry_date   = EXCLUDED.expiry_date,
                 uploaded_by   = EXCLUDED.uploaded_by,
                 uploaded_at   = now(),
-                rejection_reason = NULL,
-                reviewed_by   = NULL,
-                reviewed_at   = NULL
+                rejection_reason  = NULL,
+                reviewed_by_staff = NULL,
+                reviewed_at       = NULL
             RETURNING *
         """),
         {
             "iid":          institution_id,
-            "doc_type_id":  body["doc_type_id"],
-            "storage_path": body["storage_path"],
-            "file_name":    body["file_name"],
+            "doc_type_id":  doc_type_id,
+            "storage_path": storage_path,
+            "file_name":    file_name,
             "mime_type":    body.get("mime_type"),
             "expiry_date":  body.get("expiry_date"),
             "uploaded_by":  member_id,
@@ -190,58 +222,6 @@ async def register_document(
     conn.commit()
     if row is None:
         raise HTTPException(status_code=500, detail="Document record could not be created.")
-    return dict(row._mapping)
-
-
-# ─── POST /documents/{id}/review ───────────────────────────────────────────────
-
-@router.post("/{doc_id}/review")
-async def review_document(
-    doc_id: str  = Path(...),
-    body:   dict = Body(...),
-    claims: dict = Depends(current_claims),
-) -> dict:
-    """
-    Admin-only: approve or reject a document.
-    body: { action: 'approve' | 'reject', rejection_reason?: str }
-    Uses service session (bypasses institution RLS — admin cross-institution access).
-    """
-    if claims.get("user_role") not in _ADMINS:
-        raise HTTPException(status_code=403, detail="Admin access required.")
-
-    action = body.get("action")
-    if action not in ("approve", "reject"):
-        raise HTTPException(status_code=422, detail="action must be 'approve' or 'reject'.")
-
-    if action == "reject" and not body.get("rejection_reason"):
-        raise HTTPException(status_code=422, detail="rejection_reason required when rejecting.")
-
-    new_status = "approved" if action == "approve" else "rejected"
-    admin_id   = claims.get("sub")
-
-    with service_session() as conn:
-        row = conn.execute(
-            text("""
-                UPDATE institution.doc
-                SET
-                    status           = :status,
-                    rejection_reason = :reason,
-                    reviewed_by      = :reviewer,
-                    reviewed_at      = now()
-                WHERE id = :id
-                RETURNING id, institution_id, status, rejection_reason
-            """),
-            {
-                "id":       doc_id,
-                "status":   new_status,
-                "reason":   body.get("rejection_reason"),
-                "reviewer": admin_id,
-            },
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Document not found.")
-        conn.commit()
-
     return dict(row._mapping)
 
 
@@ -254,19 +234,17 @@ async def get_upload_url(
 ) -> dict:
     """
     Generate a Supabase Storage signed upload URL.
-    body: { doc_type_id, file_name, mime_type }
+    body: { doc_type_id, file_name, mime_type }  — PDF, PNG or JPEG only
     Returns: { upload_url, storage_path }
     """
     _require_module(claims)
     institution_id = _institution_id(claims)
-
-    import uuid as _uuid
-
-    file_name   = body.get("file_name", "file")
-    ext         = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "bin"
-    object_name = f"{institution_id}/{body.get('doc_type_id', 'misc')}/{_uuid.uuid4()}.{ext}"
-
-    return await storage_signed_upload_url(object_name)
+    doc_type_id = _doc_type_id(body.get("doc_type_id"))
+    ext = DOC_UPLOAD_TYPES.get(str(body.get("mime_type") or ""))
+    if ext is None:
+        raise HTTPException(status_code=422, detail="Upload a PDF, PNG or JPEG file.")
+    object_name = f"{_upload_path(str(institution_id), doc_type_id)}{uuid.uuid4()}.{ext}"
+    return await storage_signed_upload_url(object_name, upsert=False)
 
 
 # ─── GET /documents/{doc_id}/download ──────────────────────────────────────────
