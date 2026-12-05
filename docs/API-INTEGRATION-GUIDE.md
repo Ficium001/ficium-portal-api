@@ -210,6 +210,37 @@ X-Ficium-Signature-256: sha256=<hex>
 Content-Type: application/json
 ```
 
+### Event catalog
+
+Subscribe to any of these when you register a webhook (`event_types`). The list is also
+served by `GET /webhooks/events` (what the portal's Webhooks screen shows) and is defined
+once in `app/core/webhook_events.py`. Every payload starts with `event_id` and `event_type`.
+
+| Group | Events |
+|---|---|
+| Marketplace | `request.new`, `request.rejected`, `bid.accepted`, `bid.rejected`, `identity.revealed` |
+| Deals | `pipeline.stage_changed`, `deal.credit_decided`, `deal.booked`, `deal.booking_corrected`, `deal.booking_closed`, `deal.closed` |
+| Approvals | `approval.requested`, `approval.stage.completed`, `approval.sla.breached`, `approval.escalated`, `approval.completed`, `approval.rejected`, `approval.withdrawn`, `approval.expired` |
+| E-signature | `esign.completed`, `esign.declined`, `esign.expired` |
+
+**Approval and e-signature events** are sent within about a minute of the change (they
+are read from the approval engine's outbox). Their fields:
+
+| Event | Fields after `event_id`, `event_type` |
+|---|---|
+| `approval.requested`, `approval.completed`, `approval.rejected` | `instance_id`, `entity_type`, `entity_id` |
+| `approval.stage.completed` | `instance_id`, `seq`, `outcome` (`approved` / `rejected`) |
+| `approval.sla.breached` | `instance_id`, `stage_id` |
+| `approval.escalated` | `instance_id`, `escalate_to_template_id`, `entity_type`, `entity_id` |
+| `approval.withdrawn` | `instance_id`, `reason`, `actor` |
+| `approval.expired` | `instance_id` |
+| `esign.completed` | `envelope_id`, `entity_type`, `entity_id` |
+| `esign.declined` | `envelope_id`, `entity_type`, `entity_id`, `reason` |
+| `esign.expired` | `envelope_id` |
+
+`entity_type` is what was approved or signed (`loan_pipeline` = a deal; `entity_id` is
+then the deal id).
+
 ### Event payloads
 
 **`bid.accepted`** — fired when a borrower accepts your bid:
