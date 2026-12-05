@@ -17,12 +17,7 @@
 #   # inside any router after a successful DB write:
 #   asyncio.create_task(dispatch_event(institution_id, "bid.accepted", payload))
 #
-# Event types (enforced by event_types JSONB on institution.webhook):
-#   request.new          — new borrower request posted
-#   bid.accepted         — borrower accepted institution's bid
-#   bid.rejected         — bid expired / request closed without acceptance
-#   pipeline.stage_changed — pipeline stage advanced or completed
-#   identity.revealed    — phase-2 borrower identity made available
+# Event types: app/core/webhook_events.py (the catalog banks subscribe from).
 # =============================================================================
 
 from __future__ import annotations

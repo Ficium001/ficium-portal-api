@@ -31,22 +31,13 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
+from ..core.webhook_events import CATALOG, WEBHOOK_EVENTS
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
-_VALID_EVENTS = {
-    "request.new",
-    "bid.accepted",
-    "bid.rejected",
-    "pipeline.stage_changed",
-    "identity.revealed",
-    "deal.booked",
-    "deal.booking_corrected",
-    "deal.booking_closed",
-    "deal.closed",
-    "deal.credit_decided",
-}
+# One catalog (app/core/webhook_events.py): validated here, listed by GET /webhooks/events.
+_VALID_EVENTS = WEBHOOK_EVENTS
 
 
 def _get_institution_id(claims: dict[str, Any]) -> str:
@@ -80,6 +71,14 @@ def _generate_signing_secret() -> str:
 
 def _hash_secret(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+@router.get("/events")
+def list_events(claims: dict[str, Any] = Depends(current_claims)) -> list[dict[str, str]]:
+    """The events a webhook can subscribe to, for the portal's Webhooks screen."""
+    _get_institution_id(claims)
+    return [{"key": e.key, "group": e.group, "label": e.label, "description": e.description}
+            for e in CATALOG]
 
 
 @router.get("")

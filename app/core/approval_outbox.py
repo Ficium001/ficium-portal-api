@@ -15,9 +15,15 @@ Each tick:
      the same transaction: every event gives exactly one notification, with any number of
      replicas, and a crash part-way through leaves the rest for the next tick.
 
+  3. Webhooks: after the drain commits, each event goes to the bank's webhooks that
+     subscribe to it, through app.core.webhooks.dispatch_event (signed, retried, logged in
+     institution.webhook_delivery, SSRF-checked) like every other event. Payload: the
+     outbox payload (instance_id / envelope_id, entity_type, entity_id, ...). As with the
+     other events, a crash between commit and send loses that one webhook (the portal
+     notification is kept).
+
 render() is pure (event + context -> notification) and holds every message. Unknown
 events are marked processed and logged as errors, so one bad row can't block the queue.
-Bank webhooks for these events are a separate step (they need the public event catalog).
 
 OFF switch: APPROVAL_OUTBOX_ENABLED=false.
 """
@@ -35,6 +41,8 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import service_session
+from .webhook_events import WEBHOOK_EVENTS
+from .webhooks import dispatch_event
 
 log = structlog.get_logger()
 
@@ -146,9 +154,14 @@ def _context(conn: Session, event: str, payload: dict[str, Any]) -> dict[str, An
     return dict(row) if row else {}
 
 
-def drain_once(limit: int = BATCH) -> dict[str, int]:
-    """Process up to `limit` outbox rows in one transaction. Returns counts."""
+Emitted = list[tuple[str, str, dict[str, Any]]]   # (institution_id, event, payload)
+
+
+def drain_once(limit: int = BATCH, emitted: Emitted | None = None) -> dict[str, int]:
+    """Process up to `limit` outbox rows in one transaction. Returns counts. Known events
+    are appended to `emitted` once the transaction has committed, for the webhooks."""
     counts = {"processed": 0, "notified": 0, "unknown": 0}
+    done: Emitted = []
     with service_session() as conn:
         rows = conn.execute(text("""
             SELECT id, institution_id::text AS institution_id, event, payload
@@ -176,11 +189,15 @@ def drain_once(limit: int = BATCH) -> dict[str, int]:
                        "body": notice.body, "link": notice.link,
                        "meta": json.dumps({"event": r["event"], "outbox_id": r["id"], **payload})})
                 counts["notified"] += 1
+            if r["event"] in WEBHOOK_EVENTS:
+                done.append((r["institution_id"], r["event"], dict(payload)))
             conn.execute(text(
                 "UPDATE institution.approval_outbox SET processed_at = now() WHERE id = :id"
             ), {"id": r["id"]})
             counts["processed"] += 1
         conn.commit()
+    if emitted is not None:
+        emitted.extend(done)
     return counts
 
 
@@ -193,8 +210,22 @@ def sweep_once() -> dict[str, int]:
     return {"approvals_overdue": int(approvals or 0), "envelopes_expired": int(envelopes or 0)}
 
 
+# Webhook sends run in the background (retries can take minutes); kept referenced
+# here so they are not garbage-collected mid-flight.
+_sending: set[asyncio.Task[None]] = set()
+
+
+def _send_webhooks(events: Emitted) -> None:
+    for iid, event, payload in events:
+        task = asyncio.create_task(dispatch_event(iid, event, payload))
+        _sending.add(task)
+        task.add_done_callback(_sending.discard)
+
+
 async def tick() -> None:
-    for name, step in (("sweep", sweep_once), ("drain", drain_once)):
+    emitted: Emitted = []
+    steps = (("sweep", sweep_once), ("drain", lambda: drain_once(BATCH, emitted)))
+    for name, step in steps:
         try:
             counts = await asyncio.to_thread(step)
         except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
@@ -202,6 +233,7 @@ async def tick() -> None:
             continue
         if any(counts.values()):
             log.info(f"approval_outbox_{name}", **counts)
+    _send_webhooks(emitted)
 
 
 async def run_forever(stop: asyncio.Event) -> None:
