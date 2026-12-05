@@ -36,6 +36,7 @@ import sys
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import MutableMapping
 from threading import Lock
 from typing import Any
 
@@ -47,6 +48,42 @@ from starlette.responses import PlainTextResponse, Response
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
+
+_LOUD = frozenset({"warning", "error", "critical", "exception"})
+_MAX_MESSAGE = 500
+
+
+def railway_message(
+    _logger: Any, method: str, event_dict: MutableMapping[str, Any],
+) -> MutableMapping[str, Any]:
+    """Name each JSON line under "message": the only field Railway's log list shows.
+
+    structlog writes the line's name under "event", so every portal-api line showed as
+    blank on Railway. For warnings and errors the reason is appended, so it reads at a
+    glance: the "error" field if set, else the last line of a logged exception
+    ("OperationalError: ..."). Every field stays a separate attribute. Same contract as
+    ficium-auth (src/core/logging.py). Never put secrets in log fields.
+    """
+    event = str(event_dict.get("event", ""))
+    level = str(event_dict.get("level") or method).lower()
+    reason: Any = event_dict.get("error")
+    if reason in (None, "") and level in _LOUD:
+        exc = str(event_dict.get("exception") or "").strip()
+        reason = exc.splitlines()[-1] if exc else None
+    message = f"{event}: {reason}" if level in _LOUD and reason not in (None, "") else event
+    event_dict["message"] = message[:_MAX_MESSAGE]
+    return event_dict
+
+
+def _uvicorn_to_stdout() -> None:
+    """uvicorn logs to stderr, which Railway labels "error": "Application startup
+    complete" showed as an error and buried real ones. Its handlers are set up before
+    the app is imported, so their stream is switched here."""
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        for handler in logging.getLogger(name).handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stderr:
+                handler.setStream(sys.stdout)
+
 
 def configure_logging(*, env: str, level: str = "INFO") -> None:
     """
@@ -62,11 +99,15 @@ def configure_logging(*, env: str, level: str = "INFO") -> None:
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
     ]
+    production = env == "production"
     renderer: Any = (
         structlog.processors.JSONRenderer()
-        if env == "production"
+        if production
         else structlog.dev.ConsoleRenderer()
     )
+    if production:
+        shared.append(railway_message)
+    _uvicorn_to_stdout()
     structlog.configure(
         processors=[*shared, renderer],
         wrapper_class=structlog.make_filtering_bound_logger(

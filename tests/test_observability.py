@@ -129,3 +129,63 @@ def test_in_flight_gauge_returns_to_zero(client: TestClient) -> None:
     body = client.get("/metrics").text
     # The /metrics request itself is in flight while rendering → gauge shows 1
     assert "fic_http_requests_in_flight 1" in body
+
+
+# ── Railway message (the only field Railway's log list shows) ─────────────────
+
+from app.core.observability import railway_message  # noqa: E402
+
+
+def _msg(method: str, **fields: object) -> dict:
+    return dict(railway_message(None, method, {"level": method, **fields}))
+
+
+def test_info_line_is_named_by_its_event() -> None:
+    out = _msg("info", event="approval_outbox_drain", processed=3)
+    assert out["message"] == "approval_outbox_drain"
+    assert out["event"] == "approval_outbox_drain" and out["processed"] == 3
+
+
+def test_error_line_carries_its_reason() -> None:
+    assert _msg("error", event="mail_failed", error="API key is invalid")["message"] == \
+        "mail_failed: API key is invalid"
+
+
+def test_logged_exception_gives_its_last_line() -> None:
+    exc = ('Traceback (most recent call last):\n  File "x.py", line 1\n'
+           'OperationalError: server closed')
+    assert _msg("error", event="approval_outbox_error", exception=exc)["message"] == \
+        "approval_outbox_error: OperationalError: server closed"
+
+
+def test_info_never_shows_error_details_and_message_is_capped() -> None:
+    assert _msg("info", event="x", error="detail")["message"] == "x"
+    assert len(_msg("error", event="x", error="e" * 2000)["message"]) == 500
+
+
+def test_production_json_line_has_message(capsys) -> None:
+    import json
+
+    import structlog
+
+    from app.core.observability import configure_logging
+    configure_logging(env="production")
+    structlog.get_logger().warning("rate_limited", error="too many")
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    assert json.loads(line)["message"] == "rate_limited: too many"
+    configure_logging(env="test")
+
+
+def test_uvicorn_logs_go_to_stdout() -> None:
+    import logging
+    import sys
+
+    from app.core.observability import configure_logging
+    h = logging.StreamHandler(sys.stderr)
+    logging.getLogger("uvicorn.error").addHandler(h)
+    try:
+        configure_logging(env="production")
+        assert h.stream is sys.stdout
+    finally:
+        logging.getLogger("uvicorn.error").removeHandler(h)
+        configure_logging(env="test")
