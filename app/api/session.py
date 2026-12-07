@@ -1,0 +1,57 @@
+# =============================================================================
+# ficium-portal-api — Session context
+# =============================================================================
+# GET /session: who the caller is, as this API resolved it. The portal reads
+# this instead of decoding the token, because a Keycloak token proves identity
+# only (ADR 0008): bank, role and permissions come from the bank database
+# (core/member_context.py). For ficium-auth tokens the same values come from
+# the token, so the answer has one shape whichever service signed the caller in.
+# Read-only; nothing in it is new information to the caller.
+# =============================================================================
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import text
+
+from ..core.db import tenant_session
+from ..deps import current_claims
+
+router = APIRouter(prefix="/session", tags=["session"])
+
+_PLATFORM_ROLES = ("admin", "super_admin")
+
+
+@router.get("")
+async def get_session(
+    claims: dict = Depends(current_claims),
+) -> dict:
+    role = claims.get("user_role")
+    out: dict = {
+        "sub":                claims.get("sub"),
+        "idp":                claims.get("idp"),
+        "email":              claims.get("email"),
+        "user_role":          role,
+        "institution_id":     claims.get("institution_id"),
+        "member_id":          claims.get("member_id"),
+        "module_permissions": list(claims.get("module_permissions") or []),
+        "display_name":       claims.get("display_name"),
+    }
+    if role in _PLATFORM_ROLES or not claims.get("institution_id"):
+        return out
+
+    with tenant_session(claims) as conn:
+        row = conn.execute(
+            text("""
+                SELECT id::text AS member_id, full_name, email
+                  FROM institution.member
+                 WHERE auth_user_id = CAST(:sub AS uuid) AND active
+                 LIMIT 1
+            """),
+            {"sub": claims.get("sub")},
+        ).mappings().first()
+    if row:
+        out["member_id"] = out["member_id"] or row["member_id"]
+        out["display_name"] = out["display_name"] or row["full_name"]
+        out["email"] = out["email"] or row["email"]
+    return out
