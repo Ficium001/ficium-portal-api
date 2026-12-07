@@ -8,8 +8,9 @@
 # docs/CUTOVER.md):
 #   ficium-auth   always trusted (until ADR 0008 step 4 removes it)
 #   Keycloak      trusted only when KEYCLOAK_ISSUER is set
-# The issuer is read from the token only to choose which keys, issuer and
-# audience to check it against; nothing is trusted before that check passes.
+# Nothing in the token body is read before its signature is checked. The issuer is
+# chosen by the key that signed it (header "kid"): each issuer publishes its own
+# keys, and the matching issuer and audience are then enforced on top.
 # Every returned claims dict carries "idp" (set here, never taken from the token).
 # =============================================================================
 
@@ -33,6 +34,10 @@ IDP_KEYCLOAK = "keycloak"
 
 class TokenError(Exception):
     """Raised when a token is missing, malformed, expired, or untrusted."""
+
+
+class _UnknownKey(TokenError):
+    """This issuer does not publish the token's key (another issuer may)."""
 
 
 # An unknown kid forces a refresh (key rotation), but at most this often: otherwise
@@ -66,13 +71,17 @@ class _JWKSCache:
         self._fetched_at = time.monotonic()
         log.info("jwks_refreshed", url=self._url, count=len(self._keys))
 
+    def knows(self, kid: str) -> bool:
+        """Already holds this key (no fetch)."""
+        return kid in self._keys
+
     async def get_key(self, kid: str) -> dict:
         age = time.monotonic() - self._fetched_at
         if age > self._ttl or (kid not in self._keys and age > _MIN_FORCED_REFRESH_S):
             await self._refresh()
         if kid not in self._keys:
-            # Unknown kid even after refresh → genuinely untrusted.
-            raise TokenError("Token signed with an unknown key.")
+            # Unknown kid even after refresh → not this issuer's key.
+            raise _UnknownKey("Token signed with an unknown key.")
         return self._keys[kid]
 
 
@@ -98,9 +107,7 @@ async def verify_token(token: str, *, allow_keycloak: bool = True) -> dict[str, 
     move to realm ficium-staff in ADR 0008 step 3).
     """
     try:
-        header = jwt.get_unverified_header(token)
-        # Routing only: which issuer's keys to check against. Verified below.
-        unverified_iss = jwt.decode(token, options={"verify_signature": False}).get("iss")
+        header = jwt.get_unverified_header(token)   # kid and alg only; the body is not read
     except PyJWTError as e:
         raise TokenError("Malformed token.") from e
 
@@ -110,27 +117,37 @@ async def verify_token(token: str, *, allow_keycloak: bool = True) -> dict[str, 
     if header.get("alg") != "RS256":
         raise TokenError("Token algorithm not allowed.")
 
-    keycloak = bool(allow_keycloak and settings.keycloak_issuer
-                    and unverified_iss == settings.keycloak_issuer)
-    if keycloak:
-        cache, issuer, audience, idp = (_keycloak_keys(), settings.keycloak_issuer,
-                                        settings.keycloak_audience, IDP_KEYCLOAK)
-    else:
-        cache, issuer, audience, idp = (_jwks, settings.auth_issuer,
-                                        settings.auth_audience, IDP_FICIUM_AUTH)
+    issuers = [(_jwks, settings.auth_issuer, settings.auth_audience, IDP_FICIUM_AUTH)]
+    if allow_keycloak and settings.keycloak_issuer:
+        issuers.append((_keycloak_keys(), settings.keycloak_issuer,
+                        settings.keycloak_audience, IDP_KEYCLOAK))
+    # An issuer that already holds the key goes first, so a valid token never makes
+    # portal-api re-fetch the other issuer's keys.
+    issuers.sort(key=lambda i: not i[0].knows(kid))
 
-    key = await cache.get_key(kid)
-    try:
-        claims = jwt.decode(
-            token,
-            PyJWK(key, algorithm="RS256").key,
-            algorithms=["RS256"],
-            audience=audience,
-            issuer=issuer,
-            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
-        )
-    except PyJWTError as e:
-        # Expired, bad signature, wrong issuer/audience — all untrusted.
-        raise TokenError(str(e)) from e
-    claims["idp"] = idp
-    return claims
+    failure: TokenError | None = None
+    for cache, issuer, audience, idp in issuers:
+        try:
+            key = await cache.get_key(kid)
+        except _UnknownKey as e:
+            failure = failure or e
+            continue
+        except TokenError as e:          # this issuer's keys are unavailable; try the other
+            failure = e
+            continue
+        # The key decides the issuer: from here the verdict is final.
+        try:
+            claims = jwt.decode(
+                token,
+                PyJWK(key, algorithm="RS256").key,
+                algorithms=["RS256"],
+                audience=audience,
+                issuer=issuer,
+                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+            )
+        except PyJWTError as e:
+            # Expired, bad signature, wrong issuer/audience — all untrusted.
+            raise TokenError(str(e)) from e
+        claims["idp"] = idp
+        return claims
+    raise failure or TokenError("Token signed with an unknown key.")

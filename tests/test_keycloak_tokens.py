@@ -259,3 +259,41 @@ async def test_key_fetch_failure_is_401_not_500(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 100_000)  # stale
     with pytest.raises(security.TokenError, match="unavailable"):
         await security.verify_token(auth_token())
+
+
+# ── Issuer chosen by the signing key, never by the unverified body ───────────
+
+async def test_keycloak_token_does_not_refetch_ficium_auth_keys(
+        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    async def refresh(self: Any) -> None:
+        nonlocal calls
+        calls += 1
+    monkeypatch.setattr(security._JWKSCache, "_refresh", refresh)
+    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 60)  # past the floor
+    assert (await security.verify_token(kc_token()))["idp"] == "keycloak"
+    assert calls == 0   # Keycloak already holds kc-1: ficium-auth is never asked
+
+
+async def test_one_issuer_down_does_not_block_the_other(
+        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def down(self: Any) -> None:
+        raise security.TokenError("Signing keys unavailable.")
+    monkeypatch.setattr(security._JWKSCache, "_refresh", down)
+    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 100_000)  # stale
+    assert (await security.verify_token(kc_token()))["idp"] == "keycloak"
+
+
+async def test_claimed_issuer_cannot_pick_the_keys(keycloak_on: None) -> None:
+    # Body claims Keycloak, but the key is ficium-auth's: checked as a ficium-auth token,
+    # so the Keycloak issuer is refused.
+    tok = _token(AUTH_PRIV, "auth-1", iss=KC_ISS, aud="ficium-portal-api")
+    with pytest.raises(security.TokenError):
+        await security.verify_token(tok)
+
+
+def test_no_unverified_decode_of_the_token_body() -> None:
+    import inspect
+    src = inspect.getsource(security)
+    assert "verify_signature" not in src
