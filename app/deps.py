@@ -26,25 +26,41 @@ from collections.abc import Generator
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .core.api_keys import ApiKeyError, verify_api_key
 from .core.db import service_session, tenant_session
-from .core.security import TokenError, verify_token
+from .core.member_context import NotAMember, member_claims
+from .core.security import IDP_KEYCLOAK, TokenError, verify_token
 
 _API_KEY_PREFIX = "fic_live_"
+
+
+async def _user_claims(token: str) -> dict[str, Any]:
+    """Verify a user's JWT (ficium-auth or Keycloak) -> claims, or 401 / 403.
+
+    Keycloak tokens carry identity only: the bank, role and module permissions are
+    read from the bank database (core/member_context.py), giving the same shape as
+    ficium-auth tokens."""
+    try:
+        claims = await verify_token(token)
+    except TokenError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
+    if claims.get("idp") == IDP_KEYCLOAK:
+        try:
+            claims = await run_in_threadpool(member_claims, claims)
+        except NotAMember as e:
+            raise HTTPException(status_code=403, detail=str(e)) from e
+    return claims
 
 
 async def current_claims(authorization: str = Header(default="")) -> dict[str, Any]:
     """Extract and verify an RS256 JWT bearer token; return its claims or 401."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
-    token = authorization[7:].strip()
-    try:
-        return await verify_token(token)
-    except TokenError as e:
-        raise HTTPException(status_code=401, detail=str(e)) from e
+    return await _user_claims(authorization[7:].strip())
 
 
 def tenant_conn(
@@ -124,12 +140,9 @@ async def api_or_jwt_claims(
             raise HTTPException(status_code=401, detail=str(e)) from e
 
     # JWT path
-    try:
-        claims = await verify_token(token)
-        claims.setdefault("auth_method", "jwt")
-        return claims
-    except TokenError as e:
-        raise HTTPException(status_code=401, detail=str(e)) from e
+    claims = await _user_claims(token)
+    claims.setdefault("auth_method", "jwt")
+    return claims
 
 
 # Licensed modules per institution, cached briefly. require_module runs on

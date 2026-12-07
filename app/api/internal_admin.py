@@ -121,7 +121,8 @@ async def _authenticate(request: Request) -> tuple[bytes, dict[str, Any], dict[s
     if not token:
         raise ChannelError(401, "actor_required")
     try:
-        claims = await verify_token(token)
+        # Staff stay on ficium-auth until ADR 0008 step 3 (realm ficium-staff).
+        claims = await verify_token(token, allow_keycloak=False)
     except TokenError as e:
         log.warning("admin_channel_bad_actor", reason=str(e))
         raise ChannelError(401, "bad_actor") from e
