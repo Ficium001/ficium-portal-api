@@ -51,6 +51,7 @@ from starlette.responses import PlainTextResponse, Response
 
 _LOUD = frozenset({"warning", "error", "critical", "exception"})
 _MAX_MESSAGE = 500
+_REASON_FIELDS = ("error", "reason", "detail")
 
 
 def railway_message(
@@ -60,14 +61,16 @@ def railway_message(
 
     structlog writes the line's name under "event", so every portal-api line showed as
     blank on Railway. For warnings and errors the reason is appended, so it reads at a
-    glance: the "error" field if set, else the last line of a logged exception
-    ("OperationalError: ..."). Every field stays a separate attribute. Same contract as
+    glance: the "error", "reason" or "detail" field (first one set), else the last line
+    of a logged exception ("OperationalError: ..."). Every field stays a separate
+    attribute. Same contract as
     ficium-auth (src/core/logging.py). Never put secrets in log fields.
     """
     event = str(event_dict.get("event", ""))
     level = str(event_dict.get("level") or method).lower()
-    reason: Any = event_dict.get("error")
-    if reason in (None, "") and level in _LOUD:
+    reason: Any = next((event_dict[k] for k in _REASON_FIELDS
+                        if event_dict.get(k) not in (None, "")), None)
+    if reason is None and level in _LOUD:
         exc = str(event_dict.get("exception") or "").strip()
         reason = exc.splitlines()[-1] if exc else None
     message = f"{event}: {reason}" if level in _LOUD and reason not in (None, "") else event
