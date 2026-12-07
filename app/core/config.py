@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     auth_audience:   str = "authenticated"  # matches ficium-auth aud claim
     jwks_cache_ttl:  int = 3600
 
+    # ── Keycloak (ADR 0008; ficium-identity docs/CUTOVER.md) ──────────────────
+    # Second trusted issuer during the switch from ficium-auth. Empty = off: only
+    # ficium-auth tokens are accepted. e.g. https://auth-uat.ficium.net/realms/ficium
+    keycloak_issuer:   str = ""
+    keycloak_audience: str = "ficium-portal-api"
+    keycloak_jwks_url: str = ""   # default: {issuer}/protocol/openid-connect/certs
+
     # ── Server-to-server ──────────────────────────────────────
     # No secret is shared with the borrower app. The two sides talk only through the
     # integration contract below, each direction signed with its own key.
