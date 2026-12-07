@@ -189,3 +189,13 @@ def test_uvicorn_logs_go_to_stdout() -> None:
     finally:
         logging.getLogger("uvicorn.error").removeHandler(h)
         configure_logging(env="test")
+
+
+def test_warning_reason_and_detail_fields_are_shown() -> None:
+    # origination_blocked / db_tls_unverified log their why under "reason" / "detail".
+    assert _msg("warning", event="origination_blocked", reason="flag is off")["message"] == \
+        "origination_blocked: flag is off"
+    assert _msg("warning", event="db_tls_unverified", detail="no root cert")["message"] == \
+        "db_tls_unverified: no root cert"
+    assert _msg("error", event="x", error="e", reason="r")["message"] == "x: e"   # error wins
+    assert _msg("info", event="x", reason="r")["message"] == "x"
