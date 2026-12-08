@@ -337,6 +337,68 @@ async def reset_member_password(
     return {"member_id": member_id,
             **_submit(conn, "user.reset_password", member_id, {"member_id": member_id})}
 
+# Re-sending is not four-eyes: the person was already approved (user.create), and the link
+# goes only to the email a checker approved (email changes are four-eyes too). It grants
+# nothing new. Guarded instead: Keycloak mode, active member, password never set, admin
+# caller, at most one email per member per RESEND_COOLDOWN_MIN, and audited.
+RESEND_COOLDOWN_MIN = 10
+
+
+@router.post("/{member_id}/resend-invite")
+async def resend_member_invite(
+    member_id: str,
+    claims: dict = Depends(current_claims),
+    conn: Session = Depends(tenant_conn),
+) -> dict:
+    """Email a not-yet-activated user their set-password link again (Keycloak)."""
+    _require_institution_admin(claims)
+    if not keycloak_enabled():
+        raise HTTPException(status_code=409, detail="Invitations are not sent by email in this environment.")
+    # Loaded through the caller's tenant session: it must belong to the caller's bank.
+    row = conn.execute(
+        text("SELECT id, institution_id, auth_user_id, email, active FROM institution.member WHERE id = :mid"),
+        {"mid": member_id},
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Member not found.")
+    if not row.active:
+        raise HTTPException(status_code=409, detail="This user is deactivated. Reactivate them first.")
+    if not row.auth_user_id:
+        raise HTTPException(status_code=409, detail="This user has no sign-in yet.")
+    uid = str(row.auth_user_id)
+    try:
+        state = await run_in_threadpool(directory().login_state, uid)
+    except IdentityError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    if state.password_set:
+        raise HTTPException(status_code=409, detail="This user has already set a password. Use a password reset instead.")
+    with service_session() as svc:
+        # One at a time per member, so two quick clicks cannot both pass the cooldown.
+        svc.execute(text("SELECT pg_advisory_xact_lock(hashtext('invite:' || :mid))"), {"mid": member_id})
+        recent = svc.execute(text("""
+            SELECT 1 FROM audit.event
+             WHERE action = 'member.invite_resent' AND resource_id = CAST(:mid AS uuid)
+               AND occurred_at > now() - make_interval(mins => :m)
+             LIMIT 1"""), {"mid": member_id, "m": RESEND_COOLDOWN_MIN}).fetchone()
+        if recent is not None:
+            raise HTTPException(status_code=429,
+                                detail=f"An invitation was sent in the last {RESEND_COOLDOWN_MIN} minutes. Ask them to check spam first.")
+        try:
+            await run_in_threadpool(directory().send_setup_email, uid, new_user=True)
+        except IdentityError as e:
+            raise HTTPException(status_code=502 if e.code == "email_not_sent" else e.status,
+                                detail="The email could not be sent. Try again later." if e.code == "email_not_sent" else e.detail) from None
+        svc.execute(text("""
+            INSERT INTO audit.event (actor_id, actor_type, institution_id, action, resource_type, resource_id,
+                                     resource_label, outcome, metadata)
+            VALUES (CAST(:sub AS uuid), 'member', :iid, 'member.invite_resent', 'member', CAST(:mid AS uuid),
+                    :email, 'success', '{}'::jsonb)
+        """), {"sub": claims.get("sub"), "iid": row.institution_id, "mid": member_id, "email": row.email})
+        svc.commit()
+    return {"ok": True, "email_sent": True, "email": row.email,
+            "message": "We emailed them a new link to set their password and authenticator (valid 24 hours)."}
+
+
 @router.get("/{member_id}/audit")
 async def get_member_audit(
     member_id: str,
