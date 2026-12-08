@@ -127,14 +127,16 @@ async def list_members(
     include_inactive: bool = False,
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
-    """All members of the caller's institution (RLS-scoped). Active only by default."""
+    """All members of the caller's institution (RLS-scoped). Active only by default.
+
+    Tenant sessions cannot read auth_portal (ficium-auth's schema): no join to it here.
+    Sign-in state comes from GET /members/{id} (Keycloak, read live)."""
     where = "" if include_inactive else "WHERE active = true"
     rows = conn.execute(
         # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
         text(f"""
-            SELECT m.*, au.is_active AS auth_active
+            SELECT m.*
             FROM institution.member m
-            LEFT JOIN auth_portal.auth_users au ON au.id = m.auth_user_id
             {where}
             ORDER BY m.created_at
         """)
@@ -178,9 +180,8 @@ async def get_member(
     """Get a single member by ID (scoped to caller's institution)."""
     row = conn.execute(
         text("""
-            SELECT m.*, au.is_active AS auth_active
+            SELECT m.*
             FROM institution.member m
-            LEFT JOIN auth_portal.auth_users au ON au.id = m.auth_user_id
             WHERE m.id = :mid
         """),
         {"mid": member_id},
