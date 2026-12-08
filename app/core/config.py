@@ -54,6 +54,20 @@ class Settings(BaseSettings):
     keycloak_audience: str = "ficium-portal-api"
     keycloak_jwks_url: str = ""   # default: {issuer}/protocol/openid-connect/certs
 
+    # ── Who owns bank users' logins (core/identity.py) ────────────────────────
+    # ficium-auth (default): logins live in auth_portal; temporary passwords as before.
+    # keycloak: logins are created, reset, disabled in Keycloak's realm through the
+    # service client below, and people set their own password from an emailed link.
+    identity_provider: str = "ficium-auth"
+    # Keycloak's PRIVATE address: the admin API never goes through Cloudflare (its
+    # /admin paths sit behind Access) and never leaves Railway's network.
+    keycloak_internal_url: str = ""            # e.g. http://ficium-identity.railway.internal:8080
+    keycloak_realm: str = "ficium"
+    keycloak_provisioner_client_id: str = "ficium-provisioner"
+    keycloak_provisioner_secret: str = ""      # Doppler; service-account client, manage-users only
+    keycloak_login_client_id: str = "ficium-portal"   # the app the set-password email returns to
+    keycloak_action_lifespan_s: int = 86400    # how long a set-password link works (24 h)
+
     # ── Server-to-server ──────────────────────────────────────
     # No secret is shared with the borrower app. The two sides talk only through the
     # integration contract below, each direction signed with its own key.

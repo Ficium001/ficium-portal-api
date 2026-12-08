@@ -1,0 +1,229 @@
+# =============================================================================
+# ficium-portal-api — Identity directory (who owns bank users' logins)
+# =============================================================================
+# settings.identity_provider:
+#   "ficium-auth" (default)  logins live in auth_portal; the callers keep their
+#                            existing SQL paths (temporary passwords, the trigger).
+#   "keycloak"               logins live in Keycloak's realm (ADR 0008). This module
+#                            is the only code that changes them, through the
+#                            service-account client `ficium-provisioner`, which can
+#                            manage users in that realm and nothing else.
+#
+# Keycloak is reached on its PRIVATE address (settings.keycloak_internal_url):
+# its /admin paths are behind Cloudflare Access, and admin calls should never
+# leave Railway's network anyway.
+#
+# Nobody sees a password: new users and resets get Keycloak's set-password email
+# (execute-actions-email), valid for keycloak_action_lifespan_s.
+# Every call is synchronous (httpx, short timeouts); callers run it in a thread.
+# =============================================================================
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from .config import settings
+
+_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+
+
+def keycloak_enabled() -> bool:
+    return settings.identity_provider == "keycloak"
+
+
+class IdentityError(Exception):
+    """A directory call failed. `status` is what the API should answer."""
+
+    def __init__(self, status: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status, self.code, self.detail = status, code, detail
+
+
+@dataclass(frozen=True)
+class LoginState:
+    exists: bool
+    enabled: bool
+    password_set: bool
+    otp_set: bool
+    pending_actions: tuple[str, ...]
+
+
+class KeycloakDirectory:
+    """Users in one Keycloak realm, through its admin REST API."""
+
+    def __init__(self, base_url: str, realm: str, client_id: str, client_secret: str,
+                 *, http: httpx.Client | None = None) -> None:
+        if not base_url or not client_secret:
+            raise IdentityError(503, "identity_not_configured",
+                                "Keycloak user management is not configured.")
+        self._base = base_url.rstrip("/")
+        self._realm = realm
+        self._client_id = client_id
+        self._secret = client_secret
+        self._http = http or httpx.Client(timeout=_TIMEOUT)
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._token_exp = 0.0
+
+    # ── plumbing ──────────────────────────────────────────────────────────────
+    def _access_token(self) -> str:
+        with self._lock:
+            if self._token and time.monotonic() < self._token_exp - 30:
+                return self._token
+            try:
+                r = self._http.post(
+                    f"{self._base}/realms/{self._realm}/protocol/openid-connect/token",
+                    data={"grant_type": "client_credentials"},
+                    auth=(self._client_id, self._secret),
+                )
+            except httpx.HTTPError as e:
+                raise IdentityError(503, "identity_unavailable", "Keycloak is unreachable.") from e
+            if r.status_code != 200:
+                raise IdentityError(503, "identity_unauthorised",
+                                    "Keycloak refused the provisioner's credentials.")
+            body = r.json()
+            self._token = body["access_token"]
+            self._token_exp = time.monotonic() + float(body.get("expires_in", 60))
+            return self._token
+
+    def _call(self, method: str, path: str, **kw) -> httpx.Response:
+        url = f"{self._base}/admin/realms/{self._realm}{path}"
+        try:
+            r = self._http.request(method, url, headers={
+                "Authorization": f"Bearer {self._access_token()}"}, **kw)
+        except httpx.HTTPError as e:
+            raise IdentityError(503, "identity_unavailable", "Keycloak is unreachable.") from e
+        if r.status_code == 401:            # token revoked or expired early: once more, fresh
+            with self._lock:
+                self._token = None
+            r = self._http.request(method, url, headers={
+                "Authorization": f"Bearer {self._access_token()}"}, **kw)
+        return r
+
+    @staticmethod
+    def _fail(r: httpx.Response, what: str) -> IdentityError:
+        if r.status_code == 404:
+            return IdentityError(404, "login_not_found", "That login does not exist in Keycloak.")
+        return IdentityError(502, "identity_error",
+                             f"Keycloak could not {what} (HTTP {r.status_code}).")
+
+    # ── users ─────────────────────────────────────────────────────────────────
+    def find_by_email(self, email: str) -> str | None:
+        r = self._call("GET", "/users", params={"email": email, "exact": "true"})
+        if r.status_code != 200:
+            raise self._fail(r, "look the user up")
+        users = [u for u in r.json() if (u.get("email") or "").lower() == email.lower()]
+        return users[0]["id"] if users else None
+
+    def create_user(self, email: str, full_name: str) -> tuple[str, bool]:
+        """(id, created). An existing user with that email is returned, not duplicated."""
+        first, _, last = full_name.strip().partition(" ")
+        r = self._call("POST", "/users", json={
+            "username": email, "email": email, "enabled": True, "emailVerified": False,
+            "firstName": first or email, "lastName": last or "-",
+        })
+        if r.status_code == 201:
+            loc = r.headers.get("location", "")
+            uid = loc.rstrip("/").rsplit("/", 1)[-1]
+            if not uid:
+                uid = self.find_by_email(email) or ""
+            if not uid:
+                raise IdentityError(502, "identity_error",
+                                    "Keycloak created the user but gave no id.")
+            return uid, True
+        if r.status_code == 409:
+            uid = self.find_by_email(email)
+            if uid:
+                return uid, False
+        raise self._fail(r, "create the user")
+
+    def send_setup_email(self, user_id: str, *, reset_otp: bool = False,
+                         new_user: bool = False) -> None:
+        """Email a link to set (or reset) the password, and set up the authenticator if needed."""
+        if reset_otp:
+            self._remove_otp(user_id)
+        actions = ["UPDATE_PASSWORD"]
+        if new_user:
+            actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD", "CONFIGURE_TOTP"]
+        elif reset_otp:
+            actions.append("CONFIGURE_TOTP")
+        r = self._call("PUT", f"/users/{user_id}/execute-actions-email", params={
+            "client_id": settings.keycloak_login_client_id,
+            "lifespan": str(settings.keycloak_action_lifespan_s),
+        }, json=actions)
+        if r.status_code not in (200, 204):
+            if r.status_code == 500:
+                raise IdentityError(502, "email_not_sent",
+                                    "Keycloak could not send the email (is its SMTP set up?).")
+            raise self._fail(r, "send the email")
+
+    def _remove_otp(self, user_id: str) -> None:
+        r = self._call("GET", f"/users/{user_id}/credentials")
+        if r.status_code != 200:
+            raise self._fail(r, "read the user's credentials")
+        for c in r.json():
+            if c.get("type") == "otp":
+                d = self._call("DELETE", f"/users/{user_id}/credentials/{c['id']}")
+                if d.status_code not in (200, 204, 404):
+                    raise self._fail(d, "remove the authenticator")
+
+    def set_enabled(self, user_id: str, enabled: bool) -> None:
+        r = self._call("PUT", f"/users/{user_id}", json={"enabled": enabled})
+        if r.status_code not in (200, 204):
+            raise self._fail(r, "enable or disable the user")
+        if not enabled:
+            self.logout(user_id)
+
+    def logout(self, user_id: str) -> None:
+        r = self._call("POST", f"/users/{user_id}/logout")
+        if r.status_code not in (200, 204, 404):
+            raise self._fail(r, "end the user's sessions")
+
+    def enabled_by_id(self, page: int = 200) -> dict[str, bool]:
+        """Every user in the realm: id -> enabled (brief representation, paged)."""
+        out: dict[str, bool] = {}
+        first = 0
+        while True:
+            r = self._call("GET", "/users", params={"briefRepresentation": "true",
+                                                    "first": str(first), "max": str(page)})
+            if r.status_code != 200:
+                raise self._fail(r, "list users")
+            batch = r.json()
+            for u in batch:
+                out[u["id"]] = bool(u.get("enabled"))
+            if len(batch) < page:
+                return out
+            first += page
+
+    def login_state(self, user_id: str) -> LoginState:
+        r = self._call("GET", f"/users/{user_id}")
+        if r.status_code == 404:
+            return LoginState(False, False, False, False, ())
+        if r.status_code != 200:
+            raise self._fail(r, "read the user")
+        u = r.json()
+        c = self._call("GET", f"/users/{user_id}/credentials")
+        types = {x.get("type") for x in c.json()} if c.status_code == 200 else set()
+        return LoginState(True, bool(u.get("enabled")), "password" in types, "otp" in types,
+                          tuple(u.get("requiredActions") or ()))
+
+
+_directory: KeycloakDirectory | None = None
+_dir_lock = threading.Lock()
+
+
+def directory() -> KeycloakDirectory:
+    """The process-wide Keycloak directory (Keycloak mode only)."""
+    global _directory
+    if not keycloak_enabled():
+        raise IdentityError(500, "identity_mode", "Keycloak user management is not switched on.")
+    with _dir_lock:
+        if _directory is None:
+            _directory = KeycloakDirectory(
+                settings.keycloak_internal_url, settings.keycloak_realm,
+                settings.keycloak_provisioner_client_id, settings.keycloak_provisioner_secret)
+        return _directory
