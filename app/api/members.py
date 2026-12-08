@@ -129,7 +129,7 @@ async def list_members(
 ) -> list[dict]:
     """All members of the caller's institution (RLS-scoped). Active only by default.
 
-    Tenant sessions cannot read auth_portal (ficium-auth's schema): no join to it here.
+    Tenant sessions cannot read ficium-auth's login schema, so no join to it here.
     Sign-in state comes from GET /members/{id} (Keycloak, read live)."""
     where = "" if include_inactive else "WHERE active = true"
     rows = conn.execute(
