@@ -41,7 +41,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).parent))
 
 PORTAL_API = os.environ.get(
-    "CANARY_PORTAL_API_URL", "https://ficium-portal-api-production.up.railway.app"
+    "CANARY_PORTAL_API_URL", "https://portal-api-uat.ficium.net"
 ).rstrip("/")
 APP_URL = os.environ.get("CANARY_APP_URL", "https://ficium.net").rstrip("/")
 PORTAL_URL = os.environ.get("CANARY_PORTAL_URL", "https://ficium-portal.vercel.app").rstrip("/")

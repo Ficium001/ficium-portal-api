@@ -42,7 +42,7 @@ class Settings(BaseSettings):
         return v
 
     # ── Auth ──────────────────────────────────────────────────
-    auth_jwks_url:   str = "https://ficium-auth-production.up.railway.app/.well-known/jwks.json"
+    auth_jwks_url:   str = "http://ficium-auth.railway.internal:8000/.well-known/jwks.json"
     auth_issuer:     str = "ficium-auth"
     auth_audience:   str = "authenticated"  # matches ficium-auth aud claim
     jwks_cache_ttl:  int = 3600
@@ -90,7 +90,7 @@ class Settings(BaseSettings):
     # Contract 1.5: borrower document uploads (POST /integration/v1/deal-documents/uploads).
     # Same caller and keys as the acceptance call. OFF by default.
     integration_documents_enabled: bool = False
-    # This API's public https origin, e.g. https://ficium-portal-api-production.up.railway.app.
+    # This API's public https origin, e.g. https://portal-api-uat.ficium.net.
     # Used to build upload_url (contract 1.6: an interface endpoint, never storage).
     integration_public_base_url: str = Field(default="", description="INTEGRATION_PUBLIC_BASE_URL")
     integration_acceptance_verify_keys: str = Field(
