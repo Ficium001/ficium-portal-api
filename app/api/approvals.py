@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
+from ..core.identity import IdentityError, directory, keycloak_enabled
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -486,6 +487,10 @@ async def provision_user_from_action(
     if not custom_group_id:
         raise HTTPException(status_code=400, detail="No custom_group_id in action payload.")
 
+    if keycloak_enabled():
+        return _provision_user_keycloak(conn, action_id, email, full_name, institution_id,
+                                        custom_group_id, member_role)
+
     # 2. Everything below touches auth_portal, which tenant sessions can neither read nor write
     #    (RLS with no policies), so it runs in ONE privileged transaction. Authorisation is already
     #    established above: the action was loaded through the caller's tenant session, so it belongs
@@ -565,6 +570,58 @@ async def provision_user_from_action(
     }
 
 
+def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_name: str,
+                             institution_id: str, custom_group_id: str, member_role: str) -> dict:
+    """Keycloak mode: the login is a Keycloak user and the new person sets their own
+    password from an emailed link. Nobody, the approver included, sees a password.
+    Same guard as before: only the approving checker, once (db/043)."""
+    me = _my_member_id(conn)
+    with service_session() as svc:
+        _claim_credential(svc, action_id, "user.create", me)
+        other = svc.execute(text("""
+            SELECT 1 FROM institution.member
+             WHERE lower(email) = :e AND institution_id <> CAST(:iid AS uuid) LIMIT 1
+        """), {"e": email, "iid": institution_id}).fetchone()
+        if other is not None:
+            raise HTTPException(status_code=409, detail="That email is already registered to another institution.")
+        try:
+            uid, _ = directory().create_user(email, full_name)
+        except IdentityError as e:
+            raise HTTPException(status_code=e.status, detail=e.detail) from None
+        already = svc.execute(text("""
+            SELECT 1 FROM institution.member
+             WHERE auth_user_id = CAST(:uid AS uuid) AND institution_id = CAST(:iid AS uuid)
+        """), {"uid": uid, "iid": institution_id}).fetchone()
+        created = already is None
+        if created:
+            svc.execute(text("""
+                INSERT INTO institution.member
+                    (institution_id, auth_user_id, email, full_name, role,
+                     is_primary_admin, active, custom_group_id, member_role, group_id)
+                VALUES (:iid, CAST(:uid AS uuid), :email, :full_name, 'member',
+                        false, true, :cgid, :mrole,
+                        (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1))
+            """), {"iid": institution_id, "uid": uid, "email": email, "full_name": full_name,
+                   "cgid": custom_group_id, "mrole": member_role})
+    # Committed. The email goes out after, so it never invites someone who was not added.
+    email_sent = _send_setup_email(uid, new_user=True)
+    return {
+        "ok": True, "created": created, "user_id": uid, "email": email, "full_name": full_name,
+        "email_sent": email_sent,
+        "message": ("We emailed them a link to set their password and authenticator (valid 24 hours)."
+                    if email_sent else
+                    "The user was added, but the email could not be sent. Re-send it from Members."),
+    }
+
+
+def _send_setup_email(uid: str, *, new_user: bool) -> bool:
+    try:
+        directory().send_setup_email(uid, new_user=new_user)
+        return True
+    except IdentityError:
+        return False
+
+
 # ─── Credential release: once, only to the approving checker (db/043) ─────────
 
 _CLAIM_CREDENTIAL = text("""
@@ -621,6 +678,8 @@ async def release_reset_password(
     from argon2 import PasswordHasher
 
     me = _my_member_id(conn)
+    if keycloak_enabled():
+        return _release_reset_keycloak(conn, action_id, me, claims)
     temp = _temp_password()
     with service_session() as svc:
         claimed = _claim_credential(svc, action_id, "user.reset_password", me)
@@ -662,3 +721,42 @@ async def release_reset_password(
         "temp_password": temp,
         "message": "Shown once. The user must change it at their next login.",
     }
+
+
+def _release_reset_keycloak(conn: Session, action_id: str, me: str, claims: dict) -> dict:
+    """Keycloak mode: the approved reset emails the person a reset link and ends their
+    sessions. Their authenticator stays; nobody sees a password."""
+    with service_session() as svc:
+        claimed = _claim_credential(svc, action_id, "user.reset_password", me)
+        member = svc.execute(
+            text("""
+                SELECT m.auth_user_id::text AS uid, m.email, m.full_name
+                  FROM institution.member m
+                 WHERE m.id = CAST(:mid AS uuid) AND m.institution_id = :iid
+                   AND m.auth_user_id IS NOT NULL AND NOT m.is_primary_admin
+            """),
+            {"mid": (claimed.payload or {}).get("member_id"), "iid": claimed.institution_id},
+        ).fetchone()
+        if member is None:
+            raise HTTPException(status_code=404, detail="That user can no longer be reset.")
+        svc.execute(
+            text("""
+                INSERT INTO audit.event (actor_id, actor_type, institution_id, action,
+                                         resource_type, outcome, governance_action_id)
+                VALUES (CAST(:actor AS uuid), 'member', :iid, 'user.reset_password.released',
+                        'member', 'success', CAST(:aid AS uuid))
+            """),
+            {"actor": claims.get("sub"), "iid": claimed.institution_id, "aid": action_id},
+        )
+    try:
+        directory().logout(member.uid)
+    except IdentityError:
+        pass                     # the link below still forces a new password
+    email_sent = _send_setup_email(member.uid, new_user=False)
+    return {
+        "ok": True, "email": member.email, "full_name": member.full_name, "email_sent": email_sent,
+        "message": ("We emailed them a link to choose a new password (valid 24 hours). "
+                    "They have been signed out everywhere." if email_sent else
+                    "The reset was approved and they were signed out, but the email could not be sent. Ask for a new reset."),
+    }
+

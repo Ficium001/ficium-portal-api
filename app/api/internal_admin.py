@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session
 from ..core import api_traffic
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.identity import IdentityError, directory, keycloak_enabled
 from ..core.security import TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
 
@@ -1123,8 +1124,19 @@ def _email_in_use(conn: Session, email: str) -> bool:
 
 
 def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: bool) -> str:
-    """A bank administrator: an unusable ficium-auth login (the invite sets the password) and an
-    active member in the institution_admin group. Returns the login id."""
+    """A bank administrator: a login that cannot sign in until its owner sets a password from
+    the emailed link, and an active member in the institution_admin group. Returns the login id.
+
+    ficium-auth mode: an unusable auth_portal login; the admin site asks ficium-auth to email it.
+    Keycloak mode: a Keycloak user (its id becomes member.auth_user_id); this API emails the
+    set-password link once the command has committed (see commands())."""
+    if keycloak_enabled():
+        try:
+            login_id, _ = directory().create_user(email, name)
+        except IdentityError as e:
+            raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
+        _insert_bank_admin_member(conn, iid, login_id, email, name, primary)
+        return login_id
     login_id = str(uuid.uuid4())
     conn.execute(text("""
         INSERT INTO auth_portal.auth_users
@@ -1133,6 +1145,12 @@ def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: 
         VALUES (CAST(:id AS uuid), :email, :email, 'institution_admin', CAST(:iid AS uuid),
                 :pw, true, false, false, now(), now())
     """), {"id": login_id, "email": email, "iid": iid, "pw": UNUSABLE_PASSWORD})
+    _insert_bank_admin_member(conn, iid, login_id, email, name, primary)
+    return login_id
+
+
+def _insert_bank_admin_member(conn: Session, iid: str, login_id: str, email: str, name: str,
+                              primary: bool) -> None:
     conn.execute(text("""
         INSERT INTO institution.member
           (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active,
@@ -1141,7 +1159,32 @@ def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: 
                 (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1),
                 now())
     """), {"iid": iid, "uid": login_id, "email": email, "name": name, "primary": primary})
-    return login_id
+
+
+def _c_institution_resend_invite(conn: Session, args: dict, ctx: dict) -> dict:
+    """Keycloak mode: email a bank admin's set-password link again, while it is still unused.
+    (ficium-auth mode keeps its own resend in ficium-auth.)"""
+    if not keycloak_enabled():
+        raise ChannelError(409, "identity_mode", "Invites are re-sent by ficium-auth in this environment.")
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    email = _valid_email(args.get("email"), "email")
+    m = conn.execute(text("""
+        SELECT auth_user_id::text AS uid FROM institution.member
+         WHERE institution_id = CAST(:iid AS uuid) AND lower(email) = :e AND active
+           AND auth_user_id IS NOT NULL
+    """), {"iid": iid, "e": email}).fetchone()
+    if m is None:
+        raise ChannelError(404, "not_found", "No active member with that email at this bank.")
+    try:
+        state = directory().login_state(m.uid)
+        if state.password_set:
+            raise ChannelError(409, "already_active", "That person has already set a password.")
+        directory().send_setup_email(m.uid, new_user=True)
+    except IdentityError as e:
+        raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
+    _audit(conn, ctx["checker"], "institution.admin_invite_resent", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "admin_email": email})
+    return {"institution_id": iid, "admin_email": email, "email_sent": True}
 
 
 def _valid_email(raw: Any, field: str) -> str:
@@ -1337,12 +1380,44 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "access_request.review": _c_access_request_review,
     "institution.provision": _c_institution_provision,
     "institution.invite_admin": _c_institution_invite_admin,
+    "institution.resend_invite": _c_institution_resend_invite,
     "api_channel.pause": _c_api_channel("paused"),
     "api_channel.resume": _c_api_channel("enabled"),
 }
 
 
+# Commands that create bank-admin logins: in Keycloak mode their set-password emails go out
+# after the command has committed, once (a replay of the same command_id sends nothing).
+_INVITING_OPS = frozenset({"institution.provision", "institution.invite_admin"})
+
+
+def _send_invites(payload: dict) -> None:
+    """Keycloak mode, after commit: email each new admin their set-password link. A failure
+    leaves that admin re-invitable (institution.resend_invite); it never undoes the bank."""
+    data = payload.get("data") or {}
+    logins = data.get("admins") or ([{"email": data.get("admin_email"),
+                                      "login_id": data.get("admin_login_id")}]
+                                    if data.get("admin_login_id") else [])
+    invites = []
+    for a in logins:
+        try:
+            directory().send_setup_email(str(a["login_id"]), new_user=True)
+            invites.append({"email": a["email"], "email_sent": True})
+        except IdentityError as e:
+            log.warning("invite_email_failed", email=a["email"], code=e.code)
+            invites.append({"email": a["email"], "email_sent": False, "error": e.code})
+    data["identity"] = "keycloak"
+    data["invites"] = invites
+
+
 def _run_command(raw: bytes, body: dict, actor: str) -> tuple[int, dict]:
+    status, payload, fresh = _run_command_once(raw, body, actor)
+    if fresh and status == 200 and body.get("op") in _INVITING_OPS and keycloak_enabled():
+        _send_invites(payload)
+    return status, payload
+
+
+def _run_command_once(raw: bytes, body: dict, actor: str) -> tuple[int, dict, bool]:
     op = body["op"]
     if op not in COMMANDS:
         raise ChannelError(404, "unknown_op")
@@ -1364,7 +1439,7 @@ def _run_command(raw: bytes, body: dict, actor: str) -> tuple[int, dict]:
         if prev is not None:
             if prev.body_sha256 != body_hash:
                 raise ChannelError(409, "command_id_reused", "Same command_id, different body.")
-            return int(prev.status_code), dict(prev.response)
+            return int(prev.status_code), dict(prev.response), False
 
         nested = conn.begin_nested()
         try:
@@ -1385,7 +1460,7 @@ def _run_command(raw: bytes, body: dict, actor: str) -> tuple[int, dict]:
             VALUES (CAST(:k AS uuid), :op, :h, CAST(:m AS uuid), CAST(:c AS uuid), :s, CAST(:r AS jsonb))
         """), {"k": command_id, "op": op, "h": body_hash, "m": maker, "c": actor,
                "s": status, "r": json.dumps(payload)})
-        return status, payload
+    return status, payload, True
 
 
 @router.post("/commands", response_model=None)

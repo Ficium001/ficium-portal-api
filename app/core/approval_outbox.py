@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import service_session
+from .identity_sync import reconcile_once
 from .webhook_events import WEBHOOK_EVENTS
 from .webhooks import dispatch_event
 
@@ -224,7 +225,8 @@ def _send_webhooks(events: Emitted) -> None:
 
 async def tick() -> None:
     emitted: Emitted = []
-    steps = (("sweep", sweep_once), ("drain", lambda: drain_once(BATCH, emitted)))
+    steps = (("sweep", sweep_once), ("drain", lambda: drain_once(BATCH, emitted)),
+             ("identity", reconcile_once))
     for name, step in steps:
         try:
             counts = await asyncio.to_thread(step)

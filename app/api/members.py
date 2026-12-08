@@ -10,8 +10,10 @@ from argon2 import PasswordHasher
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..core.db import service_session
+from ..core.identity import IdentityError, directory, keycloak_enabled
 from ..core.pending import pending_actions
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -185,7 +187,21 @@ async def get_member(
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Member not found.")
-    return _serialize(dict(row._mapping))
+    out = _serialize(dict(row._mapping))
+    if keycloak_enabled() and out.get("auth_user_id"):
+        out["login"] = await _keycloak_login(out["auth_user_id"])
+    return out
+
+
+async def _keycloak_login(uid: str) -> dict:
+    """Sign-in state read live from Keycloak (never copied here)."""
+    try:
+        st = await run_in_threadpool(directory().login_state, uid)
+    except IdentityError:
+        return {"available": False}
+    return {"available": True, "exists": st.exists, "enabled": st.enabled,
+            "password_set": st.password_set, "authenticator_set": st.otp_set,
+            "invite_pending": "UPDATE_PASSWORD" in st.pending_actions or not st.password_set}
 
 
 def _submit(conn: Session, category: str, member_id: str, payload: dict) -> dict:
