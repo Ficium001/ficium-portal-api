@@ -46,6 +46,7 @@ from .api.pipeline_templates import router as pipeline_templates_router
 from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
 from .api.request_chat import router as request_chat_router
+from .api.session import router as session_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.webhooks import router as webhooks_router
 from .core import api_traffic, approval_outbox
@@ -184,6 +185,7 @@ app.add_route("/metrics", metrics_endpoint, methods=["GET"], include_in_schema=F
 # sites, which reach this API only through /internal/admin/v1 (signed, staff MFA, four-eyes).
 app.include_router(institutions_router)
 app.include_router(members_router)
+app.include_router(session_router)      # resolved caller context (any login service)
 app.include_router(approvals_router)
 app.include_router(approval_engine_router)  # configurable chains (inst:approvals)
 app.include_router(groups_router)
