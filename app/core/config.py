@@ -54,6 +54,15 @@ class Settings(BaseSettings):
     keycloak_audience: str = "ficium-portal-api"
     keycloak_jwks_url: str = ""   # default: {issuer}/protocol/openid-connect/certs
 
+    # ── Keycloak staff realm, for the admin command channel only (ADR 0008 step 3) ──
+    # A staff token is accepted as X-Ficium-Actor only from this realm, from the
+    # portal-admin site's client (azp), with a passkey (amr "hwk"), for a verified
+    # staff email. The bank realm above is never trusted on that channel. Empty = off.
+    keycloak_staff_issuer:   str = ""    # https://identity-uat.ficium.net/realms/ficium-staff
+    keycloak_staff_audience: str = "ficium-admin-portal-api"
+    keycloak_staff_client:   str = "ficium-admin-portal"
+    staff_email_domains:     str = "ficium.net"
+
     # ── Who owns bank users' logins (core/identity.py) ────────────────────────
     # ficium-auth (default): logins live in auth_portal; temporary passwords as before.
     # keycloak: logins are created, reset, disabled in Keycloak's realm through the

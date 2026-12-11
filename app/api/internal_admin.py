@@ -20,8 +20,12 @@ staff token is enough on its own:
   1. Ficium-Signature: HMAC-SHA256 over the raw body (same scheme and 300 s window
      as the integration contract), with a key only the admin site's backend holds.
      The op is inside the signed body, so a captured call cannot be re-aimed.
-  2. X-Ficium-Actor: the acting staff member's ficium-auth access token. Must be
-     from the Ficium platform institution, a staff role, and signed in WITH MFA.
+  2. X-Ficium-Actor: the acting staff member's access token, either
+       - Keycloak staff realm (ADR 0008 step 3): from the portal-admin site's client
+         (azp), signed in with a passkey (amr "hwk"), verified staff email; or
+       - ficium-auth (until it retires): the Ficium platform institution, a staff
+         role, signed in WITH MFA.
+     A bank realm token is never accepted here.
 
 Four-eyes is decided in the admin database; this side re-checks what it can see:
 for four-eyes ops the maker must differ from the actor (the approver). Every
@@ -53,7 +57,7 @@ from ..core import api_traffic
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory, keycloak_enabled
-from ..core.security import TokenError, verify_token
+from ..core.security import IDP_KEYCLOAK_STAFF, TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
 
 log = structlog.get_logger()
@@ -122,18 +126,11 @@ async def _authenticate(request: Request) -> tuple[bytes, dict[str, Any], dict[s
     if not token:
         raise ChannelError(401, "actor_required")
     try:
-        # Staff stay on ficium-auth until ADR 0008 step 3 (realm ficium-staff).
-        claims = await verify_token(token, allow_keycloak=False)
+        claims = await verify_token(token, staff=True)
     except TokenError as e:
         log.warning("admin_channel_bad_actor", reason=str(e))
         raise ChannelError(401, "bad_actor") from e
-    if str(claims.get("institution_id")) != settings.platform_institution_id:
-        raise ChannelError(403, "not_staff")
-    if str(claims.get("user_role", "")).lower() not in settings.admin_staff_role_set:
-        raise ChannelError(403, "not_staff")
-    amr = claims.get("amr")
-    if not isinstance(amr, list) or "mfa" not in amr:
-        raise ChannelError(403, "mfa_required")
+    _check_staff(claims)
     claims["sub"] = _uuid(claims.get("sub"), "actor sub")
 
     try:
@@ -147,6 +144,30 @@ async def _authenticate(request: Request) -> tuple[bytes, dict[str, Any], dict[s
         raise ChannelError(422, "invalid_field", "args must be an object")
     body["args"] = args
     return raw, body, claims
+
+
+def _check_staff(claims: dict[str, Any]) -> None:
+    """Who may act on this channel, per issuer. Raises ChannelError 403."""
+    amr = claims.get("amr")
+    amr = amr if isinstance(amr, list) else []
+    if claims.get("idp") == IDP_KEYCLOAK_STAFF:
+        if claims.get("azp") != settings.keycloak_staff_client:
+            raise ChannelError(403, "not_staff", "signed in through another site")
+        if claims.get("email_verified") is not True:
+            raise ChannelError(403, "not_staff", "email not verified")
+        email = str(claims.get("email", "")).strip().lower()
+        domains = [d.strip().lower() for d in settings.staff_email_domains.split(",") if d.strip()]
+        if not any(email.endswith("@" + d) for d in domains):
+            raise ChannelError(403, "not_staff")
+        if "hwk" not in amr:
+            raise ChannelError(403, "passkey_required")
+        return
+    if str(claims.get("institution_id")) != settings.platform_institution_id:
+        raise ChannelError(403, "not_staff")
+    if str(claims.get("user_role", "")).lower() not in settings.admin_staff_role_set:
+        raise ChannelError(403, "not_staff")
+    if "mfa" not in amr:
+        raise ChannelError(403, "mfa_required")
 
 
 def _audit(conn: Session, actor: str, action: str, resource_type: str, resource_id: str | None,

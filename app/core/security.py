@@ -7,7 +7,9 @@
 # Two issuers while bank logins move to Keycloak (ADR 0008, ficium-identity
 # docs/CUTOVER.md):
 #   ficium-auth   always trusted (until ADR 0008 step 4 removes it)
-#   Keycloak      trusted only when KEYCLOAK_ISSUER is set
+#   Keycloak      trusted only when KEYCLOAK_ISSUER is set (bank realm)
+#   Keycloak staff realm: only for the admin channel (verify_token(staff=True)),
+#                 only when KEYCLOAK_STAFF_ISSUER is set; never for bank requests
 # Nothing in the token body is read before its signature is checked. The issuer is
 # chosen by the key that signed it (header "kid"): each issuer publishes its own
 # keys, and the matching issuer and audience are then enforced on top.
@@ -30,6 +32,7 @@ log = structlog.get_logger()
 
 IDP_FICIUM_AUTH = "ficium-auth"
 IDP_KEYCLOAK = "keycloak"
+IDP_KEYCLOAK_STAFF = "keycloak-staff"
 
 
 class TokenError(Exception):
@@ -98,13 +101,32 @@ def _keycloak_keys() -> _JWKSCache:
     return _keycloak_jwks
 
 
-async def verify_token(token: str, *, allow_keycloak: bool = True) -> dict[str, Any]:
+_staff_jwks: _JWKSCache | None = None
+
+
+def _staff_keys() -> _JWKSCache:
+    """The staff realm's keys, on Keycloak's private address when it is configured."""
+    global _staff_jwks
+    if _staff_jwks is None:
+        issuer = settings.keycloak_staff_issuer.rstrip("/")
+        base = settings.keycloak_internal_url.rstrip("/")
+        realm_path = issuer[issuer.index("/realms/"):] if "/realms/" in issuer else ""
+        root = base + realm_path if base and realm_path else issuer
+        url = root + "/protocol/openid-connect/certs"
+        _staff_jwks = _JWKSCache(url, settings.jwks_cache_ttl)
+    return _staff_jwks
+
+
+async def verify_token(token: str, *, allow_keycloak: bool = True,
+                       staff: bool = False) -> dict[str, Any]:
     """
     Verify an access token and return its claims, with "idp" set to the issuer kind.
     Raises TokenError on any failure (caller maps to 401).
 
-    allow_keycloak=False restricts to ficium-auth (the staff admin channel, until staff
-    move to realm ficium-staff in ADR 0008 step 3).
+    allow_keycloak=False restricts to ficium-auth.
+    staff=True is the admin channel: ficium-auth or the Keycloak STAFF realm, never the
+    bank realm (a bank user's token can never act as staff). The staff rules (client,
+    passkey, email) are the caller's: see api/internal_admin.py.
     """
     try:
         header = jwt.get_unverified_header(token)   # kid and alg only; the body is not read
@@ -118,7 +140,11 @@ async def verify_token(token: str, *, allow_keycloak: bool = True) -> dict[str, 
         raise TokenError("Token algorithm not allowed.")
 
     issuers = [(_jwks, settings.auth_issuer, settings.auth_audience, IDP_FICIUM_AUTH)]
-    if allow_keycloak and settings.keycloak_issuer:
+    if staff:
+        if settings.keycloak_staff_issuer:
+            issuers.append((_staff_keys(), settings.keycloak_staff_issuer.rstrip("/"),
+                            settings.keycloak_staff_audience, IDP_KEYCLOAK_STAFF))
+    elif allow_keycloak and settings.keycloak_issuer:
         issuers.append((_keycloak_keys(), settings.keycloak_issuer,
                         settings.keycloak_audience, IDP_KEYCLOAK))
     # An issuer that already holds the key goes first, so a valid token never makes
