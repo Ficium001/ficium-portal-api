@@ -10,8 +10,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import DBAPIError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 
 from app.api import approvals  # noqa: E402
 from app.deps import current_claims as get_claims  # noqa: E402

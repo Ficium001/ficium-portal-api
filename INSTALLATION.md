@@ -31,7 +31,6 @@ Fill in `.env`:
 ```
 DATABASE_URL=postgresql://postgres.<institution-ref>:<pw>@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres
 DB_SSL_ROOT_CERT=<Supabase CA: PEM text or a path>   # production: TLS verify-full
-APP_SERVICE_SECRET=<shared secret — same value set in Vercel + Supabase Vault>
 AUTH_JWKS_URL=https://ficium-auth-production.up.railway.app/.well-known/jwks.json
 AUTH_ISSUER=ficium-auth
 AUTH_AUDIENCE=authenticated
@@ -115,10 +114,4 @@ CI: ruff + mypy + pytest run on every push to any branch via `.github/workflows/
 
 **Auto-deploy:** Railway deploys on every push to `main`.
 
-**Vault secrets:** The App DB vault secrets (`portal_api_url`, `app_service_secret`) must be set on the App Supabase project for pg_net triggers to reach this service:
-
-```sql
--- Run on App DB (wixfhjlsjkiwfvqewvmt)
-SELECT vault.create_secret('https://ficium-portal-api-production.up.railway.app', 'portal_api_url');
-SELECT vault.create_secret('<APP_SERVICE_SECRET>', 'app_service_secret');
-```
+**No App DB secrets.** Nothing on the borrower side calls this service directly any more: the App DB reaches it only through the integration contract (its own outbox and dispatcher, see `ficium-integration`), so no Vault secret on the App project points here.

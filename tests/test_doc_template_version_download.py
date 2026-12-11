@@ -12,8 +12,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 
 from app import deps  # noqa: E402
 from app.api.doc_templates import router as dt  # noqa: E402

@@ -12,8 +12,6 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 
 import ficium_contract as fc  # noqa: E402
 import pytest  # noqa: E402

@@ -9,8 +9,6 @@ import pytest
 from fastapi import HTTPException
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 
 from app.api.benefits import _display, _normalise  # noqa: E402
 
