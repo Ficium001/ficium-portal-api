@@ -51,10 +51,11 @@ BASELINE_DIR = ROOT / "db" / "baseline"
 # Ficium-owned schemas on the Portal DB. Supabase-managed schemas (auth, storage,
 # realtime, vault, cron, net, extensions, graphql*, supabase_migrations) and the
 # retired/cleared holding schemas are deliberately left out.
+# auth_portal (ficium-auth's schema) is left out: since db/099 the CI role may not read it
+# (it held password hashes), and it is dropped when ficium-auth retires (ADR 0008).
 SCHEMAS = (
     "admin",
     "audit",
-    "auth_portal",
     "autobid",
     "billing",
     "catalog",
