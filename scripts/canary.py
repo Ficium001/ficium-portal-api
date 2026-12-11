@@ -40,12 +40,30 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-PORTAL_API = os.environ.get(
-    "CANARY_PORTAL_API_URL", "https://portal-api-uat.ficium.net"
-).rstrip("/")
-APP_URL = os.environ.get("CANARY_APP_URL", "https://ficium.net").rstrip("/")
-PORTAL_URL = os.environ.get("CANARY_PORTAL_URL", "https://ficium-portal.vercel.app").rstrip("/")
+PORTAL_API = os.environ.get("CANARY_PORTAL_API_URL", "https://portal-api-uat.ficium.net").rstrip(
+    "/"
+)
+# ADR 0007 hostnames. The old addresses (ficium.net, ficium-portal.vercel.app) are retired.
+APP_URL = os.environ.get("CANARY_APP_URL", "https://app-uat.ficium.net").rstrip("/")
+PORTAL_URL = os.environ.get("CANARY_PORTAL_URL", "https://portal-uat.ficium.net").rstrip("/")
 UA = {"User-Agent": "Ficium-Canary/1 (+github actions)"}
+# UAT front ends sit behind Cloudflare Access. With a service token the canary sees the real
+# page and API; without one it can only confirm Access answers, and says so (WARN, not PASS).
+ACCESS = (
+    {
+        "CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
+        "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"],
+    }
+    if os.environ.get("CF_ACCESS_CLIENT_ID") and os.environ.get("CF_ACCESS_CLIENT_SECRET")
+    else {}
+)
+
+
+def _access_gate(r: httpx.Response) -> bool:
+    """True when Cloudflare Access answered instead of the app (no service token)."""
+    return r.status_code in (302, 303) and "cloudflareaccess.com" in r.headers.get("location", "")
+
+
 TIMEOUT = 20.0
 
 
@@ -85,7 +103,9 @@ def health() -> tuple[str, str]:
 def unsigned_probe(url: str, off_means: str) -> Callable[[], tuple[str, str]]:
     def run() -> tuple[str, str]:
         with _client() as c:
-            r = c.post(url, content=b"{}", headers={"Content-Type": "application/json"})
+            r = c.post(url, content=b"{}", headers={"Content-Type": "application/json", **ACCESS})
+        if _access_gate(r):
+            return "WARN", "behind Cloudflare Access; set CF_ACCESS_CLIENT_ID/_SECRET to check it"
         body = r.text[:120]
         if r.status_code == 401:
             return "PASS", "on (signature required, unsigned call refused)"
@@ -96,10 +116,21 @@ def unsigned_probe(url: str, off_means: str) -> Callable[[], tuple[str, str]]:
     return run
 
 
+def _page_client() -> httpx.Client:
+    return httpx.Client(timeout=TIMEOUT, headers={**UA, **ACCESS}, follow_redirects=False)
+
+
 def page(url: str) -> Callable[[], tuple[str, str]]:
     def run() -> tuple[str, str]:
-        with httpx.Client(timeout=TIMEOUT, headers=UA, follow_redirects=True) as c:
+        with _page_client() as c:
             r = c.get(url)
+            if _access_gate(r):
+                return (
+                    "WARN",
+                    "up behind Cloudflare Access (TLS valid); set CF_ACCESS_* to see the page",
+                )
+            if r.is_redirect:  # the app's own redirects (e.g. to its sign-in page)
+                r = c.get(url, follow_redirects=True)
         return (
             ("PASS", f"HTTP {r.status_code}")
             if r.status_code < 400
@@ -141,14 +172,12 @@ def outbox_backlog() -> tuple[str, str]:
     if stuck or failing:
         return (
             "FAIL",
-            f"{stuck} event(s) waiting > 15 min, {failing} failing; "
-            f"last error: {str(err)[:160]}",
+            f"{stuck} event(s) waiting > 15 min, {failing} failing; last error: {str(err)[:160]}",
         )
     if emit_errors:
         return (
             "WARN",
-            f"{emit_errors} event(s) could not be built in the last 24 h "
-            "(integration.emit_error)",
+            f"{emit_errors} event(s) could not be built in the last 24 h (integration.emit_error)",
         )
     return "PASS", "nothing waiting"
 
@@ -221,8 +250,7 @@ def main() -> int:
         "Borrower requests reach banks (events in)",
         unsigned_probe(
             f"{PORTAL_API}/integration/v1/events",
-            "INTEGRATION_B2I_VERIFY_KEYS not set on portal-api; "
-            "new requests never reach banks",
+            "INTEGRATION_B2I_VERIFY_KEYS not set on portal-api; new requests never reach banks",
         ),
     )
     record(

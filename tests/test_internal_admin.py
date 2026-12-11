@@ -813,3 +813,42 @@ def test_preview_names_the_missing_input() -> None:
 
 def test_preview_is_registered_as_a_query() -> None:
     assert ia.SYNC_QUERIES["commission.preview"] is ia._q_commission_preview
+
+
+# ── Keycloak staff actor (ADR 0008 step 3) ────────────────────────────────────
+
+def kc_staff(**over: Any) -> dict:
+    return {"idp": "keycloak-staff", "sub": str(uuid.uuid4()),   # differs from MAKER (four-eyes)
+            "azp": "ficium-admin-portal", "email": "kj@ficium.net", "email_verified": True,
+            "amr": ["pwd", "hwk"], **over}
+
+
+def test_keycloak_staff_actor_with_passkey_is_accepted() -> None:
+    with channel(kc_staff()) as (c, conn):
+        r = call(c, "commands", grant())
+    assert r.status_code == 200, r.text
+    assert conn.sql, "the command ran"
+
+
+@pytest.mark.parametrize(
+    "over,code",
+    [
+        ({"azp": "ficium-admin-app"}, "not_staff"),        # signed in on the other admin site
+        ({"email_verified": False}, "not_staff"),
+        ({"email": "someone@gmail.com"}, "not_staff"),
+        ({"amr": ["pwd"]}, "passkey_required"),
+        ({"amr": ["pwd", "otp"]}, "passkey_required"),
+    ],
+)
+def test_keycloak_staff_actor_rules(over: dict, code: str) -> None:
+    with channel(kc_staff(**over)) as (c, conn):
+        r = call(c, "commands", grant())
+    assert r.status_code == 403 and r.json()["error"] == code
+    assert conn.sql == []
+
+
+def test_channel_asks_for_staff_tokens_only() -> None:
+    with channel() as (c, _), patch.object(internal_admin, "verify_token",
+                                           AsyncMock(return_value=staff())) as v:
+        call(c, "query", {"op": "compliance.overview"})
+    assert v.await_args.kwargs == {"staff": True}

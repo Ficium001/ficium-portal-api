@@ -696,7 +696,8 @@ class TestAppConsumerIsolation:
             become_authenticated(cur, sub=str(uuid.uuid4()),
                                  user_role="ficium_admin",
                                  app_metadata={"role": "ficium_admin"})
-            assert scalar(cur, "SELECT public.is_ficium_admin()") is True
+            # RLS helpers moved out of the API to schema private (App DB, 11 Dec 2026).
+            assert scalar(cur, "SELECT private.is_ficium_admin()") is True
 
     def test_client_cannot_create_request_as_another(self):
         """Spoofing another client_id on a request must be blocked by RLS."""

@@ -297,3 +297,58 @@ def test_no_unverified_decode_of_the_token_body() -> None:
     import inspect
     src = inspect.getsource(security)
     assert "verify_signature" not in src
+
+
+# ── Staff realm: admin channel only (ADR 0008 step 3) ─────────────────────────
+
+STAFF_ISS = "https://auth-uat.ficium.test/realms/ficium-staff"
+STAFF_PRIV, STAFF_JWK = _key("staff-1")
+
+
+def staff_token(**claims: Any) -> str:
+    base = {"iss": STAFF_ISS, "aud": "ficium-admin-portal-api", "azp": "ficium-admin-portal",
+            "email": "kj@ficium.net", "email_verified": True, "amr": ["pwd", "hwk"]}
+    return _token(STAFF_PRIV, "staff-1", **{**base, **claims})
+
+
+@pytest.fixture
+def staff_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "keycloak_staff_issuer", STAFF_ISS)
+    st = security._JWKSCache("https://kc.invalid/staff/certs", 3600)
+    st._keys, st._fetched_at = {"staff-1": STAFF_JWK}, time.monotonic()
+    monkeypatch.setattr(security, "_staff_jwks", st)
+
+
+async def test_staff_channel_accepts_a_staff_realm_token(staff_on: None) -> None:
+    claims = await security.verify_token(staff_token(), staff=True)
+    assert claims["idp"] == security.IDP_KEYCLOAK_STAFF and claims["azp"] == "ficium-admin-portal"
+
+
+async def test_staff_channel_never_trusts_the_bank_realm(staff_on: None, keycloak_on: None) -> None:
+    with pytest.raises(security.TokenError):
+        await security.verify_token(kc_token(), staff=True)
+
+
+async def test_bank_requests_never_trust_the_staff_realm(staff_on: None, keycloak_on: None) -> None:
+    with pytest.raises(security.TokenError):
+        await security.verify_token(staff_token())
+
+
+async def test_staff_token_for_another_api_is_refused(staff_on: None) -> None:
+    with pytest.raises(security.TokenError):
+        await security.verify_token(staff_token(aud="ficium-admin-app-api"), staff=True)
+
+
+async def test_staff_realm_off_means_ficium_auth_only() -> None:
+    with pytest.raises(security.TokenError):
+        await security.verify_token(staff_token(), staff=True)
+    assert (await security.verify_token(auth_token(), staff=True))["idp"] == "ficium-auth"
+
+
+def test_staff_keys_use_the_private_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "keycloak_staff_issuer",
+                        "https://identity-uat.ficium.net/realms/ficium-staff")
+    monkeypatch.setattr(settings, "keycloak_internal_url", "http://ficium-identity.railway.internal:8080")
+    monkeypatch.setattr(security, "_staff_jwks", None)
+    assert security._staff_keys()._url == (
+        "http://ficium-identity.railway.internal:8080/realms/ficium-staff/protocol/openid-connect/certs")

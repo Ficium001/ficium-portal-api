@@ -225,3 +225,23 @@ def test_one_email_belongs_to_one_bank_whatever_the_case(cell: str, banks: dict)
             " VALUES (%s, %s, 'USER@BANK-A.TEST', 'maker')",
             (b["institution_id"], str(uuid.uuid4())),
         )
+
+
+def test_bank_sessions_cannot_run_owner_rights_marketplace_functions(cell: str) -> None:
+    """db/100: SECURITY DEFINER functions in marketplace run as their owner and some take the
+    acting consumer or bank as a parameter; a bank session (authenticated) must not run them.
+    portal-api calls them as portal_service only."""
+    with psycopg.connect(cell, autocommit=True) as c:
+        rows = c.execute(
+            "SELECT p.oid::regprocedure::text,"
+            "       has_function_privilege('authenticated', p.oid, 'EXECUTE'),"
+            "       has_function_privilege('portal_service', p.oid, 'EXECUTE')"
+            "  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+            " WHERE n.nspname = 'marketplace' AND p.prosecdef"
+        ).fetchall()
+    assert rows, "no owner-rights marketplace functions found: the check would be vacuous"
+    assert [r[0] for r in rows if r[1]] == [], "callable by bank sessions"
+    names = {r[0].split("(")[0] for r in rows if r[2]}
+    assert {"marketplace.accept_bid", "marketplace.close_expired_windows"} <= names, (
+        "portal_service lost access"
+    )
