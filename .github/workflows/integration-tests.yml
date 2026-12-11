@@ -86,7 +86,6 @@ jobs:
       - name: Run integration suite
         env:
           PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
-          APP_SERVICE_SECRET: integration-test-secret
           APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
         run: pytest tests/test_integration.py -v --tb=short
 

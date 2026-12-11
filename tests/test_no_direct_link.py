@@ -49,3 +49,12 @@ def test_market_intelligence_is_published_at_most_hourly():
         assert asyncio.run(m.publish_market_if_due(now=10_000.0 + 60)) is None  # throttled
         assert asyncio.run(m.publish_market_if_due(now=10_000.0 + m.MARKET_EVERY_S)) is True
     assert len(calls) == 2
+
+
+def test_no_direct_link_in_env_template():
+    """The env template is what people copy: it must not offer a direct link either."""
+    template = (APP.parent / ".env.example").read_text()
+    names = re.findall(r"^\s*([A-Z][A-Z0-9_]*)\s*=", template, re.M)
+    dead = re.compile(r"^APP_(DATABASE_URL|SERVICE_SECRET|SUPABASE_URL|SUPABASE_ANON_KEY)$")
+    offered = [n for n in names if dead.match(n)]
+    assert offered == [], f"remove from .env.example: {offered}"

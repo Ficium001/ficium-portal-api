@@ -15,8 +15,6 @@ from typing import Any
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 
 from docx import Document  # noqa: E402
 from fastapi import HTTPException  # noqa: E402

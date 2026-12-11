@@ -15,8 +15,6 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 os.environ.setdefault("DATABASE_URL", "postgresql://t:t@localhost:5432/t")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://t:t@localhost:5432/t")
-os.environ.setdefault("APP_SERVICE_SECRET", "x")
 from app.api import marketplace as m  # noqa: E402
 
 FIELDS = ["product_type", "amount", "preferred_term_months", "purpose", "product_answers", "kyc_status", "client_age",

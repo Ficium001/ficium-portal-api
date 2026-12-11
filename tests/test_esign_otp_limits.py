@@ -11,8 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-os.environ.setdefault("APP_SERVICE_SECRET", "test-secret-1234")
 os.environ.setdefault("ESIGN_OTP_PEPPER", "test-pepper-0123456789abcdef")
 
 from app.api import esign  # noqa: E402
