@@ -44,7 +44,7 @@ def _token(priv: Any, kid: str, **claims: Any) -> str:
 
 def kc_token(**claims: Any) -> str:
     return _token(KC_PRIV, "kc-1", **{"iss": KC_ISS, "aud": "ficium-portal-api",
-                                       "email": "a@zz.test", **claims})
+                                       "email": "a@zz.test", "amr": ["pwd", "otp"], **claims})
 
 
 def auth_token(**claims: Any) -> str:
@@ -352,3 +352,21 @@ def test_staff_keys_use_the_private_address(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(security, "_staff_jwks", None)
     assert security._staff_keys()._url == (
         "http://ficium-identity.railway.internal:8080/realms/ficium-staff/protocol/openid-connect/certs")
+
+
+# ── second factor (amr "otp", realm flow "bank browser") ──────────────────────
+
+@pytest.mark.parametrize("amr", [["pwd"], [], None, "otp"])
+async def test_keycloak_token_without_the_code_is_401(
+        keycloak_on: None, monkeypatch: pytest.MonkeyPatch, amr: Any) -> None:
+    lookups: list[dict] = []
+    monkeypatch.setattr(deps, "member_claims", lambda c: lookups.append(c) or c)
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {kc_token(amr=amr)}")
+    assert e.value.status_code == 401 and e.value.detail == "mfa_required"
+    assert lookups == []          # refused before the bank database is read
+
+
+async def test_ficium_auth_tokens_are_not_held_to_amr() -> None:
+    c = await deps.current_claims(f"Bearer {auth_token()}")
+    assert c["idp"] == "ficium-auth"

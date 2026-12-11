@@ -31,6 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .core.api_keys import ApiKeyError, verify_api_key
+from .core.config import settings
 from .core.db import service_session, tenant_session
 from .core.member_context import NotAMember, member_claims
 from .core.security import IDP_KEYCLOAK, TokenError, verify_token
@@ -49,6 +50,11 @@ async def _user_claims(token: str) -> dict[str, Any]:
     except TokenError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
     if claims.get("idp") == IDP_KEYCLOAK:
+        amr = claims.get("amr")
+        if settings.keycloak_require_otp and not (isinstance(amr, list) and "otp" in amr):
+            # Signed in without the second factor (e.g. the sign-in that only enrolled
+            # the authenticator app): the portal sends the user to sign in again.
+            raise HTTPException(status_code=401, detail="mfa_required")
         try:
             claims = await run_in_threadpool(member_claims, claims)
         except NotAMember as e:
