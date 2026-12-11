@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     keycloak_issuer:   str = ""
     keycloak_audience: str = "ficium-portal-api"
     keycloak_jwks_url: str = ""   # default: {issuer}/protocol/openid-connect/certs
+    # A bank token must show the authenticator-app code (amr "otp"), stamped by the
+    # realm's "bank browser" flow (ficium-identity scripts/apply-bank-mfa.sh). Keycloak
+    # enforces MFA at sign-in; this refuses a token from any path that skipped it.
+    keycloak_require_otp: bool = True
 
     # ── Keycloak staff realm, for the admin command channel only (ADR 0008 step 3) ──
     # A staff token is accepted as X-Ficium-Actor only from this realm, from the
