@@ -4,8 +4,7 @@
 # GET /session: who the caller is, as this API resolved it. The portal reads
 # this instead of decoding the token, because a Keycloak token proves identity
 # only (ADR 0008): bank, role and permissions come from the bank database
-# (core/member_context.py). For ficium-auth tokens the same values come from
-# the token, so the answer has one shape whichever service signed the caller in.
+# (core/member_context.py).
 # Read-only; nothing in it is new information to the caller.
 # =============================================================================
 

@@ -5,7 +5,7 @@
 #
 #   1. RS256 JWT (portal users — human operators in the browser)
 #      Header: Authorization: Bearer <jwt>
-#      Resolved via ficium-auth JWKS → current_claims() → tenant_conn()
+#      Resolved via Keycloak JWKS → current_claims() → tenant_conn()
 #
 #   2. API Key (machine-to-machine — institution LOS, middleware, scripts)
 #      Header: Authorization: Bearer fic_live_<hex>
@@ -15,7 +15,7 @@
 #   Use this for any endpoint exposed on the /v1/ public API.
 #
 # Unified claims shape:
-#   JWT path:     standard ficium-auth claims + auth_method="jwt"
+#   JWT path:     Keycloak identity + bank context from the bank DB
 #   API key path: {institution_id, scopes, key_id, auth_method="api_key"}
 # =============================================================================
 
@@ -34,32 +34,29 @@ from .core.api_keys import ApiKeyError, verify_api_key
 from .core.config import settings
 from .core.db import service_session, tenant_session
 from .core.member_context import NotAMember, member_claims
-from .core.security import IDP_KEYCLOAK, TokenError, verify_token
+from .core.security import TokenError, verify_token
 
 _API_KEY_PREFIX = "fic_live_"
 
 
 async def _user_claims(token: str) -> dict[str, Any]:
-    """Verify a user's JWT (ficium-auth or Keycloak) -> claims, or 401 / 403.
+    """Verify a user's Keycloak JWT -> claims, or 401 / 403.
 
-    Keycloak tokens carry identity only: the bank, role and module permissions are
-    read from the bank database (core/member_context.py), giving the same shape as
-    ficium-auth tokens."""
+    The token carries identity only: the bank, role and module permissions are read
+    from the bank database at each request (core/member_context.py)."""
     try:
         claims = await verify_token(token)
     except TokenError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
-    if claims.get("idp") == IDP_KEYCLOAK:
-        amr = claims.get("amr")
-        if settings.keycloak_require_otp and not (isinstance(amr, list) and "otp" in amr):
-            # Signed in without the second factor (e.g. the sign-in that only enrolled
-            # the authenticator app): the portal sends the user to sign in again.
-            raise HTTPException(status_code=401, detail="mfa_required")
-        try:
-            claims = await run_in_threadpool(member_claims, claims)
-        except NotAMember as e:
-            raise HTTPException(status_code=403, detail=str(e)) from e
-    return claims
+    amr = claims.get("amr")
+    if settings.keycloak_require_otp and not (isinstance(amr, list) and "otp" in amr):
+        # Signed in without the second factor (e.g. the sign-in that only enrolled the
+        # authenticator app): the portal sends the user to sign in again.
+        raise HTTPException(status_code=401, detail="mfa_required")
+    try:
+        return await run_in_threadpool(member_claims, claims)
+    except NotAMember as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
 
 
 async def current_claims(authorization: str = Header(default="")) -> dict[str, Any]:

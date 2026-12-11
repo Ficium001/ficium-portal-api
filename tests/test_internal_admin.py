@@ -32,11 +32,13 @@ DOC = "44444444-4444-4444-4444-444444444444"
 
 
 def staff(**over: Any) -> dict:
-    c = {
+    c = {   # a Keycloak staff-realm actor (the only kind since ficium-auth retired)
+        "idp": "keycloak-staff",
         "sub": CHECKER,
-        "institution_id": PLATFORM,
-        "user_role": "super_admin",
-        "amr": ["pwd", "mfa"],
+        "azp": "ficium-admin-portal",
+        "email": "kj@ficium.net",
+        "email_verified": True,
+        "amr": ["hwk"],
     }
     c.update(over)
     return c
@@ -201,9 +203,10 @@ def test_signature_alone_is_not_enough() -> None:
 @pytest.mark.parametrize(
     "claims,code",
     [
-        (staff(institution_id=INST), "not_staff"),  # a bank user's token
-        (staff(user_role="admin"), "not_staff"),
-        (staff(amr=["pwd"]), "mfa_required"),
+        (staff(idp="keycloak"), "not_staff"),           # a bank user's token
+        ({"sub": CHECKER, "institution_id": PLATFORM,     # an old ficium-auth staff token
+          "user_role": "super_admin", "amr": ["pwd", "mfa"]}, "not_staff"),
+        (staff(amr=["pwd"]), "passkey_required"),
     ],
 )
 def test_only_platform_staff_with_mfa(claims: dict, code: str) -> None:

@@ -1,6 +1,6 @@
-"""Keycloak as a second token issuer (ADR 0008; ficium-identity docs/CUTOVER.md).
+"""Keycloak is the only token issuer (ADR 0008; ficium-auth retired 11 Dec 2026).
 
-Real RS256 tokens signed with throwaway keys; each issuer's JWKS cache is preloaded,
+Real RS256 tokens signed with throwaway keys; each realm's JWKS cache is preloaded,
 so nothing goes to the network.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ def _key(kid: str) -> tuple[Any, dict]:
     return priv, jwk
 
 
-AUTH_PRIV, AUTH_JWK = _key("auth-1")
+OLD_PRIV, _ = _key("auth-1")          # a retired ficium-auth key: never trusted
 KC_PRIV, KC_JWK = _key("kc-1")
 
 
@@ -47,20 +47,16 @@ def kc_token(**claims: Any) -> str:
                                        "email": "a@zz.test", "amr": ["pwd", "otp"], **claims})
 
 
-def auth_token(**claims: Any) -> str:
-    return _token(AUTH_PRIV, "auth-1", **{"iss": settings.auth_issuer,
-                                           "aud": settings.auth_audience,
-                                           "institution_id": IID, "user_role": "institution_admin",
-                                           **claims})
+def old_ficium_auth_token(**claims: Any) -> str:
+    return _token(OLD_PRIV, "auth-1", **{"iss": "ficium-auth", "aud": "authenticated",
+                                          "institution_id": IID, "user_role": "institution_admin",
+                                          **claims})
 
 
 @pytest.fixture(autouse=True)
 def _keys(monkeypatch: pytest.MonkeyPatch) -> Any:
-    far = time.monotonic()   # just fetched: within the TTL and the forced-refresh floor
-    monkeypatch.setattr(security._jwks, "_keys", {"auth-1": AUTH_JWK})
-    monkeypatch.setattr(security._jwks, "_fetched_at", far)
     kc = security._JWKSCache("https://kc.invalid/certs", 3600)
-    kc._keys, kc._fetched_at = {"kc-1": KC_JWK}, far
+    kc._keys, kc._fetched_at = {"kc-1": KC_JWK}, time.monotonic()   # just fetched
     monkeypatch.setattr(security, "_keycloak_jwks", kc)
     yield
 
@@ -72,18 +68,13 @@ def keycloak_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # ── verify_token ──────────────────────────────────────────────────────────────
 
-async def test_ficium_auth_tokens_work_as_before() -> None:
-    claims = await security.verify_token(auth_token())
-    assert claims["idp"] == "ficium-auth" and claims["institution_id"] == IID
-
-
-async def test_keycloak_tokens_are_refused_while_switched_off() -> None:
+async def test_nothing_is_accepted_until_the_bank_realm_is_configured() -> None:
     assert settings.keycloak_issuer == ""
     with pytest.raises(security.TokenError):
         await security.verify_token(kc_token())
 
 
-async def test_keycloak_token_accepted_when_switched_on(keycloak_on: None) -> None:
+async def test_keycloak_token_accepted(keycloak_on: None) -> None:
     claims = await security.verify_token(kc_token())
     assert claims["idp"] == "keycloak" and claims["sub"] == SUB
 
@@ -98,16 +89,23 @@ async def test_keycloak_token_checks(keycloak_on: None, bad: dict) -> None:
         await security.verify_token(kc_token(**bad))
 
 
-async def test_keycloak_key_cannot_sign_a_ficium_auth_token(keycloak_on: None) -> None:
-    forged = _token(KC_PRIV, "kc-1", iss=settings.auth_issuer, aud=settings.auth_audience,
+async def test_a_ficium_auth_token_is_refused(keycloak_on: None) -> None:
+    with pytest.raises(security.TokenError):
+        await security.verify_token(old_ficium_auth_token())
+    with pytest.raises(security.TokenError):
+        await security.verify_token(old_ficium_auth_token(), staff=True)
+
+
+async def test_keycloak_key_cannot_sign_another_issuer(keycloak_on: None) -> None:
+    forged = _token(KC_PRIV, "kc-1", iss="ficium-auth", aud="authenticated",
                     institution_id=IID, user_role="super_admin")
     with pytest.raises(security.TokenError):
         await security.verify_token(forged)
 
 
 async def test_idp_claim_in_a_token_is_ignored(keycloak_on: None) -> None:
-    claims = await security.verify_token(auth_token(idp="keycloak"))
-    assert claims["idp"] == "ficium-auth"
+    claims = await security.verify_token(kc_token(idp="keycloak-staff"))
+    assert claims["idp"] == "keycloak"
 
 
 async def test_symmetric_algorithm_refused(keycloak_on: None) -> None:
@@ -116,11 +114,6 @@ async def test_symmetric_algorithm_refused(keycloak_on: None) -> None:
                     "secret", algorithm="HS256", headers={"kid": "kc-1"})
     with pytest.raises(security.TokenError):
         await security.verify_token(hs)
-
-
-async def test_staff_channel_never_accepts_keycloak(keycloak_on: None) -> None:
-    with pytest.raises(security.TokenError):
-        await security.verify_token(kc_token(), allow_keycloak=False)
 
 
 async def test_subject_is_required(keycloak_on: None) -> None:
@@ -205,45 +198,38 @@ async def test_request_from_a_non_member_is_403(
     assert e.value.status_code == 403
 
 
-async def test_ficium_auth_request_never_touches_the_member_lookup(
-        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(_c: dict) -> dict:
-        raise AssertionError("member lookup must not run for ficium-auth tokens")
-    monkeypatch.setattr(deps, "member_claims", boom)
-    c = await deps.current_claims(f"Bearer {auth_token()}")
-    assert c["institution_id"] == IID and c["idp"] == "ficium-auth"
-
-
 # ── JWKS refresh (unknown kid) ────────────────────────────────────────────────
 
 async def test_unknown_kid_does_not_refetch_on_every_request(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
     async def refresh(self: Any) -> None:
         nonlocal calls
         calls += 1
     monkeypatch.setattr(security._JWKSCache, "_refresh", refresh)
-    for _ in range(20):
+    for i in range(20):
         with pytest.raises(security.TokenError):
-            await security.verify_token(_token(AUTH_PRIV, f"made-up-{_}", iss=settings.auth_issuer,
-                                               aud=settings.auth_audience))
+            await security.verify_token(_token(KC_PRIV, f"made-up-{i}", iss=KC_ISS,
+                                               aud="ficium-portal-api"))
     assert calls == 0   # keys were fetched moments ago: a made-up kid is simply unknown
 
 
-async def test_rotation_still_picks_up_a_new_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    new_priv, new_jwk = _key("auth-2")
+async def test_rotation_still_picks_up_a_new_key(keycloak_on: None,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    new_priv, new_jwk = _key("kc-2")
 
     async def refresh(self: Any) -> None:
-        self._keys = {"auth-1": AUTH_JWK, "auth-2": new_jwk}
+        self._keys = {"kc-1": KC_JWK, "kc-2": new_jwk}
         self._fetched_at = time.monotonic()
     monkeypatch.setattr(security._JWKSCache, "_refresh", refresh)
-    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 60)  # past the floor
-    tok = _token(new_priv, "auth-2", iss=settings.auth_issuer, aud=settings.auth_audience)
+    monkeypatch.setattr(security._keycloak_jwks, "_fetched_at", time.monotonic() - 60)
+    tok = _token(new_priv, "kc-2", iss=KC_ISS, aud="ficium-portal-api")
     assert (await security.verify_token(tok))["sub"] == SUB
 
 
-async def test_key_fetch_failure_is_401_not_500(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_key_fetch_failure_is_401_not_500(keycloak_on: None,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
 
     class Down:
@@ -256,41 +242,9 @@ async def test_key_fetch_failure_is_401_not_500(monkeypatch: pytest.MonkeyPatch)
         async def get(self, _url: str) -> Any:
             raise httpx.ConnectError("down")
     monkeypatch.setattr(security.httpx, "AsyncClient", lambda **_: Down())
-    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 100_000)  # stale
+    monkeypatch.setattr(security._keycloak_jwks, "_fetched_at", time.monotonic() - 100_000)
     with pytest.raises(security.TokenError, match="unavailable"):
-        await security.verify_token(auth_token())
-
-
-# ── Issuer chosen by the signing key, never by the unverified body ───────────
-
-async def test_keycloak_token_does_not_refetch_ficium_auth_keys(
-        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = 0
-
-    async def refresh(self: Any) -> None:
-        nonlocal calls
-        calls += 1
-    monkeypatch.setattr(security._JWKSCache, "_refresh", refresh)
-    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 60)  # past the floor
-    assert (await security.verify_token(kc_token()))["idp"] == "keycloak"
-    assert calls == 0   # Keycloak already holds kc-1: ficium-auth is never asked
-
-
-async def test_one_issuer_down_does_not_block_the_other(
-        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def down(self: Any) -> None:
-        raise security.TokenError("Signing keys unavailable.")
-    monkeypatch.setattr(security._JWKSCache, "_refresh", down)
-    monkeypatch.setattr(security._jwks, "_fetched_at", time.monotonic() - 100_000)  # stale
-    assert (await security.verify_token(kc_token()))["idp"] == "keycloak"
-
-
-async def test_claimed_issuer_cannot_pick_the_keys(keycloak_on: None) -> None:
-    # Body claims Keycloak, but the key is ficium-auth's: checked as a ficium-auth token,
-    # so the Keycloak issuer is refused.
-    tok = _token(AUTH_PRIV, "auth-1", iss=KC_ISS, aud="ficium-portal-api")
-    with pytest.raises(security.TokenError):
-        await security.verify_token(tok)
+        await security.verify_token(kc_token())
 
 
 def test_no_unverified_decode_of_the_token_body() -> None:
@@ -307,7 +261,7 @@ STAFF_PRIV, STAFF_JWK = _key("staff-1")
 
 def staff_token(**claims: Any) -> str:
     base = {"iss": STAFF_ISS, "aud": "ficium-admin-portal-api", "azp": "ficium-admin-portal",
-            "email": "kj@ficium.net", "email_verified": True, "amr": ["pwd", "hwk"]}
+            "email": "kj@ficium.net", "email_verified": True, "amr": ["hwk"]}
     return _token(STAFF_PRIV, "staff-1", **{**base, **claims})
 
 
@@ -339,10 +293,9 @@ async def test_staff_token_for_another_api_is_refused(staff_on: None) -> None:
         await security.verify_token(staff_token(aud="ficium-admin-app-api"), staff=True)
 
 
-async def test_staff_realm_off_means_ficium_auth_only() -> None:
+async def test_staff_realm_off_means_no_staff_actor() -> None:
     with pytest.raises(security.TokenError):
         await security.verify_token(staff_token(), staff=True)
-    assert (await security.verify_token(auth_token(), staff=True))["idp"] == "ficium-auth"
 
 
 def test_staff_keys_use_the_private_address(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,8 +318,3 @@ async def test_keycloak_token_without_the_code_is_401(
         await deps.current_claims(f"Bearer {kc_token(amr=amr)}")
     assert e.value.status_code == 401 and e.value.detail == "mfa_required"
     assert lookups == []          # refused before the bank database is read
-
-
-async def test_ficium_auth_tokens_are_not_held_to_amr() -> None:
-    c = await deps.current_claims(f"Bearer {auth_token()}")
-    assert c["idp"] == "ficium-auth"

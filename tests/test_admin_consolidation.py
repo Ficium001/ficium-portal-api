@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import re
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,37 +110,28 @@ def test_my_group_never_reads_the_retired_admin_tables():
     assert "admin_users" not in sql and "institution.member" in sql
 
 
-def test_member_login_history_reads_auth_portal_and_keeps_its_shape():
+def test_member_login_history_comes_from_keycloak_and_keeps_its_shape():
     member = SimpleNamespace(
         auth_user_id="aaaaaaaa-0000-0000-0000-000000000001",
         email="m@example.invalid",
         full_name="M",
         active=True,
     )
-    login = SimpleNamespace(
-        _mapping={
-            "id": "e1",
-            "email": "m@example.invalid",
-            "ip": "10.0.0.1",
-            "user_agent": "UA",
-            "country": None,
-            "city": None,
-            "outcome": "success",
-            "failure_reason": None,
-            "occurred_at": datetime(2026, 10, 5, 14, 33, tzinfo=UTC),
-        }
-    )
+    event = {"id": "e1", "email": "m@example.invalid", "ip": "10.0.0.1", "user_agent": None,
+             "country": None, "city": None, "outcome": "success", "failure_reason": None,
+             "occurred_at": int(datetime(2026, 10, 5, 14, 33, tzinfo=UTC).timestamp() * 1000)}
+    asked: list[tuple[str, int]] = []
+
+    class Dir:
+        def login_events(self, uid: str, limit: int) -> list[dict]:
+            asked.append((uid, limit))
+            return [dict(event)]
+
     tenant = RecordingSession(_Result(row=member), _Result(rows=[]), _Result(rows=[]))
-    service = RecordingSession(_Result(rows=[login]))
-
-    @contextmanager
-    def _svc():
-        yield service
-
     app.dependency_overrides[current_claims] = _claims(user_role="institution_admin")
     app.dependency_overrides[tenant_conn] = _conn(tenant)
     try:
-        with patch("app.api.members.service_session", side_effect=_svc):
+        with patch("app.api.members.directory", lambda: Dir()):
             url = "/members/11111111-1111-1111-1111-111111111111/audit"
             r = TestClient(app, raise_server_exceptions=False).get(url)
     finally:
@@ -149,16 +139,36 @@ def test_member_login_history_reads_auth_portal_and_keeps_its_shape():
 
     assert r.status_code == 200, r.text
     body = r.json()
-    assert len(body["logins"]) == 1
+    assert body["login_history"] == "ok" and len(body["logins"]) == 1
     entry = body["logins"][0]
     assert set(entry) == {
         "id", "email", "ip", "user_agent", "country", "city",
         "outcome", "failure_reason", "occurred_at",
     }
     assert entry["outcome"] == "success" and entry["occurred_at"].startswith("2026-10-05")
-    sql = " ".join(service.sql)
-    assert "auth_portal.auth_audit_events" in sql and "'login.success', 'login.failed'" in sql
-    assert not any("auth_portal" in q for q in tenant.sql), "tenant must not touch auth_portal"
+    assert asked == [("aaaaaaaa-0000-0000-0000-000000000001", 50)]
+
+
+def test_member_audit_still_answers_when_keycloak_cannot_be_read():
+    from app.core.identity import IdentityError
+    member = SimpleNamespace(auth_user_id="aaaaaaaa-0000-0000-0000-000000000001",
+                             email="m@example.invalid", full_name="M", active=True)
+
+    class Down:
+        def login_events(self, uid: str, limit: int) -> list[dict]:
+            raise IdentityError(503, "identity_unavailable", "down")
+
+    tenant = RecordingSession(_Result(row=member), _Result(rows=[]), _Result(rows=[]))
+    app.dependency_overrides[current_claims] = _claims(user_role="institution_admin")
+    app.dependency_overrides[tenant_conn] = _conn(tenant)
+    try:
+        with patch("app.api.members.directory", lambda: Down()):
+            r = TestClient(app, raise_server_exceptions=False).get(
+                "/members/11111111-1111-1111-1111-111111111111/audit")
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 200 and r.json()["login_history"] == "unavailable"
+    assert r.json()["logins"] == []
 
 
 # Dropped by db/092 (legacy in-database admin model). institution.system_group,

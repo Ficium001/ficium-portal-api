@@ -68,7 +68,6 @@ def member(**over: Any) -> SimpleNamespace:
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch):
     state: dict[str, Any] = {"dir": Dir(), "svc": Svc(recent=False)}
-    monkeypatch.setattr(members, "keycloak_enabled", lambda: True)
     monkeypatch.setattr(members, "directory", lambda: state["dir"])
 
     @contextlib.contextmanager
@@ -129,8 +128,3 @@ async def test_failed_email_is_reported_and_not_audited_as_sent(env) -> None:
     assert not any("INSERT INTO audit.event" in s for s in env["svc"].sql)
 
 
-async def test_not_offered_in_ficium_auth_mode(env, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(members, "keycloak_enabled", lambda: False)
-    with pytest.raises(HTTPException) as e:
-        await call(member())
-    assert e.value.status_code == 409

@@ -5,18 +5,21 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
-from argon2 import PasswordHasher
+import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory, keycloak_enabled
+from ..core.identity import IdentityError, directory
 from ..core.pending import pending_actions
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
+
+log = structlog.get_logger()
 
 router = APIRouter(prefix="/members", tags=["members"])
 
@@ -129,7 +132,7 @@ async def list_members(
 ) -> list[dict]:
     """All members of the caller's institution (RLS-scoped). Active only by default.
 
-    Tenant sessions cannot read ficium-auth's login schema, so no join to it here.
+    Logins live in Keycloak, so there is no join to them here.
     Sign-in state comes from GET /members/{id} (Keycloak, read live)."""
     where = "" if include_inactive else "WHERE active = true"
     rows = conn.execute(
@@ -156,10 +159,6 @@ async def list_pending_member_actions(
 # Member management endpoints
 # =============================================================================
 
-
-
-def _hasher() -> PasswordHasher:
-    return PasswordHasher(time_cost=3, memory_cost=65_536, parallelism=4, hash_len=32, salt_len=16)
 
 
 def _serialize(m: dict) -> dict:
@@ -189,7 +188,7 @@ async def get_member(
     if row is None:
         raise HTTPException(status_code=404, detail="Member not found.")
     out = _serialize(dict(row._mapping))
-    if keycloak_enabled() and out.get("auth_user_id"):
+    if out.get("auth_user_id"):
         out["login"] = await _keycloak_login(out["auth_user_id"])
     return out
 
@@ -320,9 +319,8 @@ async def reset_member_password(
 ) -> dict:
     """
     Request a password reset (four-eyes, platform-locked). Once a second person
-    approves, that checker releases the temporary password once via
-    POST /approvals/{action_id}/release-password. Until 2026-10-19 one admin
-    reset it directly and saw the password: a one-person account takeover.
+    approves, that checker triggers it once via POST /approvals/{action_id}/release-password:
+    Keycloak emails the person a reset link and ends their sessions. Nobody sees a password.
     """
     _require_institution_admin(claims)
     row = conn.execute(
@@ -340,7 +338,7 @@ async def reset_member_password(
 
 # Re-sending is not four-eyes: the person was already approved (user.create), and the link
 # goes only to the email a checker approved (email changes are four-eyes too). It grants
-# nothing new. Guarded instead: Keycloak mode, active member, password never set, admin
+# nothing new. Guarded instead: active member, password never set, admin
 # caller, at most one email per member per RESEND_COOLDOWN_MIN, and audited.
 RESEND_COOLDOWN_MIN = 10
 
@@ -353,8 +351,6 @@ async def resend_member_invite(
 ) -> dict:
     """Email a not-yet-activated user their set-password link again (Keycloak)."""
     _require_institution_admin(claims)
-    if not keycloak_enabled():
-        raise HTTPException(status_code=409, detail="Invitations are not sent by email in this environment.")
     # Loaded through the caller's tenant session: it must belong to the caller's bank.
     row = conn.execute(
         text("SELECT id, institution_id, auth_user_id, email, active FROM institution.member WHERE id = :mid"),
@@ -408,7 +404,7 @@ async def get_member_audit(
 ) -> dict:
     """
     Per-user audit report:
-      - Login history (auth_portal.auth_audit_events)
+      - Login history (Keycloak sign-in events, 90 days)
       - Portal actions (audit.event)
       - Governance actions they initiated or checked (governance.action)
     """
@@ -422,39 +418,21 @@ async def get_member_audit(
 
     auth_uid = str(member.auth_user_id) if member.auth_user_id else None
 
-    # Login history. Source is auth_portal.auth_audit_events (what ficium-auth actually writes);
-    # the old identity.login_event table was never populated, so this tab used to show nothing.
-    # Tenant sessions cannot read auth_portal (RLS, no policies), so this single read runs in a
-    # privileged session. Authorisation is already established: `member` above was loaded through
-    # the caller's tenant session, i.e. it belongs to the caller's institution.
-    logins = []
+    # Login history: Keycloak's sign-in events for this person (kept 90 days by the realm).
+    # Authorisation is already established: `member` above was loaded through the caller's
+    # tenant session, i.e. it belongs to the caller's institution. If Keycloak cannot be
+    # read, the rest of the report still answers and says so.
+    logins: list[dict] = []
+    login_history = "ok"
     if auth_uid:
-        with service_session() as svc:
-            login_rows = svc.execute(
-                text("""
-                    SELECT id,
-                           event_metadata ->> 'email' AS email,
-                           ip_address                 AS ip,
-                           user_agent,
-                           NULL::text                 AS country,
-                           NULL::text                 AS city,
-                           outcome,
-                           NULL::text                 AS failure_reason,
-                           created_at                 AS occurred_at
-                    FROM auth_portal.auth_audit_events
-                    WHERE user_id = :uid
-                      AND event_type IN ('login.success', 'login.failed')
-                    ORDER BY created_at DESC
-                    LIMIT :lim
-                """),
-                {"uid": auth_uid, "lim": limit},
-            ).fetchall()
-        for r in login_rows:
-            m = dict(r._mapping)
-            m["id"] = str(m["id"]) if m.get("id") else None
-            if m.get("occurred_at"):
-                m["occurred_at"] = m["occurred_at"].isoformat()
-            logins.append(m)
+        try:
+            logins = await run_in_threadpool(directory().login_events, auth_uid, limit)
+        except IdentityError as e:
+            log.warning("member_login_history_unavailable", code=e.code)
+            login_history = "unavailable"
+        for m in logins:
+            if isinstance(m.get("occurred_at"), (int, float)):
+                m["occurred_at"] = datetime.fromtimestamp(m["occurred_at"] / 1000, UTC).isoformat()
 
     # Portal actions (audit.event)
     actions = []
@@ -508,6 +486,7 @@ async def get_member_audit(
             "auth_user_id": auth_uid,
         },
         "logins": logins,
+        "login_history": login_history,
         "actions": actions,
         "governance": governance,
     }

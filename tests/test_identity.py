@@ -206,8 +206,8 @@ def _fake_session(rows: list[_Row]):
     return cm
 
 
-def test_reconciler_does_nothing_in_ficium_auth_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(identity.settings, "identity_provider", "ficium-auth")
+def test_reconciler_does_nothing_until_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "")
     assert identity_sync.reconcile_once() == {}
 
 
@@ -218,11 +218,12 @@ def test_reconciler_disables_deactivated_and_enables_reactivated(
     back, _ = d.create_user("back@bank.test", "Back")
     same, _ = d.create_user("same@bank.test", "Same")
     kc.users[back]["enabled"] = False
-    monkeypatch.setattr(identity.settings, "identity_provider", "keycloak")
+    monkeypatch.setattr(identity.settings, "keycloak_internal_url", "http://kc.test")
+    monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "s")
     monkeypatch.setattr(identity_sync, "directory", lambda: d)
     monkeypatch.setattr(identity_sync, "service_session", _fake_session([
         _Row(off, False), _Row(back, True), _Row(same, True),
-        _Row("a-ficium-auth-login", False),                       # not in Keycloak: left alone
+        _Row("not-in-keycloak", False),                           # not in Keycloak: left alone
     ]))
     assert identity_sync.reconcile_once() == {"disabled": 1, "enabled": 1, "failed": 0}
     assert kc.users[off]["enabled"] is False and kc.users[back]["enabled"] is True
@@ -238,7 +239,6 @@ def test_invites_only_after_a_fresh_successful_command(
     from app.api import internal_admin as ia
     d = _dir(kc)
     uid, _ = d.create_user("admin@bank.test", "Bank Admin")
-    monkeypatch.setattr(ia, "keycloak_enabled", lambda: True)
     monkeypatch.setattr(ia, "directory", lambda: d)
     result = {"data": {"admins": [{"email": "admin@bank.test", "login_id": uid}]}}
     calls: list[str] = []

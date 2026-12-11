@@ -1,13 +1,10 @@
 # =============================================================================
 # ficium-portal-api — Identity directory (who owns bank users' logins)
 # =============================================================================
-# settings.identity_provider:
-#   "ficium-auth" (default)  logins live in auth_portal; the callers keep their
-#                            existing SQL paths (temporary passwords, the trigger).
-#   "keycloak"               logins live in Keycloak's realm (ADR 0008). This module
-#                            is the only code that changes them, through the
-#                            service-account client `ficium-provisioner`, which can
-#                            manage users in that realm and nothing else.
+# Bank users' logins live in Keycloak's realm (ADR 0008; ficium-auth retired 11 Dec
+# 2026). This module is the only code that changes them, through the service-account
+# client `ficium-provisioner`, which can manage users in that realm and nothing else
+# (plus view-events, read-only, for the member login history).
 #
 # Keycloak is reached on its PRIVATE address (settings.keycloak_internal_url):
 # its /admin paths are behind Cloudflare Access, and admin calls should never
@@ -29,10 +26,6 @@ import httpx
 from .config import settings
 
 _TIMEOUT = httpx.Timeout(10.0, connect=5.0)
-
-
-def keycloak_enabled() -> bool:
-    return settings.identity_provider == "keycloak"
 
 
 class IdentityError(Exception):
@@ -211,16 +204,38 @@ class KeycloakDirectory:
         return LoginState(True, bool(u.get("enabled")), "password" in types, "otp" in types,
                           tuple(u.get("requiredActions") or ()))
 
+    def login_events(self, user_id: str, limit: int = 50) -> list[dict]:
+        """Sign-ins and failed sign-ins (Keycloak user events), newest first.
+        Needs view-events on the provisioner; Keycloak keeps them 90 days (realm setting)."""
+        r = self._call("GET", "/events", params=[("user", user_id), ("type", "LOGIN"),
+                                                 ("type", "LOGIN_ERROR"), ("max", str(limit))])
+        if r.status_code != 200:
+            raise self._fail(r, "read the sign-in history")
+        out = []
+        for e in r.json():
+            details = e.get("details") or {}
+            out.append({
+                "id": e.get("id"),
+                "email": details.get("username"),
+                "ip": e.get("ipAddress"),
+                "user_agent": None,
+                "country": None,
+                "city": None,
+                "outcome": "success" if e.get("type") == "LOGIN" else "failure",
+                "failure_reason": e.get("error"),
+                "occurred_at": e.get("time"),      # epoch ms; converted by the caller
+            })
+        return out
+
 
 _directory: KeycloakDirectory | None = None
 _dir_lock = threading.Lock()
 
 
 def directory() -> KeycloakDirectory:
-    """The process-wide Keycloak directory (Keycloak mode only)."""
+    """The process-wide Keycloak directory. 503 identity_not_configured until the
+    provisioner's address and secret are set."""
     global _directory
-    if not keycloak_enabled():
-        raise IdentityError(500, "identity_mode", "Keycloak user management is not switched on.")
     with _dir_lock:
         if _directory is None:
             _directory = KeycloakDirectory(
