@@ -43,6 +43,8 @@ jobs:
           CANARY_PORTAL_API_URL: ${{ vars.CANARY_PORTAL_API_URL }}
           CANARY_APP_URL: ${{ vars.CANARY_APP_URL }}
           CANARY_PORTAL_URL: ${{ vars.CANARY_PORTAL_URL }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           # Empty repo variables must fall back to the script's defaults.
           for v in CANARY_PORTAL_API_URL CANARY_APP_URL CANARY_PORTAL_URL; do

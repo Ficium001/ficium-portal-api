@@ -51,3 +51,66 @@ def test_a_crashing_check_is_reported_not_raised() -> None:
     canary.record("x", boom)
     assert canary.results[0].status == "FAIL" and "APP_DB_DSN not set" in canary.results[0].detail
     canary.results.clear()
+
+
+# ── Cloudflare Access (UAT front ends) ───────────────────────────────────────
+
+GATE = {"location": "https://ficium.cloudflareaccess.com/cdn-cgi/access/login/app-uat.ficium.net"}
+
+
+def test_probe_behind_access_warns_not_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = httpx.MockTransport(lambda req: httpx.Response(302, headers=GATE))
+    monkeypatch.setattr(canary, "_client", lambda: httpx.Client(transport=transport))
+    status, detail = canary.unsigned_probe(
+        "https://app-uat.ficium.net/api/internal?op=events", "x"
+    )()
+    assert status == "WARN" and "Cloudflare Access" in detail
+
+
+def test_probe_sends_the_access_token_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.update(req.headers)
+        return httpx.Response(401, text='{"error":"bad_signature"}')
+
+    monkeypatch.setattr(
+        canary, "ACCESS", {"CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "s"}
+    )
+    monkeypatch.setattr(
+        canary, "_client", lambda: httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    assert (
+        canary.unsigned_probe("https://app-uat.ficium.net/api/internal?op=events", "x")()[0]
+        == "PASS"
+    )
+    assert seen["cf-access-client-id"] == "id"
+
+
+def _page(monkeypatch: pytest.MonkeyPatch, handler) -> tuple[str, str]:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(
+        canary, "_page_client", lambda: httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    return canary.page("https://portal-uat.ficium.net")()
+
+
+def test_page_behind_access_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _page(monkeypatch, lambda r: httpx.Response(302, headers=GATE))[0] == "WARN"
+
+
+def test_page_up_passes_and_app_redirects_are_followed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(302, headers={"location": "https://portal-uat.ficium.net/login"})
+        return httpx.Response(200, text="<html>")
+
+    assert _page(monkeypatch, handler) == ("PASS", "HTTP 200")
+
+
+def test_page_error_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _page(monkeypatch, lambda r: httpx.Response(502))[0] == "FAIL"
+
+
+def test_defaults_are_the_current_hosts() -> None:
+    assert canary.APP_URL == "https://app-uat.ficium.net"
+    assert canary.PORTAL_URL == "https://portal-uat.ficium.net"
