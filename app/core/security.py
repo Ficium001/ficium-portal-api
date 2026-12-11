@@ -4,15 +4,11 @@
 # Verifies RS256 access tokens against the issuer's published JWKS. No shared
 # secret. Caches each keyset; refreshes on unknown kid (rotation).
 #
-# Two issuers while bank logins move to Keycloak (ADR 0008, ficium-identity
-# docs/CUTOVER.md):
-#   ficium-auth   always trusted (until ADR 0008 step 4 removes it)
-#   Keycloak      trusted only when KEYCLOAK_ISSUER is set (bank realm)
-#   Keycloak staff realm: only for the admin channel (verify_token(staff=True)),
-#                 only when KEYCLOAK_STAFF_ISSUER is set; never for bank requests
-# Nothing in the token body is read before its signature is checked. The issuer is
-# chosen by the key that signed it (header "kid"): each issuer publishes its own
-# keys, and the matching issuer and audience are then enforced on top.
+# Keycloak is the only issuer (ADR 0008; ficium-auth retired 11 Dec 2026):
+#   bank realm    every user request (KEYCLOAK_ISSUER; empty = nothing accepted)
+#   staff realm   only the admin channel (verify_token(staff=True)), never bank requests
+# Nothing in the token body is read before its signature is checked; the realm's own
+# issuer and audience are then enforced on top.
 # Every returned claims dict carries "idp" (set here, never taken from the token).
 # =============================================================================
 
@@ -30,7 +26,6 @@ from .config import settings
 
 log = structlog.get_logger()
 
-IDP_FICIUM_AUTH = "ficium-auth"
 IDP_KEYCLOAK = "keycloak"
 IDP_KEYCLOAK_STAFF = "keycloak-staff"
 
@@ -74,10 +69,6 @@ class _JWKSCache:
         self._fetched_at = time.monotonic()
         log.info("jwks_refreshed", url=self._url, count=len(self._keys))
 
-    def knows(self, kid: str) -> bool:
-        """Already holds this key (no fetch)."""
-        return kid in self._keys
-
     async def get_key(self, kid: str) -> dict:
         age = time.monotonic() - self._fetched_at
         if age > self._ttl or (kid not in self._keys and age > _MIN_FORCED_REFRESH_S):
@@ -88,7 +79,6 @@ class _JWKSCache:
         return self._keys[kid]
 
 
-_jwks = _JWKSCache(settings.auth_jwks_url, settings.jwks_cache_ttl)
 _keycloak_jwks: _JWKSCache | None = None
 
 
@@ -117,16 +107,14 @@ def _staff_keys() -> _JWKSCache:
     return _staff_jwks
 
 
-async def verify_token(token: str, *, allow_keycloak: bool = True,
-                       staff: bool = False) -> dict[str, Any]:
+async def verify_token(token: str, *, staff: bool = False) -> dict[str, Any]:
     """
-    Verify an access token and return its claims, with "idp" set to the issuer kind.
+    Verify an access token and return its claims, with "idp" set to the realm kind.
     Raises TokenError on any failure (caller maps to 401).
 
-    allow_keycloak=False restricts to ficium-auth.
-    staff=True is the admin channel: ficium-auth or the Keycloak STAFF realm, never the
-    bank realm (a bank user's token can never act as staff). The staff rules (client,
-    passkey, email) are the caller's: see api/internal_admin.py.
+    staff=False: the bank realm only. staff=True (admin channel): the staff realm only, so
+    a bank user's token can never act as staff. The staff rules (client, passkey, email)
+    are the caller's: see api/internal_admin.py.
     """
     try:
         header = jwt.get_unverified_header(token)   # kid and alg only; the body is not read
@@ -139,41 +127,29 @@ async def verify_token(token: str, *, allow_keycloak: bool = True,
     if header.get("alg") != "RS256":
         raise TokenError("Token algorithm not allowed.")
 
-    issuers = [(_jwks, settings.auth_issuer, settings.auth_audience, IDP_FICIUM_AUTH)]
     if staff:
-        if settings.keycloak_staff_issuer:
-            issuers.append((_staff_keys(), settings.keycloak_staff_issuer.rstrip("/"),
-                            settings.keycloak_staff_audience, IDP_KEYCLOAK_STAFF))
-    elif allow_keycloak and settings.keycloak_issuer:
-        issuers.append((_keycloak_keys(), settings.keycloak_issuer,
-                        settings.keycloak_audience, IDP_KEYCLOAK))
-    # An issuer that already holds the key goes first, so a valid token never makes
-    # portal-api re-fetch the other issuer's keys.
-    issuers.sort(key=lambda i: not i[0].knows(kid))
+        if not settings.keycloak_staff_issuer:
+            raise TokenError("Staff sign-in is not configured.")
+        cache, issuer, audience, idp = (_staff_keys(), settings.keycloak_staff_issuer.rstrip("/"),
+                                        settings.keycloak_staff_audience, IDP_KEYCLOAK_STAFF)
+    else:
+        if not settings.keycloak_issuer:
+            raise TokenError("Sign-in is not configured.")
+        cache, issuer, audience, idp = (_keycloak_keys(), settings.keycloak_issuer,
+                                        settings.keycloak_audience, IDP_KEYCLOAK)
 
-    failure: TokenError | None = None
-    for cache, issuer, audience, idp in issuers:
-        try:
-            key = await cache.get_key(kid)
-        except _UnknownKey as e:
-            failure = failure or e
-            continue
-        except TokenError as e:          # this issuer's keys are unavailable; try the other
-            failure = e
-            continue
-        # The key decides the issuer: from here the verdict is final.
-        try:
-            claims = jwt.decode(
-                token,
-                PyJWK(key, algorithm="RS256").key,
-                algorithms=["RS256"],
-                audience=audience,
-                issuer=issuer,
-                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
-            )
-        except PyJWTError as e:
-            # Expired, bad signature, wrong issuer/audience — all untrusted.
-            raise TokenError(str(e)) from e
-        claims["idp"] = idp
-        return claims
-    raise failure or TokenError("Token signed with an unknown key.")
+    key = await cache.get_key(kid)       # TokenError: unknown key or keys unavailable
+    try:
+        claims = jwt.decode(
+            token,
+            PyJWK(key, algorithm="RS256").key,
+            algorithms=["RS256"],
+            audience=audience,
+            issuer=issuer,
+            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+        )
+    except PyJWTError as e:
+        # Expired, bad signature, wrong issuer/audience — all untrusted.
+        raise TokenError(str(e)) from e
+    claims["idp"] = idp
+    return claims

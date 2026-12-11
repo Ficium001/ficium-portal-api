@@ -41,15 +41,11 @@ class Settings(BaseSettings):
         v = v.replace("postgresql+psycopg2://", "postgresql://")
         return v
 
-    # ── Auth ──────────────────────────────────────────────────
-    auth_jwks_url:   str = "http://ficium-auth.railway.internal:8000/.well-known/jwks.json"
-    auth_issuer:     str = "ficium-auth"
-    auth_audience:   str = "authenticated"  # matches ficium-auth aud claim
+    # ── Auth: Keycloak is the only token issuer (ADR 0008; ficium-auth retired 11 Dec 2026)
     jwks_cache_ttl:  int = 3600
 
-    # ── Keycloak (ADR 0008; ficium-identity docs/CUTOVER.md) ──────────────────
-    # Second trusted issuer during the switch from ficium-auth. Empty = off: only
-    # ficium-auth tokens are accepted. e.g. https://auth-uat.ficium.net/realms/ficium
+    # Bank realm. Empty = no bank token is accepted (every request 401).
+    # e.g. https://identity-uat.ficium.net/realms/ficium
     keycloak_issuer:   str = ""
     keycloak_audience: str = "ficium-portal-api"
     keycloak_jwks_url: str = ""   # default: {issuer}/protocol/openid-connect/certs
@@ -67,11 +63,9 @@ class Settings(BaseSettings):
     keycloak_staff_client:   str = "ficium-admin-portal"
     staff_email_domains:     str = "ficium.net"
 
-    # ── Who owns bank users' logins (core/identity.py) ────────────────────────
-    # ficium-auth (default): logins live in auth_portal; temporary passwords as before.
-    # keycloak: logins are created, reset, disabled in Keycloak's realm through the
-    # service client below, and people set their own password from an emailed link.
-    identity_provider: str = "ficium-auth"
+    # ── Bank users' logins live in Keycloak (core/identity.py) ────────────────
+    # Created, reset and disabled through the service client below; people set their
+    # own password from an emailed link.
     # Keycloak's PRIVATE address: the admin API never goes through Cloudflare (its
     # /admin paths sit behind Access) and never leaves Railway's network.
     keycloak_internal_url: str = ""            # e.g. http://ficium-identity.railway.internal:8080
@@ -117,19 +111,15 @@ class Settings(BaseSettings):
 
     # ── Admin command channel (/internal/admin/v1). The admin site signs every call with
     #    ADMIN_PORTAL_SIGNING_KEY; these are the verify keys (comma-separated: rotation).
-    #    Empty = channel OFF (503). The caller must also present a ficium-auth staff token
-    #    with MFA from the Ficium platform institution.
+    #    Empty = channel OFF (503). The caller must also present a Keycloak staff-realm
+    #    token (passkey) from the portal-admin site.
     admin_command_verify_keys: str = Field(default="", description="admin site signing key(s)")
     platform_institution_id: str = "00000000-0000-0000-0000-000000000001"
-    admin_staff_roles: str = "super_admin,ficium_staff"
 
     @property
     def admin_command_keys(self) -> list[bytes]:
         return [k.strip().encode() for k in self.admin_command_verify_keys.split(",") if k.strip()]
 
-    @property
-    def admin_staff_role_set(self) -> frozenset[str]:
-        return frozenset(r.strip().lower() for r in self.admin_staff_roles.split(",") if r.strip())
 
     # ── Institution onboarding (KJ 2026-11-13: the portal is restrictive, SaaS-like).
     #    An institution APPLIES (/access-requests); after the contract two Ficium admins

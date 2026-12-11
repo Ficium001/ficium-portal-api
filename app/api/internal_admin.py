@@ -20,12 +20,10 @@ staff token is enough on its own:
   1. Ficium-Signature: HMAC-SHA256 over the raw body (same scheme and 300 s window
      as the integration contract), with a key only the admin site's backend holds.
      The op is inside the signed body, so a captured call cannot be re-aimed.
-  2. X-Ficium-Actor: the acting staff member's access token, either
-       - Keycloak staff realm (ADR 0008 step 3): from the portal-admin site's client
-         (azp), signed in with a passkey (amr "hwk"), verified staff email; or
-       - ficium-auth (until it retires): the Ficium platform institution, a staff
-         role, signed in WITH MFA.
-     A bank realm token is never accepted here.
+  2. X-Ficium-Actor: the acting staff member's access token from the Keycloak staff
+     realm (ADR 0008 step 3): from the portal-admin site's client (azp), signed in
+     with a passkey (amr "hwk"), verified staff email. A bank realm token is never
+     accepted here.
 
 Four-eyes is decided in the admin database; this side re-checks what it can see:
 for four-eyes ops the maker must differ from the actor (the approver). Every
@@ -56,7 +54,7 @@ from sqlalchemy.orm import Session
 from ..core import api_traffic
 from ..core.config import settings
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory, keycloak_enabled
+from ..core.identity import IdentityError, directory
 from ..core.security import IDP_KEYCLOAK_STAFF, TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
 
@@ -147,27 +145,21 @@ async def _authenticate(request: Request) -> tuple[bytes, dict[str, Any], dict[s
 
 
 def _check_staff(claims: dict[str, Any]) -> None:
-    """Who may act on this channel, per issuer. Raises ChannelError 403."""
+    """Who may act on this channel: Keycloak staff realm only. Raises ChannelError 403."""
     amr = claims.get("amr")
     amr = amr if isinstance(amr, list) else []
-    if claims.get("idp") == IDP_KEYCLOAK_STAFF:
-        if claims.get("azp") != settings.keycloak_staff_client:
-            raise ChannelError(403, "not_staff", "signed in through another site")
-        if claims.get("email_verified") is not True:
-            raise ChannelError(403, "not_staff", "email not verified")
-        email = str(claims.get("email", "")).strip().lower()
-        domains = [d.strip().lower() for d in settings.staff_email_domains.split(",") if d.strip()]
-        if not any(email.endswith("@" + d) for d in domains):
-            raise ChannelError(403, "not_staff")
-        if "hwk" not in amr:
-            raise ChannelError(403, "passkey_required")
-        return
-    if str(claims.get("institution_id")) != settings.platform_institution_id:
+    if claims.get("idp") != IDP_KEYCLOAK_STAFF:
         raise ChannelError(403, "not_staff")
-    if str(claims.get("user_role", "")).lower() not in settings.admin_staff_role_set:
+    if claims.get("azp") != settings.keycloak_staff_client:
+        raise ChannelError(403, "not_staff", "signed in through another site")
+    if claims.get("email_verified") is not True:
+        raise ChannelError(403, "not_staff", "email not verified")
+    email = str(claims.get("email", "")).strip().lower()
+    domains = [d.strip().lower() for d in settings.staff_email_domains.split(",") if d.strip()]
+    if not any(email.endswith("@" + d) for d in domains):
         raise ChannelError(403, "not_staff")
-    if "mfa" not in amr:
-        raise ChannelError(403, "mfa_required")
+    if "hwk" not in amr:
+        raise ChannelError(403, "passkey_required")
 
 
 def _audit(conn: Session, actor: str, action: str, resource_type: str, resource_id: str | None,
@@ -1097,9 +1089,6 @@ REVIEW_TRANSITIONS: dict[str, frozenset[str]] = {
     "info_requested": frozenset({"in_review", "approved", "rejected"}),
     "approved": frozenset({"in_review", "rejected"}),   # e.g. contract talks fell through
 }
-# Must equal ficium-auth's UNUSABLE marker (src/api/staff.py): never a valid Argon2
-# hash, so the login cannot sign in until the invitee sets a password from the link.
-UNUSABLE_PASSWORD = "!invited-not-activated"
 DEPLOYMENT_MODELS = frozenset({"saas", "paas", "on_prem"})
 
 
@@ -1139,33 +1128,19 @@ def _c_access_request_review(conn: Session, args: dict, ctx: dict) -> dict:
 
 def _email_in_use(conn: Session, email: str) -> bool:
     return conn.execute(text("""
-        SELECT 1 FROM auth_portal.auth_users WHERE lower(email) = :e OR lower(username) = :e
-        UNION ALL SELECT 1 FROM institution.member WHERE lower(email) = :e LIMIT 1
+        SELECT 1 FROM institution.member WHERE lower(email) = :e LIMIT 1
     """), {"e": email}).fetchone() is not None
 
 
 def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: bool) -> str:
-    """A bank administrator: a login that cannot sign in until its owner sets a password from
-    the emailed link, and an active member in the institution_admin group. Returns the login id.
-
-    ficium-auth mode: an unusable auth_portal login; the admin site asks ficium-auth to email it.
-    Keycloak mode: a Keycloak user (its id becomes member.auth_user_id); this API emails the
-    set-password link once the command has committed (see commands())."""
-    if keycloak_enabled():
-        try:
-            login_id, _ = directory().create_user(email, name)
-        except IdentityError as e:
-            raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
-        _insert_bank_admin_member(conn, iid, login_id, email, name, primary)
-        return login_id
-    login_id = str(uuid.uuid4())
-    conn.execute(text("""
-        INSERT INTO auth_portal.auth_users
-            (id, email, username, role, institution_id, password_hash, is_active,
-             email_verified, must_change_password, created_at, updated_at)
-        VALUES (CAST(:id AS uuid), :email, :email, 'institution_admin', CAST(:iid AS uuid),
-                :pw, true, false, false, now(), now())
-    """), {"id": login_id, "email": email, "iid": iid, "pw": UNUSABLE_PASSWORD})
+    """A bank administrator: a Keycloak user (its id becomes member.auth_user_id) that cannot
+    sign in until its owner sets a password from the emailed link, and an active member in
+    the institution_admin group. This API emails the set-password link once the command has
+    committed (see commands()). Returns the login id."""
+    try:
+        login_id, _ = directory().create_user(email, name)
+    except IdentityError as e:
+        raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
     _insert_bank_admin_member(conn, iid, login_id, email, name, primary)
     return login_id
 
@@ -1183,10 +1158,7 @@ def _insert_bank_admin_member(conn: Session, iid: str, login_id: str, email: str
 
 
 def _c_institution_resend_invite(conn: Session, args: dict, ctx: dict) -> dict:
-    """Keycloak mode: email a bank admin's set-password link again, while it is still unused.
-    (ficium-auth mode keeps its own resend in ficium-auth.)"""
-    if not keycloak_enabled():
-        raise ChannelError(409, "identity_mode", "Invites are re-sent by ficium-auth in this environment.")
+    """Email a bank admin's set-password link again, while it is still unused."""
     iid = _uuid(args.get("institution_id"), "institution_id")
     email = _valid_email(args.get("email"), "email")
     m = conn.execute(text("""
@@ -1336,7 +1308,7 @@ def _c_institution_invite_admin(conn: Session, args: dict, ctx: dict) -> dict:
     A bank needs two admins because user changes are four-eyes; with one, it cannot add
     anyone. Refused once two are active, so staff can never add themselves to a working
     bank: from then on the bank's own admins invite their users. The new admin becomes the
-    primary admin only when the bank has none. Same unusable login + ficium-auth invite as
+    primary admin only when the bank has none. Same Keycloak login + set-password email as
     institution.provision.
     """
     iid = _uuid(args.get("institution_id"), "institution_id")
@@ -1433,7 +1405,7 @@ def _send_invites(payload: dict) -> None:
 
 def _run_command(raw: bytes, body: dict, actor: str) -> tuple[int, dict]:
     status, payload, fresh = _run_command_once(raw, body, actor)
-    if fresh and status == 200 and body.get("op") in _INVITING_OPS and keycloak_enabled():
+    if fresh and status == 200 and body.get("op") in _INVITING_OPS:
         _send_invites(payload)
     return status, payload
 

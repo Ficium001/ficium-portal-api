@@ -1,10 +1,9 @@
-"""Member login state: tenant sessions must never touch auth_portal.
+"""Member logins: the tenant session only reads; logins live in Keycloak.
 
-Background: auth_portal has row-level security with no policies, so a tenant session
-(role `authenticated`) can neither read nor write auth_users. The login row is kept in step with
-institution.member by the DB trigger `institution.sync_member_login_state` (active, email), and the
-one flow that must CREATE a login (approve-user provisioning) runs in a single privileged session.
-These tests record the SQL each endpoint sends and to which session.
+The one flow that CREATES a login (approve-user provisioning) claims the approval and
+links the member in a single privileged session, and creates the Keycloak user through
+the identity directory. These tests record the SQL each endpoint sends and to which
+session, and what the directory was asked to do.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import IntegrityError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 os.environ.setdefault("APP_DATABASE_URL", "postgresql://test:test@localhost:5432/test")
@@ -223,75 +221,76 @@ def _provision(tenant: Recorder, svc: Recorder, *, claim: bool = True) -> Any:
         return client.post(f"/approvals/{ACTION}/provision-user")
 
 
-def test_provision_creates_login_member_and_marks_action_in_one_privileged_session() -> None:
+class FakeDir:
+    """The Keycloak realm, in memory."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.created: list[str] = []
+        self.emailed: list[tuple[str, bool]] = []
+        self.signed_out: list[str] = []
+        self.fail = fail
+
+    def create_user(self, email: str, full_name: str) -> tuple[str, bool]:
+        if self.fail:
+            raise self.fail
+        self.created.append(email)
+        return NEW_UID, True
+
+    def send_setup_email(self, uid: str, *, new_user: bool = False, **_: Any) -> None:
+        self.emailed.append((uid, new_user))
+
+    def logout(self, uid: str) -> None:
+        self.signed_out.append(uid)
+
+
+@pytest.fixture
+def kc() -> Any:
+    d = FakeDir()
+    with patch("app.api.approvals.directory", lambda: d):
+        yield d
+
+
+def test_provision_creates_login_member_and_marks_action_in_one_privileged_session(
+        kc: FakeDir) -> None:
     tenant = Recorder(script=[("FROM governance.action a", _action())])
-    svc = Recorder(script=[("INSERT INTO auth_portal.auth_users", SimpleNamespace(id=NEW_UID))])
+    svc = Recorder()
     r = _provision(tenant, svc)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert (
-        body["created"] is True and body["user_id"] == NEW_UID and len(body["temp_password"]) == 16
-    )
-    assert body["email"] == "new.user@example.com" and body["username"] == "new.user"
-    # the tenant session only READ (the action, who I am); no auth_portal through it
-    assert len(tenant.calls) == 2 and not any("auth_portal" in q for q in tenant.sqls())
+    assert body["created"] is True and body["user_id"] == NEW_UID and "temp_password" not in body
+    assert body["email"] == "new.user@example.com" and body["email_sent"] is True
+    assert kc.created == ["new.user@example.com"] and kc.emailed == [(NEW_UID, True)]
+    # the tenant session only READ (the action, who I am)
+    assert len(tenant.calls) == 2
+    assert not any(q.startswith(("INSERT", "UPDATE")) for q in tenant.sqls())
     # the credential was claimed for THIS checker, in the privileged session
     claim = next(c for c in svc.calls if "credential_released_at = now()" in c[0])
     assert claim[1]["me"] == CHECKER and claim[1]["cat"] == "user.create"
-    # everything else, in one privileged session, in order
-    order = [s.split("(")[0].split(" WHERE")[0].strip() for s in svc.sqls()]
-    assert any("INSERT INTO auth_portal.auth_users" in s for s in svc.sqls())
-    assert any("INSERT INTO institution.member" in s for s in svc.sqls())
-    assert any("UPDATE governance.action" in s for s in svc.sqls())
-    assert [i for i, s in enumerate(order) if "auth_users" in s and "INSERT" in s][0] < [
-        i for i, s in enumerate(order) if "institution.member" in s and "INSERT" in s
-    ][0]
+    member = next(c for c in svc.calls if "INSERT INTO institution.member" in c[0])
+    assert member[1]["uid"] == NEW_UID and member[1]["iid"] == INST
 
 
-def test_provision_never_links_a_login_that_belongs_to_another_institution() -> None:
+def test_provision_never_links_a_login_that_belongs_to_another_institution(kc: FakeDir) -> None:
     tenant = Recorder(script=[("FROM governance.action a", _action())])
-    svc = Recorder(
-        script=[
-            (
-                "SELECT id, institution_id FROM auth_portal.auth_users",
-                SimpleNamespace(id=NEW_UID, institution_id=OTHER_INST),
-            )
-        ]
-    )
+    svc = Recorder(script=[("institution_id <> CAST(:iid AS uuid)", SimpleNamespace(x=1))])
     r = _provision(tenant, svc)
     assert r.status_code == 409
-    # Only the credential claim ran; the 409 rolls the whole service
-    # transaction back (service_session), claim included.
-    writes = [q for q in svc.sqls()
-              if q.startswith(("INSERT", "UPDATE")) and "credential_released_at" not in q]
-    assert writes == [], writes
+    assert kc.created == [] and kc.emailed == []
+    assert not any(q.startswith("INSERT") for q in svc.sqls())
 
 
-def test_provision_is_idempotent_inside_the_same_institution() -> None:
-    existing = SimpleNamespace(id=NEW_UID, institution_id=INST)
-    # login and member both exist -> no writes at all
-    svc = Recorder(
-        script=[
-            ("SELECT id, institution_id FROM auth_portal.auth_users", existing),
-            ("SELECT id FROM institution.member", SimpleNamespace(id=MEMBER)),
-        ]
-    )
+def test_provision_is_idempotent_inside_the_same_institution(kc: FakeDir) -> None:
+    svc = Recorder(script=[("WHERE auth_user_id = CAST(:uid AS uuid)", SimpleNamespace(x=1))])
     r = _provision(Recorder(script=[("FROM governance.action a", _action())]), svc)
     assert r.status_code == 200 and r.json()["created"] is False
     assert not any(s.startswith("INSERT") for s in svc.sqls())
-    # login exists but the member row is missing -> only the member is created
-    svc2 = Recorder(script=[("SELECT id, institution_id FROM auth_portal.auth_users", existing)])
-    r2 = _provision(Recorder(script=[("FROM governance.action a", _action())]), svc2)
-    assert r2.status_code == 200 and r2.json()["created"] is False
-    inserts = [s for s in svc2.sqls() if s.startswith("INSERT")]
-    assert len(inserts) == 1 and "institution.member" in inserts[0]
 
 
-def test_provision_duplicate_username_or_email_is_a_409() -> None:
-    svc = Recorder(
-        raise_on=("INSERT INTO auth_portal.auth_users", IntegrityError("s", {}, Exception("dup")))
-    )
-    r = _provision(Recorder(script=[("FROM governance.action a", _action())]), svc)
+def test_provision_keycloak_conflict_is_a_409() -> None:
+    from app.core.identity import IdentityError
+    d = FakeDir(fail=IdentityError(409, "login_exists", "That email has a login already."))
+    with patch("app.api.approvals.directory", lambda: d):
+        r = _provision(Recorder(script=[("FROM governance.action a", _action())]), Recorder())
     assert r.status_code == 409
 
 
@@ -311,12 +310,12 @@ def test_provision_rejects_wrong_action_state_before_any_privileged_work(
     assert svc.calls == []
 
 
-def test_provision_refused_for_anyone_but_the_checker_or_a_second_time() -> None:
+def test_provision_refused_for_anyone_but_the_checker_or_a_second_time(kc: FakeDir) -> None:
     tenant = Recorder(script=[("FROM governance.action a", _action())])
-    svc = Recorder(script=[("INSERT INTO auth_portal.auth_users", SimpleNamespace(id=NEW_UID))])
+    svc = Recorder()
     r = _provision(tenant, svc, claim=False)
     assert r.status_code == 409
-    assert not any("INSERT INTO auth_portal.auth_users" in q for q in svc.sqls())
+    assert kc.created == [] and not any(q.startswith("INSERT") for q in svc.sqls())
 
 
 # ── password reset: four-eyes, released once to the checker (db/043) ─────────
@@ -330,7 +329,7 @@ def test_reset_password_only_queues_four_eyes() -> None:
     r = _install(t).post(f"/members/{MEMBER}/reset-password")
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "pending_approval" and "temp_password" not in r.json()
-    assert not any("auth_portal" in q for q in t.sqls())
+    assert not any(q.startswith("UPDATE") and "member" in q for q in t.sqls())
     assert any(c[1].get("cat") == "user.reset_password" for c in t.calls)
 
 
@@ -346,17 +345,17 @@ def _release(tenant: Recorder, svc: Recorder) -> Any:
         return client.post(f"/approvals/{ACTION}/release-password")
 
 
-def test_checker_releases_reset_password_once() -> None:
+def test_checker_releases_reset_password_once(kc: FakeDir) -> None:
     svc = Recorder(script=[
         ("credential_released_at = now()",
          SimpleNamespace(payload={"member_id": MEMBER}, institution_id=INST)),
         ("FROM institution.member m",
-         SimpleNamespace(auth_user_id=AUTH_UID, email="a@b.mu", full_name="A B")),
-        ("UPDATE auth_portal.auth_users", SimpleNamespace(id=AUTH_UID)),
+         SimpleNamespace(uid=AUTH_UID, email="a@b.mu", full_name="A B")),
     ])
     r = _release(Recorder(), svc)
     assert r.status_code == 200, r.text
-    assert len(r.json()["temp_password"]) == 16
+    assert "temp_password" not in r.json() and r.json()["email_sent"] is True
+    assert kc.signed_out == [AUTH_UID] and kc.emailed == [(AUTH_UID, False)]
     claim = next(c for c in svc.calls if "credential_released_at = now()" in c[0])
     assert claim[1] == {"aid": ACTION, "cat": "user.reset_password", "me": CHECKER}
     assert any("INSERT INTO audit.event" in q for q in svc.sqls())
@@ -366,4 +365,4 @@ def test_anyone_else_or_second_release_gets_nothing() -> None:
     svc = Recorder()  # claim matches no row: not the checker, or already released
     r = _release(Recorder(), svc)
     assert r.status_code == 409
-    assert not any("auth_portal" in q for q in svc.sqls())
+    assert not any(q.startswith("INSERT") for q in svc.sqls())

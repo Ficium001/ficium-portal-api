@@ -120,12 +120,6 @@ def _person(
         member_id, auth_uid = str(uuid.uuid4()), str(uuid.uuid4())
         email = f"golden-{key}-{member_id[:6]}@zz.mu"
         j.sql(
-            """INSERT INTO auth_portal.auth_users (id, institution_id, email, password_hash)
-                 VALUES (CAST(:a AS uuid), CAST(:i AS uuid), :e, 'x')
-                 ON CONFLICT (id) DO NOTHING""",
-            {"a": auth_uid, "i": j.bank, "e": email},
-        )
-        j.sql(
             """INSERT INTO institution.member (id, institution_id, auth_user_id, email, full_name,
                  is_primary_admin, active, group_id, member_role)
                  VALUES (CAST(:m AS uuid), CAST(:i AS uuid), CAST(:a AS uuid), :e, :n, false, true,

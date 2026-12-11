@@ -67,7 +67,7 @@ def _member_id(conn: Session, claims: dict) -> str:
     """
     Resolve the caller to their institution.member.id.
 
-    claims["sub"] is the ficium-auth subject -- institution.member.auth_user_id,
+    claims["sub"] is the Keycloak subject -- institution.member.auth_user_id,
     NOT institution.member.id (see institution.current_member_ctx_v2(), which
     resolves the same way: `m.auth_user_id = auth.uid()`). doc_template.created_by,
     doc_template_version.created_by/approved_by, and doc_generation.generated_by

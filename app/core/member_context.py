@@ -1,7 +1,6 @@
 """Who a Keycloak-authenticated caller is in the bank database.
 
-ficium-auth copies the bank, role and module permissions into its tokens. Keycloak
-tokens only prove who the person is (sub, email); what they may do comes from here,
+Keycloak tokens only prove who the person is (sub, email); what they may do comes from here,
 at each request (ficium-identity docs/CUTOVER.md, section 4):
 
   sub -> active institution.member (member.auth_user_id = sub)
@@ -12,9 +11,8 @@ at each request (ficium-identity docs/CUTOVER.md, section 4):
                     A Keycloak token can never yield super_admin or staff roles.
          module_permissions: the member's custom group, else their system group.
 
-Result: the same claims shape ficium-auth tokens have, so no endpoint changes. And a
-member removed or moved to another group loses access on their next request, not
-when their token expires.
+Result: one claims shape for every endpoint. And a member removed or moved to another
+group loses access on their next request, not when their token expires.
 """
 
 from __future__ import annotations
@@ -58,6 +56,6 @@ def member_claims(claims: dict[str, Any]) -> dict[str, Any]:
         "member_id":          m["member_id"],
         "user_role":          "institution_admin" if m["is_admin"] else "member",
         "module_permissions": list(m["modules"] or []),
-        "role":               "authenticated",   # Postgres role for RLS, as ficium-auth sets
+        "role":               "authenticated",   # Postgres role for RLS
     })
     return out

@@ -2,7 +2,7 @@
 
 Review is one person (the review is the check). Provisioning is four-eyes and is
 the only thing that creates an institution and its first admin login, and that
-login cannot sign in until the invitee sets a password from ficium-auth's link.
+login (a Keycloak user) cannot sign in until the invitee sets a password from the emailed link.
 """
 
 from __future__ import annotations
@@ -24,6 +24,29 @@ from app.main import app
 from tests.test_internal_admin import CHECKER, KEY, MAKER, FakeConn, _Res, call, cmd, staff
 
 REQ = "55555555-5555-5555-5555-555555555555"
+
+
+class FakeDirectory:
+    """Keycloak's realm, in memory: who was created, who was emailed."""
+
+    def __init__(self) -> None:
+        self.created: list[dict] = []
+        self.emailed: list[str] = []
+
+    def create_user(self, email: str, full_name: str) -> tuple[str, bool]:
+        uid = str(uuid.uuid4())
+        self.created.append({"id": uid, "email": email, "name": full_name})
+        return uid, True
+
+    def send_setup_email(self, user_id: str, **_: Any) -> None:
+        self.emailed.append(user_id)
+
+
+@pytest.fixture(autouse=True)
+def kc() -> Any:
+    d = FakeDirectory()
+    with patch.object(internal_admin, "directory", lambda: d):
+        yield d
 NEW_INST = "66666666-6666-6666-6666-666666666666"
 
 
@@ -52,7 +75,7 @@ class AccessConn(FakeConn):
             self.sql.append((q, p))
             row = {"request_id": REQ, "status": "submitted"}
             return _Res([SimpleNamespace(_mapping=row)])
-        if "FROM auth_portal.auth_users WHERE lower(email)" in q:
+        if q.startswith("SELECT 1 FROM institution.member WHERE lower(email)"):
             self.sql.append((q, p))
             return _Res([(1,)] if self.email_taken or p.get("e") == self.taken else [])
         if "FROM institution.institution WHERE lower(name)" in q:
@@ -180,28 +203,26 @@ def test_provision_validates_contract_and_model(over: dict) -> None:
     assert r.status_code == 422 and conn.created() == []
 
 
-def test_provision_creates_unapproved_bank_unusable_login_and_primary_admin() -> None:
+def test_provision_creates_unapproved_bank_unusable_login_and_primary_admin(
+        kc: FakeDirectory) -> None:
     conn = AccessConn(status="approved")
     with chan(conn) as c:
         r = call(c, "commands", provision())
     assert r.status_code == 200, r.text
     assert conn.created() == [
         "INSERT INTO institution.institution",
-        "INSERT INTO auth_portal.auth_users", "INSERT INTO institution.member",   # first admin
-        "INSERT INTO auth_portal.auth_users", "INSERT INTO institution.member",   # second admin
+        "INSERT INTO institution.member",   # first admin
+        "INSERT INTO institution.member",   # second admin
     ]
     q_inst = next(q for q, _ in conn.nsql() if q.startswith("INSERT INTO institution.institution"))
     assert "'registered', 'not_submitted', false" in q_inst          # unapproved, onboarding starts
-    login = next(p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users"))
-    assert login["pw"] == "!invited-not-activated" and login["email"] == "ada@zzbank.mu"
-    assert login["iid"] == NEW_INST
-    q_login = next(q for q, _ in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users"))
-    assert "'institution_admin'" in q_login
+    assert [u["email"] for u in kc.created] == ["ada@zzbank.mu", "grace@zzbank.mu"]
     members = [p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
     assert [(m["email"], m["primary"]) for m in members] == [
         ("ada@zzbank.mu", True), ("grace@zzbank.mu", False)]             # two active admins
-    logins = [p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users")]
-    assert all(lg["pw"] == "!invited-not-activated" for lg in logins)
+    assert [m["uid"] for m in members] == [u["id"] for u in kc.created]  # linked to Keycloak
+    assert all(m["iid"] == NEW_INST for m in members)
+    assert kc.emailed == [u["id"] for u in kc.created]                 # set-password emails
     upd = next(p for q, p in conn.nsql() if q.startswith("UPDATE institution.access_request"))
     assert upd["by"] == CHECKER and upd["iid"] == NEW_INST and upd["contract"] == "MSA-2026-014"
     assert conn.actions() == ["institution.provisioned", "access_request.provisioned"]
@@ -229,7 +250,10 @@ def test_provision_replay_returns_the_same_result_and_creates_nothing_more() -> 
     with chan(conn) as c:
         first = call(c, "commands", body)
         again = call(c, "commands", body)
-    assert first.status_code == again.status_code == 200 and first.json() == again.json()
+    assert first.status_code == again.status_code == 200
+    # The replay answers from the command log; only the first, live run sends the emails.
+    strip = ("identity", "invites")
+    assert {k: v for k, v in first.json()["data"].items() if k not in strip} == again.json()["data"]
     assert conn.created().count("INSERT INTO institution.institution") == 1
 
 
@@ -253,7 +277,7 @@ class OrphanConn(FakeConn):
         if "FROM institution.member m LEFT JOIN institution.system_group" in q:
             self.sql.append((q, p))
             return _Res([SimpleNamespace(n=self.admins, has_primary=self.has_primary)])
-        if "FROM auth_portal.auth_users WHERE lower(email)" in q:
+        if q.startswith("SELECT 1 FROM institution.member WHERE lower(email)"):
             self.sql.append((q, p))
             return _Res([(1,)] if self.email_taken else [])
         return super().execute(stmt, params)
@@ -278,16 +302,16 @@ def test_invite_admin_is_four_eyes() -> None:
     assert r.status_code == 403 and _inserts(conn) == []
 
 
-def test_invite_admin_creates_an_unusable_primary_admin_only_for_an_orphan() -> None:
+def test_invite_admin_creates_an_unusable_primary_admin_only_for_an_orphan(
+        kc: FakeDirectory) -> None:
     conn = OrphanConn()
     with chan(conn) as c:  # type: ignore[arg-type]
         r = call(c, "commands", invite())
     assert r.status_code == 200, r.text
     assert _inserts(conn) == [
-        "INSERT INTO auth_portal.auth_users", "INSERT INTO institution.member",
+        "INSERT INTO institution.member",
     ]
-    login = next(p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users"))
-    assert login["pw"] == "!invited-not-activated" and login["email"] == "ops@mcb.mu"
+    assert [u["email"] for u in kc.created] == ["ops@mcb.mu"]
     assert conn.actions() == ["institution.admin_invited"]
     assert r.json()["data"]["admin_email"] == "ops@mcb.mu"
 
@@ -377,7 +401,7 @@ THREE = [{"name": "Ada Lovelace", "email": "ada@zzbank.mu"},
          {"name": "Grace Hopper", "email": "grace@zzbank.mu"}]
 
 
-def test_provision_creates_every_listed_admin_first_is_primary() -> None:
+def test_provision_creates_every_listed_admin_first_is_primary(kc: FakeDirectory) -> None:
     conn = AccessConn(status="approved")
     with chan(conn) as c:
         r = call(c, "commands", provision(admins=THREE))
@@ -385,8 +409,7 @@ def test_provision_creates_every_listed_admin_first_is_primary() -> None:
     members = [p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.member")]
     assert [(m["email"], m["primary"]) for m in members] == [
         ("ada@zzbank.mu", True), ("alan@zzbank.mu", False), ("grace@zzbank.mu", False)]
-    logins = [p for q, p in conn.nsql() if q.startswith("INSERT INTO auth_portal.auth_users")]
-    assert len(logins) == 3 and all(p["pw"] == "!invited-not-activated" for p in logins)
+    assert len(kc.created) == 3
     out = r.json()["data"]
     assert [a["email"] for a in out["admins"]] == [
         "ada@zzbank.mu", "alan@zzbank.mu", "grace@zzbank.mu"]

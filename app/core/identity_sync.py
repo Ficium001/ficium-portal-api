@@ -1,4 +1,4 @@
-"""Keycloak follows institution.member.active (Keycloak mode only).
+"""Keycloak follows institution.member.active.
 
 Deactivate / reactivate are four-eyes actions the database applies on approval
 (governance.execute, db/040), so no API code runs at that moment. Instead each worker
@@ -16,15 +16,16 @@ from __future__ import annotations
 import structlog
 from sqlalchemy import text
 
+from .config import settings
 from .db import service_session
-from .identity import IdentityError, directory, keycloak_enabled
+from .identity import IdentityError, directory
 
 log = structlog.get_logger()
 
 
 def reconcile_once() -> dict[str, int]:
-    if not keycloak_enabled():
-        return {}
+    if not (settings.keycloak_internal_url and settings.keycloak_provisioner_secret):
+        return {}                     # not configured: nothing to reconcile against
     with service_session() as conn:
         rows = conn.execute(text("""
             SELECT auth_user_id::text AS uid, bool_or(active) AS active
@@ -37,7 +38,7 @@ def reconcile_once() -> dict[str, int]:
     for r in rows:
         current = kc.get(r.uid)
         if current is None or current == bool(r.active):
-            continue          # not a Keycloak user (ficium-auth login), or already right
+            continue          # no such Keycloak user, or already right
         try:
             directory().set_enabled(r.uid, bool(r.active))
         except IdentityError as e:

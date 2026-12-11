@@ -15,11 +15,10 @@ import json
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory, keycloak_enabled
+from ..core.identity import IdentityError, directory
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -439,19 +438,10 @@ async def provision_user_from_action(
     conn: Session = Depends(tenant_conn),
 ) -> dict:
     """
-    Provision a new institution user after a user.create action is approved.
-
-    Creates:
-      - auth_portal.auth_users  (ficium-auth login entry, temp password)
-      - institution.member      (links user to institution + group)
-
-    Returns the temporary password so the admin can share it with the new user.
-    Email-based invite can be added later via SMTP integration.
+    Provision a new institution user after a user.create action is approved: a Keycloak
+    login (realm `ficium`) and the institution.member row linking it to the bank and group.
+    The person sets their own password from Keycloak's emailed link; nobody sees it.
     """
-    import secrets
-    import string
-
-    from argon2 import PasswordHasher
 
     # 1. Load the approved action (scoped to caller's institution via tenant_conn)
     row = conn.execute(
@@ -487,87 +477,8 @@ async def provision_user_from_action(
     if not custom_group_id:
         raise HTTPException(status_code=400, detail="No custom_group_id in action payload.")
 
-    if keycloak_enabled():
-        return _provision_user_keycloak(conn, action_id, email, full_name, institution_id,
-                                        custom_group_id, member_role)
-
-    # 2. Everything below touches auth_portal, which tenant sessions can neither read nor write
-    #    (RLS with no policies), so it runs in ONE privileged transaction. Authorisation is already
-    #    established above: the action was loaded through the caller's tenant session, so it belongs
-    #    to the caller's institution and is approved.
-    alphabet    = string.ascii_letters + string.digits + "!@#$%"
-    temp_password = "".join(secrets.choice(alphabet) for _ in range(16))
-    hasher = PasswordHasher(time_cost=3, memory_cost=65_536, parallelism=4, hash_len=32, salt_len=16)
-    pw_hash = hasher.hash(temp_password)
-
-    insert_member = text("""
-        INSERT INTO institution.member
-            (institution_id, auth_user_id, email, full_name, role,
-             is_primary_admin, active, custom_group_id, member_role,
-             group_id)
-        VALUES (:iid, :uid, :email, :full_name, 'member',
-                false, true, :cgid, :mrole,
-                (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1))
-    """)
-    member_params = {"iid": institution_id, "email": email, "full_name": full_name,
-                     "cgid": custom_group_id, "mrole": member_role}
-
-    me = _my_member_id(conn)
-    try:
-        with service_session() as svc:
-            # Only the approving checker, once, in the same transaction as the
-            # login it creates (db/043). Before: anyone, including the maker,
-            # could call this first and receive the new user's password.
-            _claim_credential(svc, action_id, "user.create", me)
-            # Idempotency: an existing login for this email is reused ONLY inside this institution.
-            existing = svc.execute(
-                text("SELECT id, institution_id FROM auth_portal.auth_users WHERE email = :email LIMIT 1"),
-                {"email": email},
-            ).fetchone()
-            if existing is not None:
-                if str(existing.institution_id) != institution_id:
-                    raise HTTPException(status_code=409, detail="That email is already registered to another institution.")
-                member_exists = svc.execute(
-                    text("SELECT id FROM institution.member WHERE auth_user_id = :uid AND institution_id = :iid LIMIT 1"),
-                    {"uid": str(existing.id), "iid": institution_id},
-                ).fetchone()
-                if member_exists is None:
-                    svc.execute(insert_member, {**member_params, "uid": str(existing.id)})
-                return {"ok": True, "created": False, "message": "User already provisioned."}
-
-            new_user = svc.execute(
-                text("""
-                    INSERT INTO auth_portal.auth_users
-                        (institution_id, email, username, role, password_hash, is_active,
-                         email_verified, created_at, updated_at)
-                    VALUES (:iid, :email, :username, 'institution_member', :pw, true,
-                            true, now(), now())
-                    RETURNING id
-                """),
-                {"iid": institution_id, "email": email, "username": username, "pw": pw_hash},
-            ).fetchone()
-            if new_user is None:
-                raise HTTPException(status_code=500, detail="Auth user record could not be created.")
-            new_user_id = str(new_user.id)
-
-            svc.execute(insert_member, {**member_params, "uid": new_user_id})
-            svc.execute(
-                text("UPDATE governance.action SET execution_status = 'executed', executed_at = now() WHERE id = :aid"),
-                {"aid": action_id},
-            )
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail="That username or email is already in use.") from None
-
-    return {
-        "ok": True,
-        "created": True,
-        "user_id": new_user_id,
-        "email": email,
-        "username": username,
-        "full_name": full_name,
-        "temp_password": temp_password,
-        "message": "User provisioned. Share the temporary password with the user — they must change it on first login.",
-    }
+    return _provision_user_keycloak(conn, action_id, email, full_name, institution_id,
+                                    custom_group_id, member_role)
 
 
 def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_name: str,
@@ -657,12 +568,6 @@ def _claim_credential(svc: Session, action_id: str, category: str, me: str):
     return claimed
 
 
-def _temp_password() -> str:
-    import secrets
-    import string
-    alphabet = string.ascii_letters + string.digits + "!@#$%"
-    return "".join(secrets.choice(alphabet) for _ in range(16))
-
 
 @router.post("/{action_id}/release-password")
 async def release_reset_password(
@@ -671,56 +576,12 @@ async def release_reset_password(
     conn: Session = Depends(tenant_conn),
 ) -> dict:
     """
-    After a user.reset_password action is approved, the CHECKER who approved
-    it calls this once: a temporary password is set (user must change it at
-    next login) and returned exactly once. Nobody else, and never twice.
+    After a user.reset_password action is approved, the CHECKER who approved it calls
+    this once: Keycloak emails the person a reset link and their sessions end.
+    Nobody else, and never twice.
     """
-    from argon2 import PasswordHasher
-
     me = _my_member_id(conn)
-    if keycloak_enabled():
-        return _release_reset_keycloak(conn, action_id, me, claims)
-    temp = _temp_password()
-    with service_session() as svc:
-        claimed = _claim_credential(svc, action_id, "user.reset_password", me)
-        member = svc.execute(
-            text("""
-                SELECT m.auth_user_id, m.email, m.full_name
-                  FROM institution.member m
-                 WHERE m.id = CAST(:mid AS uuid) AND m.institution_id = :iid
-                   AND m.auth_user_id IS NOT NULL AND NOT m.is_primary_admin
-            """),
-            {"mid": (claimed.payload or {}).get("member_id"), "iid": claimed.institution_id},
-        ).fetchone()
-        if member is None:
-            raise HTTPException(status_code=404, detail="That user can no longer be reset.")
-        updated = svc.execute(
-            text("""
-                UPDATE auth_portal.auth_users
-                   SET password_hash = :pw, must_change_password = true, updated_at = now()
-                 WHERE id = :uid
-                RETURNING id
-            """),
-            {"pw": PasswordHasher().hash(temp), "uid": str(member.auth_user_id)},
-        ).fetchone()
-        if updated is None:
-            raise HTTPException(status_code=404, detail="Login record not found.")
-        svc.execute(
-            text("""
-                INSERT INTO audit.event (actor_id, actor_type, institution_id, action,
-                                         resource_type, outcome, governance_action_id)
-                VALUES (CAST(:actor AS uuid), 'member', :iid, 'user.reset_password.released',
-                        'member', 'success', CAST(:aid AS uuid))
-            """),
-            {"actor": claims.get("sub"), "iid": claimed.institution_id, "aid": action_id},
-        )
-    return {
-        "ok": True,
-        "email": member.email,
-        "full_name": member.full_name,
-        "temp_password": temp,
-        "message": "Shown once. The user must change it at their next login.",
-    }
+    return _release_reset_keycloak(conn, action_id, me, claims)
 
 
 def _release_reset_keycloak(conn: Session, action_id: str, me: str, claims: dict) -> dict:
