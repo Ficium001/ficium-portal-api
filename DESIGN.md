@@ -88,4 +88,4 @@ Tracks collapsing the ficium-auth vs Supabase `auth.users` identity spaces to on
 - Commission rate configuration API (currently hardcoded at 0.5%).
 - SLA breach escalation (cron to detect `sla_due_at < now()` on `pipeline_stage_instance`).
 - Institution decline-after-reveal flow (post bid acceptance).
-- Client credentials grant on ficium-auth (to replace `APP_DATABASE_URL` direct credential with a service JWT — ADR-002 dependency).
+- ~~Client credentials grant to replace `APP_DATABASE_URL`~~: done differently. The App DB connection was removed in Nov 2026; all cross-side traffic goes through the signed integration contract.
