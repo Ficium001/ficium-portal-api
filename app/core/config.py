@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     # realm's "bank browser" flow (ficium-identity scripts/apply-bank-mfa.sh). Keycloak
     # enforces MFA at sign-in; this refuses a token from any path that skipped it.
     keycloak_require_otp: bool = True
+    # With one realm per bank (ADR 0009) a bank may choose a passkey instead: either marker
+    # proves the second factor ("otp" authenticator code, "hwk" passkey).
 
     # ── Keycloak staff realm, for the admin command channel only (ADR 0008 step 3) ──
     # A staff token is accepted as X-Ficium-Actor only from this realm, from the
@@ -77,6 +79,25 @@ class Settings(BaseSettings):
     keycloak_provisioner_secret: str = ""      # Doppler; service-account client, manage-users only
     keycloak_login_client_id: str = "ficium-portal"   # the app the set-password email returns to
     keycloak_action_lifespan_s: int = 86400    # how long a set-password link works (24 h)
+
+    # ── One realm per bank (ADR 0009, core/realms.py) ─────────────────────────
+    # Each bank's realm `bank-<slug>` is created by this master-realm client, which may only
+    # create realms (Keycloak then makes it admin of the realms it created, nothing else).
+    keycloak_realm_admin_client_id: str = "ficium-realm-admin"
+    keycloak_realm_admin_secret: str = ""      # Doppler
+    # Roots of the per-realm client secrets: HMAC-SHA256(root, realm). The Worker holds the
+    # portal root too (KC_CLIENT_SECRET_ROOT); nothing per bank is stored anywhere.
+    keycloak_portal_client_root: str = ""      # Doppler, shared with the portal Worker
+    keycloak_provisioner_root: str = ""        # Doppler, portal-api only
+    # A bank's portal address; {slug} is the bank's address part (institution.portal_slug).
+    bank_portal_url_template: str = "https://{slug}.portal-uat.ficium.net"
+    # Email for bank realms (Keycloak never returns a saved SMTP password, so new realms
+    # get it from here). Resend SMTP.
+    keycloak_smtp_host: str = ""
+    keycloak_smtp_port: int = 465
+    keycloak_smtp_from: str = "noreply@ficium.net"
+    keycloak_smtp_user: str = "resend"
+    keycloak_smtp_password: str = ""           # Doppler
 
     # ── Server-to-server ──────────────────────────────────────
     # No secret is shared with the borrower app. The two sides talk only through the

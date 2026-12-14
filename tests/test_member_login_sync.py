@@ -244,7 +244,9 @@ class FakeDir:
 @pytest.fixture
 def kc() -> Any:
     d = FakeDir()
-    with patch("app.api.approvals.directory", lambda: d):
+    with patch("app.api.approvals.directory", lambda *_a: d), \
+         patch("app.api.approvals.directory_for", lambda *_a: d), \
+         patch("app.api.approvals.realm_of_institution", lambda *_a: None):
         yield d
 
 
@@ -287,7 +289,9 @@ def test_provision_is_idempotent_inside_the_same_institution(kc: FakeDir) -> Non
 def test_provision_keycloak_conflict_is_a_409() -> None:
     from app.core.identity import IdentityError
     d = FakeDir(fail=IdentityError(409, "login_exists", "That email has a login already."))
-    with patch("app.api.approvals.directory", lambda: d):
+    with patch("app.api.approvals.directory", lambda *_a: d), \
+         patch("app.api.approvals.directory_for", lambda *_a: d), \
+         patch("app.api.approvals.realm_of_institution", lambda *_a: None):
         r = _provision(Recorder(script=[("FROM governance.action a", _action())]), Recorder())
     assert r.status_code == 409
 

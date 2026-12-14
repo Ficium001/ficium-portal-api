@@ -116,6 +116,7 @@ def test_member_login_history_comes_from_keycloak_and_keeps_its_shape():
         email="m@example.invalid",
         full_name="M",
         active=True,
+        institution_id="00000000-0000-0000-0000-0000000000aa",
     )
     event = {"id": "e1", "email": "m@example.invalid", "ip": "10.0.0.1", "user_agent": None,
              "country": None, "city": None, "outcome": "success", "failure_reason": None,
@@ -131,7 +132,7 @@ def test_member_login_history_comes_from_keycloak_and_keeps_its_shape():
     app.dependency_overrides[current_claims] = _claims(user_role="institution_admin")
     app.dependency_overrides[tenant_conn] = _conn(tenant)
     try:
-        with patch("app.api.members.directory", lambda: Dir()):
+        with patch("app.api.members.directory_for", lambda _iid: Dir()):
             url = "/members/11111111-1111-1111-1111-111111111111/audit"
             r = TestClient(app, raise_server_exceptions=False).get(url)
     finally:
@@ -152,7 +153,8 @@ def test_member_login_history_comes_from_keycloak_and_keeps_its_shape():
 def test_member_audit_still_answers_when_keycloak_cannot_be_read():
     from app.core.identity import IdentityError
     member = SimpleNamespace(auth_user_id="aaaaaaaa-0000-0000-0000-000000000001",
-                             email="m@example.invalid", full_name="M", active=True)
+                             email="m@example.invalid", full_name="M", active=True,
+                             institution_id="00000000-0000-0000-0000-0000000000aa")
 
     class Down:
         def login_events(self, uid: str, limit: int) -> list[dict]:
@@ -162,7 +164,7 @@ def test_member_audit_still_answers_when_keycloak_cannot_be_read():
     app.dependency_overrides[current_claims] = _claims(user_role="institution_admin")
     app.dependency_overrides[tenant_conn] = _conn(tenant)
     try:
-        with patch("app.api.members.directory", lambda: Down()):
+        with patch("app.api.members.directory_for", lambda _iid: Down()):
             r = TestClient(app, raise_server_exceptions=False).get(
                 "/members/11111111-1111-1111-1111-111111111111/audit")
     finally:
