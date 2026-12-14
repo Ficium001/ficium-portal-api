@@ -18,17 +18,6 @@ def _rows(result) -> list[dict]:
     return [dict(r._mapping) for r in result.fetchall()]
 
 
-@router.get("/webhooks")
-async def list_webhooks(conn: Session = Depends(tenant_conn)) -> list[dict]:
-    result = conn.execute(
-        text("""
-            SELECT * FROM institution.webhook
-            ORDER BY created_at DESC
-        """)
-    )
-    return _rows(result)
-
-
 @router.get("/products")
 async def list_products(conn: Session = Depends(tenant_conn)) -> list[dict]:
     """Active catalog products with family label, rate model and SLA config."""
