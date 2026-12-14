@@ -596,7 +596,7 @@ def list_rules(
         SELECT r.id, r.name, r.description, r.status, r.priority, r.created_at, r.updated_at,
                v.version_no AS current_version_no, v.submitted_by, v.approved_at,
                ms.full_name AS submitted_by_name, ma.full_name AS approved_by_name,
-               v.action, v.guardrails
+               v.action, v.guardrails, v.predicate
           FROM autobid.rule r
           LEFT JOIN autobid.rule_version v ON v.id = r.current_version_id
           LEFT JOIN institution.member ms ON ms.id = v.submitted_by
@@ -610,10 +610,15 @@ def list_rules(
         .mappings()
         .all()
     )
-    return [
-        {**dict(r), "mine": str(r["submitted_by"]) == m.id if r["submitted_by"] else False}
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        d = dict(r)
+        pred = d.pop("predicate", None)
+        # Which products the rule bids on (the Products page lists each product's rules).
+        d["products"] = sorted(rule_products(pred)) if isinstance(pred, dict) else []
+        d["mine"] = str(r["submitted_by"]) == m.id if r["submitted_by"] else False
+        out.append(d)
+    return out
 
 
 @router.get("/rules/{rule_id}")

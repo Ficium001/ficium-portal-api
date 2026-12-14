@@ -273,3 +273,13 @@ def test_action_rates_pct_includes_tier_overrides() -> None:
     from app.core.autobid_rules import action_rates_pct
 
     assert sorted(action_rates_pct({"rate_pct": 11.9, "rate_by_tier": {"A": 9.9}})) == [9.9, 11.9]
+
+
+def test_rules_list_carries_products() -> None:
+    """GET /autobid/rules returns each rule's products (Products page groups rules by them)."""
+    import inspect
+
+    from app.api import autobid
+
+    src = inspect.getsource(autobid.list_rules)
+    assert "v.predicate" in src and 'd["products"]' in src

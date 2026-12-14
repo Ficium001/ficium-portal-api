@@ -66,7 +66,10 @@ _ELIGIBLE_SQL = """
        AND pc.enabled = true
      WHERE c.enabled = true
        AND institution.is_live(c.institution_id)
-       AND (c.product_codes IS NULL OR :ptype = ANY (c.product_codes))
+       -- product_codes picks what goes to the bank's own decision engine. In rules mode the
+       -- rules name their products, so it does not apply (the portal hides it there).
+       AND (c.decision_mode = 'rules' OR c.product_codes IS NULL
+            OR :ptype = ANY (c.product_codes))
        AND NOT EXISTS (SELECT 1 FROM marketplace.bid b
                         WHERE b.institution_id = c.institution_id
                           AND b.request_id = CAST(:rid AS uuid))
