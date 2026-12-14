@@ -155,6 +155,32 @@ def _connect(env: str):  # type: ignore[no-untyped-def]
     return conn
 
 
+def portal_outbox_backlog() -> tuple[str, str]:
+    """Portal DB -> borrower app: events not delivered within 15 min, or given up on."""
+    import psycopg2.errors
+
+    try:
+        with _connect("PORTAL_DB_DSN") as conn, conn.cursor() as cur:
+            cur.execute("""
+                SELECT count(*) FILTER (WHERE delivered_at IS NULL AND status <> 'dead'
+                                          AND created_at < now() - interval '15 minutes'),
+                       count(*) FILTER (WHERE status = 'dead'
+                                          AND created_at > now() - interval '7 days'),
+                       max(last_error) FILTER (WHERE delivered_at IS NULL)
+                  FROM integration.outbox
+            """)
+            stuck, dead, err = cur.fetchone()
+    except psycopg2.errors.InsufficientPrivilege:
+        return "WARN", "canary role cannot read integration.outbox on the Portal DB"
+    if stuck or dead:
+        return (
+            "FAIL",
+            f"{stuck} bid event(s) waiting > 15 min, {dead} given up (7 d); "
+            f"last error: {str(err)[:160]}",
+        )
+    return "PASS", "nothing waiting"
+
+
 def outbox_backlog() -> tuple[str, str]:
     with _connect("APP_DB_DSN") as conn, conn.cursor() as cur:
         cur.execute("""
@@ -260,13 +286,9 @@ def main() -> int:
             "INTEGRATION_ACCEPTANCE_ENABLED off or keys not set on portal-api",
         ),
     )
-    record(
-        "Bids reach borrowers (events to the app)",
-        unsigned_probe(
-            f"{APP_URL}/api/internal?op=events",
-            "verify keys not set on the borrower app; bids never reach borrowers",
-        ),
-    )
+    # Bids go to the app over Railway's private network since 11 Dec, so the public
+    # /api/internal is closed at the edge and probing it says nothing. Watch the queue instead.
+    record("Bids reach borrowers (events to the app)", portal_outbox_backlog)
     record("Borrower app loads", page(APP_URL))
     record("Bank portal loads", page(PORTAL_URL))
     record("App DB: integration events delivered", outbox_backlog)
