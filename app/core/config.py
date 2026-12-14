@@ -43,6 +43,9 @@ class Settings(BaseSettings):
 
     # ── Auth: Keycloak is the only token issuer (ADR 0008; ficium-auth retired 11 Dec 2026)
     jwks_cache_ttl:  int = 3600
+    # Clock skew allowed on exp/iat/nbf. Keycloak and this service run on different hosts;
+    # with zero leeway a token minted a few ms "in the future" is refused ("not yet valid (iat)").
+    jwt_leeway_seconds: int = 5
 
     # Bank realm. Empty = no bank token is accepted (every request 401).
     # e.g. https://identity-uat.ficium.net/realms/ficium

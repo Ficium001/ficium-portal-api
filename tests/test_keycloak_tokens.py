@@ -318,3 +318,17 @@ async def test_keycloak_token_without_the_code_is_401(
         await deps.current_claims(f"Bearer {kc_token(amr=amr)}")
     assert e.value.status_code == 401 and e.value.detail == "mfa_required"
     assert lookups == []          # refused before the bank database is read
+
+
+# ── Clock skew (14 Dec 2026: Keycloak ahead of portal-api -> "not yet valid (iat)") ──
+
+async def test_token_issued_seconds_in_the_future_is_accepted(keycloak_on: None) -> None:
+    now = int(time.time())
+    claims = await security.verify_token(kc_token(iat=now + 3, exp=now + 303))
+    assert claims["sub"] == SUB
+
+
+async def test_token_issued_well_in_the_future_is_refused(keycloak_on: None) -> None:
+    now = int(time.time())
+    with pytest.raises(security.TokenError):
+        await security.verify_token(kc_token(iat=now + 600, exp=now + 900))
