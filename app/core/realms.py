@@ -137,7 +137,7 @@ class SecurityPolicy:
     password_expiry_days: int = 0          # 0 = passwords do not expire
     lockout_after_failures: int = 5
     second_factor: str = "otp"            # otp | passkey | either
-    idle_timeout_minutes: int = 30
+    idle_timeout_minutes: int = 5         # the portal's sign-out since before ADR 0009
     max_session_hours: int = 10
 
     @classmethod
@@ -150,7 +150,9 @@ class SecurityPolicy:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
 
-FLOOR = SecurityPolicy()   # Ficium's minimum (ADR 0009). Defaults == floor.
+# A new bank's policy (ADR 0009): Ficium's floor for passwords, lockout and second factor,
+# and the 5-minute idle sign-out the portal already had. LIMITS bound what a bank may choose.
+FLOOR = SecurityPolicy()
 
 # Hard ceilings so a "stricter" setting stays usable.
 LIMITS = {
@@ -158,7 +160,7 @@ LIMITS = {
     "password_history": (FLOOR.password_history, 24),
     "password_expiry_days": (0, 365),
     "lockout_after_failures": (3, 10),
-    "idle_timeout_minutes": (5, FLOOR.idle_timeout_minutes),
+    "idle_timeout_minutes": (5, 30),
     "max_session_hours": (1, FLOOR.max_session_hours),
 }
 

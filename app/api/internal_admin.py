@@ -307,6 +307,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
         SELECT i.id AS institution_id, i.name, i.legal_name, i.institution_type, i.country,
                i.onboarding_stage, i.approved, i.approved_at, i.suspended_at, i.suspension_reason,
                i.primary_contact_name, i.primary_contact_email, i.created_at,
+               i.portal_slug, i.keycloak_realm,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m

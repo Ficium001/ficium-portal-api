@@ -78,7 +78,7 @@ def test_keycloak_caller_gets_bank_context_and_name() -> None:
         "sub": SUB, "idp": "keycloak", "email": "k@example.com",
         "user_role": "institution_admin", "institution_id": INST, "member_id": MEMBER,
         "module_permissions": ["inst:deals"], "display_name": "Namara Jeebun",
-        "idle_timeout_minutes": 30,          # the bank's policy; {} = Ficium's floor
+        "idle_timeout_minutes": 5,           # the bank's policy; {} = the default
     }
     assert conn.calls == [{"sub": SUB}]
 
