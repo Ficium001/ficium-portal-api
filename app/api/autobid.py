@@ -618,6 +618,21 @@ def list_rules(
         d["products"] = sorted(rule_products(pred)) if isinstance(pred, dict) else []
         d["mine"] = str(r["submitted_by"]) == m.id if r["submitted_by"] else False
         out.append(d)
+    # Catalogue ids for those products (rule names like "mortgage" are app types; the
+    # catalogue says "home_loan"), resolved by the same function the bid path uses.
+    types = sorted({t for d in out for t in d["products"]})
+    ids: dict[str, str] = {}
+    if types:
+        ids = {
+            str(t): str(pid)
+            for t, pid in conn.execute(
+                text("SELECT t, catalog.product_id_for_app_type(t) FROM unnest(CAST(:ts AS text[])) t"),
+                {"ts": types},
+            ).fetchall()
+            if pid is not None
+        }
+    for d in out:
+        d["product_ids"] = sorted({ids[t] for t in d["products"] if t in ids})
     return out
 
 
