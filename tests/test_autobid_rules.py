@@ -254,3 +254,22 @@ def test_vocabulary_lists_every_field() -> None:
     fields = {f["field"]: f for f in v["fields"]}
     assert fields["risk_tier"]["ops"] == ["eq", "gte", "in", "lte"]
     assert "personal_loan" in v["products"] and v["risk_tiers"] == ["A", "B", "C", "D"]
+
+
+# ── Products a rule bids on, and its rates (product limits, db/103) ─────────────
+
+def test_rule_products_collects_every_named_product() -> None:
+    from app.core.autobid_rules import rule_products
+
+    pred = {"all": [
+        {"field": "product", "op": "in", "value": ["personal_loan", "mortgage"]},
+        {"field": "risk_tier", "op": "tier_at_least", "value": "B"},
+    ]}
+    assert rule_products(pred) == {"personal_loan", "mortgage"}
+    assert rule_products({"field": "product", "op": "eq", "value": "sme_loan"}) == {"sme_loan"}
+
+
+def test_action_rates_pct_includes_tier_overrides() -> None:
+    from app.core.autobid_rules import action_rates_pct
+
+    assert sorted(action_rates_pct({"rate_pct": 11.9, "rate_by_tier": {"A": 9.9}})) == [9.9, 11.9]

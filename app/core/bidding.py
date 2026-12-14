@@ -104,7 +104,9 @@ BIDDABLE_STATUS = "bidding"
 VALID_RATE_TYPES = frozenset({"fixed", "variable"})
 
 # Confirmed against bid_submitted_via_check.
-VALID_SUBMITTED_VIA = frozenset({"portal", "api", "webhook", "core_banking"})
+# Confirmed against bid_submitted_via_check (db/076 added autobid; without it here every
+# pre-approved auto-bid was refused before it reached the database).
+VALID_SUBMITTED_VIA = frozenset({"portal", "api", "webhook", "core_banking", "autobid"})
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,20 @@ def place_bid(conn: Session, bid: BidInput) -> BidResult:
             raise BidPlacementError(
                 403, "Institution is not configured to bid on this product."
             )
+
+    # The bank's own limits for the product (Products page). The database checks the same
+    # thing (db/103 trg_guard_bid_product_limits); asking first gives a clean 422.
+    if req.product_id is not None:
+        problem = conn.execute(
+            text("""
+                SELECT marketplace.bid_limit_problem(
+                    CAST(:iid AS uuid), CAST(:pid AS uuid), :rate, :amount, :term) AS p
+            """),
+            {"iid": bid.institution_id, "pid": str(req.product_id), "rate": bid.rate,
+             "amount": bid.amount_offered, "term": bid.term_months},
+        ).scalar()
+        if problem:
+            raise BidPlacementError(422, f"Outside your product limits: {problem}.")
 
     # DB enforces UNIQUE (institution_id, request_id) — pre-check for a clean
     # error message; the ON CONFLICT below is a race-safety net only.

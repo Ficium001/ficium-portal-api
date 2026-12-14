@@ -181,7 +181,9 @@ def list_bids(
 
 class BidSubmitRequest(BaseModel):
     request_id: str
-    rate: float = Field(..., gt=0, lt=100)
+    # A fraction, as every bid is stored and shown: 0.0875 = 8.75 % a year. Was gt=0, lt=100,
+    # which let a bank send 8.75 meaning 8.75 % and have it shown as 875 %.
+    rate: float = Field(..., gt=0, le=1, description="Annual rate as a fraction: 0.0875 = 8.75 %")
     rate_type: str = Field(..., pattern="^(fixed|variable)$")
     amount_offered: float = Field(..., gt=0)
     term_months: int = Field(..., gt=0)

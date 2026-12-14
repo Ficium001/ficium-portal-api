@@ -49,8 +49,10 @@ from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
     RuleValidationError,
+    action_rates_pct,
     matches,
     price,
+    rule_products,
     validate_action,
     validate_guardrails,
     validate_predicate,
@@ -153,6 +155,31 @@ def _json(obj: Any) -> str:
     return json.dumps(obj, default=str)
 
 
+def _check_product_limits(institution_id: str, predicate: dict[str, Any],
+                          action: dict[str, Any]) -> None:
+    """A rule can't bid outside the bank's own product limits (Products page). Checked
+    when it is saved; the bid guard (db/103) refuses it again when a bid is placed."""
+    rates = [r / 100 for r in action_rates_pct(action)]
+    amount = float(action["amount"]["value"]) if action["amount"]["mode"] == "fixed" else None
+    term = int(action["term"]["value"]) if action["term"]["mode"] == "fixed" else None
+    with service_session() as svc:
+        for product in sorted(rule_products(predicate)):
+            pid = svc.execute(text("SELECT catalog.product_id_for_app_type(:t)"),
+                              {"t": product}).scalar()
+            if pid is None:
+                continue
+            for rate in rates:
+                problem = svc.execute(
+                    text("SELECT marketplace.bid_limit_problem("
+                         "CAST(:iid AS uuid), CAST(:pid AS uuid), :rate, :amount, :term)"),
+                    {"iid": institution_id, "pid": str(pid), "rate": rate,
+                     "amount": amount, "term": term},
+                ).scalar()
+                if problem:
+                    raise HTTPException(status_code=422,
+                                        detail=f"Outside your product limits: {problem}.")
+
+
 def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
     try:
         validate_predicate(predicate)
@@ -250,6 +277,7 @@ def create_rule(
     """Create a rule with version 1 in draft. Nothing runs until a second person approves."""
     m = _member(conn, claims)
     _validate_payload(body.predicate, body.action, body.guardrails)
+    _check_product_limits(m.institution_id, body.predicate, body.action)
     if conn.execute(
         text("SELECT 1 FROM autobid.rule WHERE institution_id = CAST(:iid AS uuid) AND name = :n"),
         {"iid": m.institution_id, "n": body.name},
@@ -317,6 +345,7 @@ def new_version(
     """Next immutable version; the rule drops to draft until the new version is approved."""
     m = _member(conn, claims)
     _validate_payload(body.predicate, body.action, body.guardrails)
+    _check_product_limits(m.institution_id, body.predicate, body.action)
     rule = _get_rule(conn, m.institution_id, rule_id)
     if rule["status"] == "retired":
         raise HTTPException(status_code=409, detail="Rule is retired.")

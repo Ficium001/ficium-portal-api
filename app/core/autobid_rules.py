@@ -197,6 +197,25 @@ def validate_predicate(predicate: Any) -> None:
         raise RuleValidationError("a rule must say which product(s) it bids on")
 
 
+def rule_products(node: dict[str, Any]) -> set[str]:
+    """Every product a valid rule can bid on (the values of its product eq / in conditions)."""
+    if "all" in node or "any" in node:
+        out: set[str] = set()
+        for s in node.get("all") or node.get("any") or []:
+            out |= rule_products(s)
+        return out
+    if "not" in node or node.get("field") != "product":
+        return set()
+    v = node.get("value")
+    return {str(x) for x in v} if isinstance(v, list) else {str(v)}
+
+
+def action_rates_pct(action: dict[str, Any]) -> list[float]:
+    """Every rate the action can bid at, in % a year (base and per tier)."""
+    tiers = action.get("rate_by_tier") or {}
+    return [float(action["rate_pct"]), *(float(v) for v in tiers.values())]
+
+
 def _mentions(node: dict[str, Any], field: str) -> bool:
     if "all" in node:
         return any(_mentions(s, field) for s in node["all"])

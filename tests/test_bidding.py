@@ -35,6 +35,9 @@ class _FakeResult:
     def fetchone(self) -> Any:
         return self._row
 
+    def scalar(self) -> Any:
+        return self._row
+
 
 class FakeSession:
     """
@@ -43,13 +46,18 @@ class FakeSession:
     instance to raise). Records executed SQL for assertions where useful.
     """
 
-    def __init__(self, script: list[Any]) -> None:
+    def __init__(self, script: list[Any], limit_problem: str | None = None) -> None:
         self._script = list(script)
+        # The product-limits check (db/103 bid_limit_problem) answers from here, not the
+        # script, so every scripted sequence above stays as it was.
+        self.limit_problem = limit_problem
         self.executed: list[str] = []
         self.committed = False
 
     def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeResult:
         self.executed.append(str(stmt))
+        if "bid_limit_problem" in str(stmt):
+            return _FakeResult(self.limit_problem)
         if not self._script:
             raise AssertionError("FakeSession script exhausted — unexpected extra query")
         item = self._script.pop(0)
@@ -192,8 +200,10 @@ def test_product_config_gate_can_be_disabled_explicitly() -> None:
     conn = FakeSession([req_row(), None, bid_row()])
     result = place_bid(conn, make_bid(enforce_product_config_gate=False))
     assert result.id == "bid-1"
-    # Only 3 queries ran: request lookup + dup-check + insert (no product_config query)
-    assert len(conn.executed) == 3
+    # No licensing query (product_config ... enabled); the limits check still runs, as the
+    # database applies it to every bid anyway (db/103).
+    assert not any("enabled        = true" in q for q in conn.executed)
+    assert any("bid_limit_problem" in q for q in conn.executed)
     assert not any("product_config" in q for q in conn.executed)
 
 
@@ -273,3 +283,28 @@ def test_successful_bid_returns_result() -> None:
     assert result.status == "submitted"
     assert result.duplicate is False
     assert conn.committed is False  # caller owns commit, per contract
+
+
+# ── Product limits (db/103) ──────────────────────────────────────────────────
+
+def test_bid_outside_product_limits_is_refused_with_the_reason() -> None:
+    conn = FakeSession(
+        [req_row(), SimpleNamespace(id="cfg-1")],
+        limit_problem="the rate 5.00 % is below your minimum of 8.00 % for Personal loan",
+    )
+    with pytest.raises(BidPlacementError) as e:
+        place_bid(conn, make_bid())
+    assert e.value.status_code == 422
+    assert "below your minimum of 8.00 %" in e.value.detail
+    assert not any("INSERT INTO marketplace.bid" in q for q in conn.executed)
+
+
+def test_bid_inside_product_limits_is_placed() -> None:
+    conn = FakeSession([req_row(), SimpleNamespace(id="cfg-1"), None, bid_row()])
+    assert place_bid(conn, make_bid()).status == "submitted"
+    assert any("bid_limit_problem" in q for q in conn.executed)
+
+
+def test_autobid_is_an_accepted_source() -> None:
+    conn = FakeSession([req_row(), SimpleNamespace(id="cfg-1"), None, bid_row()])
+    assert place_bid(conn, make_bid(submitted_via="autobid")).status == "submitted"

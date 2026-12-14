@@ -262,3 +262,43 @@ def test_bad_configs(kw: dict[str, Any], msg: str) -> None:
     with pytest.raises(HTTPException) as e:
         validate_config(_cfg(**kw))
     assert msg in str(e.value.detail)
+
+
+# ── Auto-bids store the rate as a fraction, like every other bid ────────────────
+
+def test_pre_approved_auto_bid_sends_rate_as_fraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from app.core import autobid_engine as eng
+    from app.core.autobid_rules import PricedBid
+    from app.core.bidding import BidResult
+
+    sent: dict[str, Any] = {}
+
+    @contextmanager
+    def fake_session() -> Any:
+        class _Conn:
+            def commit(self) -> None: ...
+            def rollback(self) -> None: ...
+            def execute(self, *a: Any, **k: Any) -> Any:
+                raise AssertionError("unexpected query")
+
+        yield _Conn()
+
+    def fake_place_bid(conn: Any, bid: Any) -> BidResult:
+        sent["rate"], sent["via"] = bid.rate, bid.submitted_via
+        return BidResult(id="bid-1", status="submitted", submitted_at=None)
+
+    monkeypatch.setattr(eng, "service_session", fake_session)
+    monkeypatch.setattr(eng, "_lock_exposure", lambda conn, iid: (0, 0.0))
+    monkeypatch.setattr(eng, "_log", lambda conn, rid, o: None)
+    monkeypatch.setattr(eng, "_bump_exposure", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "record_usage", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "place_bid", fake_place_bid)
+    cfg = {"institution_id": "inst-1", "max_bids_per_day": 10, "max_amount_per_day": 1e9,
+           "approval_mode": "pre_approved"}
+    priced = PricedBid(rate_pct=11.9, rate_type="fixed", amount=100000.0, term_months=60,
+                       rate_valid_days=14, conditions=None)
+    o = eng._act(cfg, "req-1", priced, {"name": "r"}, {}, {})
+    assert o.outcome == "bid_placed"
+    assert sent == {"rate": pytest.approx(0.119), "via": "autobid"}
