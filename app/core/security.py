@@ -146,6 +146,7 @@ async def verify_token(token: str, *, staff: bool = False) -> dict[str, Any]:
             algorithms=["RS256"],
             audience=audience,
             issuer=issuer,
+            leeway=settings.jwt_leeway_seconds,
             options={"require": ["exp", "iat", "iss", "aud", "sub"]},
         )
     except PyJWTError as e:
