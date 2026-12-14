@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core.db import service_session
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..core.webhook_events import CATALOG, WEBHOOK_EVENTS
 from ..deps import current_claims, tenant_conn
@@ -258,15 +259,24 @@ async def test_webhook(
     """Fire a synthetic ping event to verify the endpoint is reachable."""
     iid = _get_institution_id(claims)
 
-    row = conn.execute(
-        text("""
-            SELECT id, endpoint_url, signing_secret, retry_max, timeout_ms
-            FROM institution.webhook
-            WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
-        """),
+    # Ownership is checked in the bank session; the secret is read as portal_service only
+    # (db/102: bank sessions cannot read signing_secret).
+    owned = conn.execute(
+        text("SELECT id FROM institution.webhook WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)"),
         {"wid": webhook_id, "iid": iid},
     ).fetchone()
+    if owned is None:
+        raise HTTPException(status_code=404, detail="Webhook not found.")
 
+    with service_session() as svc:
+        row = svc.execute(
+            text("""
+                SELECT id, endpoint_url, signing_secret, retry_max, timeout_ms
+                FROM institution.webhook
+                WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
+            """),
+            {"wid": webhook_id, "iid": iid},
+        ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Webhook not found.")
 
