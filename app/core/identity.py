@@ -114,10 +114,10 @@ class KeycloakDirectory:
 
     def create_user(self, email: str, full_name: str) -> tuple[str, bool]:
         """(id, created). An existing user with that email is returned, not duplicated."""
-        first, _, last = full_name.strip().partition(" ")
+        first, last = split_name(full_name, email)
         r = self._call("POST", "/users", json={
             "username": email, "email": email, "enabled": True, "emailVerified": False,
-            "firstName": first or email, "lastName": last or "-",
+            "firstName": first, "lastName": last,
         })
         if r.status_code == 201:
             loc = r.headers.get("location", "")
@@ -176,9 +176,35 @@ class KeycloakDirectory:
         if r.status_code not in (200, 204, 404):
             raise self._fail(r, "end the user's sessions")
 
-    def enabled_by_id(self, page: int = 200) -> dict[str, bool]:
-        """Every user in the realm: id -> enabled (brief representation, paged)."""
-        out: dict[str, bool] = {}
+    def set_profile(self, user_id: str, email: str, full_name: str, *,
+                    email_changed: bool) -> None:
+        """Make the Keycloak user's email and name match the member's (an approved
+        four-eyes change, applied by the database). A new email is the sign-in name too
+        (realm: email as username), so it must be proved: it is marked unverified, the
+        person must verify it at their next sign-in, and their sessions end now."""
+        r = self._call("GET", f"/users/{user_id}")
+        if r.status_code != 200:
+            raise self._fail(r, "read the user")
+        current = r.json()
+        first, last = split_name(full_name, email)
+        body: dict = {"firstName": first, "lastName": last}
+        if email_changed:
+            actions = list(current.get("requiredActions") or [])
+            if "VERIFY_EMAIL" not in actions:
+                actions.append("VERIFY_EMAIL")
+            body.update({"email": email, "emailVerified": False, "requiredActions": actions})
+        u = self._call("PUT", f"/users/{user_id}", json=body)
+        if u.status_code == 409:
+            raise IdentityError(409, "login_exists",
+                                "Another Keycloak user already has that email.")
+        if u.status_code not in (200, 204):
+            raise self._fail(u, "update the user")
+        if email_changed:
+            self.logout(user_id)
+
+    def users_by_id(self, page: int = 200) -> dict[str, dict]:
+        """Every user in the realm: id -> {enabled, email, firstName, lastName} (paged)."""
+        out: dict[str, dict] = {}
         first = 0
         while True:
             r = self._call("GET", "/users", params={"briefRepresentation": "true",
@@ -187,7 +213,10 @@ class KeycloakDirectory:
                 raise self._fail(r, "list users")
             batch = r.json()
             for u in batch:
-                out[u["id"]] = bool(u.get("enabled"))
+                out[u["id"]] = {"enabled": bool(u.get("enabled")),
+                                "email": (u.get("email") or "").lower(),
+                                "firstName": u.get("firstName") or "",
+                                "lastName": u.get("lastName") or ""}
             if len(batch) < page:
                 return out
             first += page
@@ -230,6 +259,12 @@ class KeycloakDirectory:
 
 _directory: KeycloakDirectory | None = None
 _dir_lock = threading.Lock()
+
+
+def split_name(full_name: str, email: str) -> tuple[str, str]:
+    """Keycloak needs first and last names; the portal keeps one full name."""
+    first, _, last = (full_name or "").strip().partition(" ")
+    return first or email, last.strip() or "-"
 
 
 def directory() -> KeycloakDirectory:

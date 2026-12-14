@@ -69,6 +69,9 @@ class FakeKeycloak:
             self.creds[uid] = [c for c in self.creds.get(uid, []) if c["id"] != parts[-1]]
             return httpx.Response(204)
         if req.method == "PUT" and path == f"/admin/realms/ficium/users/{uid}":
+            if "email" in body and any(u["email"] == body["email"] and k != uid
+                                       for k, u in self.users.items()):
+                return httpx.Response(409, json={"errorMessage": "User exists with same email"})
             self.users[uid].update(body)
             return httpx.Response(204)
         if req.method == "GET" and path == f"/admin/realms/ficium/users/{uid}":
@@ -167,8 +170,9 @@ def test_lists_every_user_across_pages(kc: FakeKeycloak) -> None:
     for i in range(5):
         d.create_user(f"u{i}@bank.test", f"U{i}")
     kc.users["new-3"]["enabled"] = False
-    got = d.enabled_by_id(page=2)
-    assert len(got) == 5 and got["new-3"] is False
+    got = d.users_by_id(page=2)
+    assert len(got) == 5 and got["new-3"]["enabled"] is False
+    assert got["new-1"]["email"] == "u0@bank.test" and got["new-1"]["firstName"] == "U0"
 
 
 def test_wrong_secret_and_outage_are_503s(kc: FakeKeycloak) -> None:
@@ -192,8 +196,12 @@ class _Rows:
 
 
 class _Row:
-    def __init__(self, uid: str, active: bool) -> None:
+    def __init__(self, uid: str, active: bool, email: str | None = None,
+                 full_name: str | None = None) -> None:
         self.uid, self.active = uid, active
+        # Default: what the user was created with (see create_user calls), i.e. no change.
+        self.email = email
+        self.full_name = full_name
 
 
 def _fake_session(rows: list[_Row]):
@@ -222,14 +230,60 @@ def test_reconciler_disables_deactivated_and_enables_reactivated(
     monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "s")
     monkeypatch.setattr(identity_sync, "directory", lambda: d)
     monkeypatch.setattr(identity_sync, "service_session", _fake_session([
-        _Row(off, False), _Row(back, True), _Row(same, True),
+        _Row(off, False, "off@bank.test", "Off"), _Row(back, True, "back@bank.test", "Back"),
+        _Row(same, True, "same@bank.test", "Same"),
         _Row("not-in-keycloak", False),                           # not in Keycloak: left alone
     ]))
-    assert identity_sync.reconcile_once() == {"disabled": 1, "enabled": 1, "failed": 0}
+    assert identity_sync.reconcile_once() == dict(disabled=1, enabled=1, profile=0, failed=0)
     assert kc.users[off]["enabled"] is False and kc.users[back]["enabled"] is True
     assert ("POST", f"/admin/realms/ficium/users/{off}/logout", {}) in kc.calls
     # Second run: nothing left to change.
-    assert identity_sync.reconcile_once() == {"disabled": 0, "enabled": 0, "failed": 0}
+    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=0)
+
+
+# ── the reconciler (email / name changes) ────────────────────────────────────
+
+def _on(monkeypatch: pytest.MonkeyPatch, d: KeycloakDirectory, rows: list[_Row]) -> None:
+    monkeypatch.setattr(identity.settings, "keycloak_internal_url", "http://kc.test")
+    monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "s")
+    monkeypatch.setattr(identity_sync, "directory", lambda: d)
+    monkeypatch.setattr(identity_sync, "service_session", _fake_session(rows))
+
+
+def test_an_approved_email_change_reaches_keycloak_must_be_verified_and_ends_sessions(
+        monkeypatch: pytest.MonkeyPatch, kc: FakeKeycloak) -> None:
+    d = _dir(kc)
+    uid, _ = d.create_user("old@bank.test", "Asha Patel")
+    kc.users[uid]["requiredActions"] = ["CONFIGURE_TOTP"]
+    _on(monkeypatch, d, [_Row(uid, True, "new@bank.test", "Asha Patel")])
+    assert identity_sync.reconcile_once()["profile"] == 1
+    u = kc.users[uid]
+    assert u["email"] == "new@bank.test" and u["emailVerified"] is False
+    assert u["requiredActions"] == ["CONFIGURE_TOTP", "VERIFY_EMAIL"]   # kept, not replaced
+    assert ("POST", f"/admin/realms/ficium/users/{uid}/logout", {}) in kc.calls
+    assert identity_sync.reconcile_once()["profile"] == 0               # settled
+
+
+def test_a_name_change_follows_without_touching_email_or_sessions(
+        monkeypatch: pytest.MonkeyPatch, kc: FakeKeycloak) -> None:
+    d = _dir(kc)
+    uid, _ = d.create_user("a@bank.test", "Asha Patel")
+    kc.calls.clear()
+    _on(monkeypatch, d, [_Row(uid, True, "a@bank.test", "Asha Ramdin")])
+    assert identity_sync.reconcile_once()["profile"] == 1
+    put = next(b for m, p, b in kc.calls if m == "PUT")
+    assert put == {"firstName": "Asha", "lastName": "Ramdin"}
+    assert not any(p.endswith("/logout") for _, p, _ in kc.calls)
+
+
+def test_an_email_taken_by_another_login_is_reported_not_forced(
+        monkeypatch: pytest.MonkeyPatch, kc: FakeKeycloak) -> None:
+    d = _dir(kc)
+    uid, _ = d.create_user("a@bank.test", "A")
+    d.create_user("b@bank.test", "B")
+    _on(monkeypatch, d, [_Row(uid, True, "b@bank.test", "A")])
+    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=1)
+    assert kc.users[uid]["email"] == "a@bank.test"
 
 
 # ── admin channel: invites go out once, after commit ─────────────────────────
