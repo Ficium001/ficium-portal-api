@@ -173,7 +173,11 @@ def portal_outbox_backlog() -> tuple[str, str]:
     except psycopg2.errors.InsufficientPrivilege:
         return "WARN", "canary role cannot read integration.outbox on the Portal DB"
     if stuck or dead:
-        return "FAIL", f"{stuck} bid event(s) waiting > 15 min, {dead} given up (7 d); last error: {str(err)[:160]}"
+        return (
+            "FAIL",
+            f"{stuck} bid event(s) waiting > 15 min, {dead} given up (7 d); "
+            f"last error: {str(err)[:160]}",
+        )
     return "PASS", "nothing waiting"
 
 
