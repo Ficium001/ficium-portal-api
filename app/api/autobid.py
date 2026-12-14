@@ -620,17 +620,7 @@ def list_rules(
         out.append(d)
     # Catalogue ids for those products (rule names like "mortgage" are app types; the
     # catalogue says "home_loan"), resolved by the same function the bid path uses.
-    types = sorted({t for d in out for t in d["products"]})
-    ids: dict[str, str] = {}
-    if types:
-        ids = {
-            str(t): str(pid)
-            for t, pid in conn.execute(
-                text("SELECT t, catalog.product_id_for_app_type(t) FROM unnest(CAST(:ts AS text[])) t"),
-                {"ts": types},
-            ).fetchall()
-            if pid is not None
-        }
+    ids = _product_ids(conn, sorted({t for d in out for t in d["products"]}))
     for d in out:
         d["product_ids"] = sorted({ids[t] for t in d["products"] if t in ids})
     return out
@@ -762,6 +752,21 @@ def validate_config(merged: dict[str, Any]) -> None:
             bad(f"engine_url refused: {e}")
 
 
+def _product_ids(conn: Session, types: list[str]) -> dict[str, str]:
+    """Catalogue id for each autobid product name ("mortgage" -> the home_loan product),
+    resolved by the same function the bid path uses. Names with no catalogue product are left out."""
+    if not types:
+        return {}
+    return {
+        str(t): str(pid)
+        for t, pid in conn.execute(
+            text("SELECT t, catalog.product_id_for_app_type(t) FROM unnest(CAST(:ts AS text[])) t"),
+            {"ts": sorted(set(types))},
+        ).fetchall()
+        if pid is not None
+    }
+
+
 @router.get("/config")
 def get_config(
     conn: Session = Depends(tenant_conn), claims: dict[str, Any] = Depends(current_claims)
@@ -797,7 +802,7 @@ def get_config(
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": vocabulary(),
+        "vocabulary": {**vocabulary(), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 
