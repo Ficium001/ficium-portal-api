@@ -855,3 +855,61 @@ def test_channel_asks_for_staff_tokens_only() -> None:
                                            AsyncMock(return_value=staff())) as v:
         call(c, "query", {"op": "compliance.overview"})
     assert v.await_args.kwargs == {"staff": True}
+
+
+# ── bid disclosure (db/107) ───────────────────────────────────────────────────
+
+
+class DisclosureConn(InstConn):
+    def __init__(self, mode: str = "named") -> None:
+        super().__init__(approved=True, stage="approved")
+        self.mode = mode
+
+    def execute(self, stmt: Any, params: dict | None = None) -> _Res:
+        q, p = str(stmt), params or {}
+        if "SELECT bid_disclosure FROM institution.institution" in q:
+            self.sql.append((q, p))
+            return _Res([SimpleNamespace(bid_disclosure=self.mode)])
+        if "SET bid_disclosure" in q:
+            self.sql.append((q, p))
+            self.mode = p["m"]
+            return _Res([])
+        return super().execute(stmt, params)
+
+
+def _disclosure(mode: str = "anonymous", reason: str = "Bank asked to bid anonymously") -> dict:
+    return {"institution_id": INST, "bid_disclosure": mode, "reason": reason}
+
+
+def test_bid_disclosure_is_four_eyes() -> None:
+    conn = DisclosureConn()
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("institution.set_bid_disclosure", _disclosure(), maker=CHECKER))
+    assert r.status_code == 403 and r.json()["error"] == "four_eyes"
+    assert conn.mode == "named"
+
+
+def test_bid_disclosure_set_and_audited() -> None:
+    conn = DisclosureConn()
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("institution.set_bid_disclosure", _disclosure()))
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["bid_disclosure"] == "anonymous"
+    assert conn.mode == "anonymous"
+    assert conn.actions() == ["institution.bid_disclosure_set"]
+
+
+@pytest.mark.parametrize(
+    "args,code",
+    [
+        (_disclosure(mode="secret"), 422),
+        (_disclosure(reason="short"), 422),
+        (_disclosure(mode="named"), 409),
+    ],
+)
+def test_bid_disclosure_validation(args: dict, code: int) -> None:
+    conn = DisclosureConn()
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("institution.set_bid_disclosure", args))
+    assert r.status_code == code, r.text
+    assert conn.mode == "named" and conn.actions() == []

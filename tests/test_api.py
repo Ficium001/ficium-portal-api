@@ -186,6 +186,7 @@ class TestAuthBoundary:
         ("GET", "/marketplace/intelligence"),
         ("POST", "/marketplace/bids"),
         ("GET", "/marketplace/bids/00000000-0000-0000-0000-000000000000/reveal"),
+        ("GET", "/marketplace/requests/00000000-0000-0000-0000-000000000000/identity"),
         ("POST", "/marketplace/bids/00000000-0000-0000-0000-000000000000/withdraw"),
         ("GET", "/marketplace/requests/message-templates"),
         ("GET", "/marketplace/requests/00000000-0000-0000-0000-000000000000/messages"),

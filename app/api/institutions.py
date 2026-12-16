@@ -68,7 +68,8 @@ async def get_my_institution(
                     primary_contact_email,
                     primary_contact_phone,
                     created_at,
-                    updated_at
+                    updated_at,
+                    bid_disclosure
                 FROM institution.institution
                 WHERE id = :id
             """),
