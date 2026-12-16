@@ -63,7 +63,7 @@ def _handle_request_published(session: Session, envelope: dict[str, Any]) -> boo
 
 def _handle_identity_disclosed(session: Session, envelope: dict[str, Any]) -> None:
     """A borrower's identity for ONE bank that bid with its name (contract 1.11.0). Stored only
-    if the borrower consented and that bank holds a named bid on the request (db/103);
+    if the borrower consented and that bank holds a named bid on the request (db/106);
     otherwise refused, logged, nothing stored."""
     outcome = str(session.execute(
         text("SELECT integration.apply_identity_disclosed(CAST(:e AS jsonb))"),

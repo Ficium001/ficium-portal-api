@@ -830,7 +830,7 @@ BID_DISCLOSURES = frozenset({"named", "anonymous"})
 
 
 def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> dict:
-    """Ficium decides whether a bank bids with its name (db/103). Its next bids only: a bid
+    """Ficium decides whether a bank bids with its name (db/106). Its next bids only: a bid
     placed keeps the mode it was placed with."""
     iid = _uuid(args.get("institution_id"), "institution_id")
     mode = args.get("bid_disclosure")

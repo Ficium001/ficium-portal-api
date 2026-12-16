@@ -857,7 +857,7 @@ def test_channel_asks_for_staff_tokens_only() -> None:
     assert v.await_args.kwargs == {"staff": True}
 
 
-# ── bid disclosure (db/103) ───────────────────────────────────────────────────
+# ── bid disclosure (db/106) ───────────────────────────────────────────────────
 
 
 class DisclosureConn(InstConn):
