@@ -18,7 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory
+from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -382,6 +382,11 @@ async def approve_action(
             raise HTTPException(status_code=409, detail=(
                 "This record changed after the request was made, so it is no longer what was "
                 "asked for. Reject it and ask for the change again.")) from e
+        if "BID_OUTSIDE_PRODUCT_LIMITS: " in msg:
+            # db/103: the bid breaks the bank's own product limits. Say which, plainly.
+            why = msg.split("BID_OUTSIDE_PRODUCT_LIMITS: ", 1)[1].split("\n")[0]
+            raise HTTPException(status_code=422,
+                                detail=f"This bid is outside your product limits: {why}.") from e
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"result": result.res if result else None}
 
@@ -496,7 +501,8 @@ def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_nam
         if other is not None:
             raise HTTPException(status_code=409, detail="That email is already registered to another institution.")
         try:
-            uid, _ = directory().create_user(email, full_name)
+            uid, _ = directory(realm_of_institution(svc, institution_id)).create_user(
+                email, full_name)
         except IdentityError as e:
             raise HTTPException(status_code=e.status, detail=e.detail) from None
         already = svc.execute(text("""
@@ -515,7 +521,7 @@ def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_nam
             """), {"iid": institution_id, "uid": uid, "email": email, "full_name": full_name,
                    "cgid": custom_group_id, "mrole": member_role})
     # Committed. The email goes out after, so it never invites someone who was not added.
-    email_sent = _send_setup_email(uid, new_user=True)
+    email_sent = _send_setup_email(uid, institution_id, new_user=True)
     return {
         "ok": True, "created": created, "user_id": uid, "email": email, "full_name": full_name,
         "email_sent": email_sent,
@@ -525,9 +531,9 @@ def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_nam
     }
 
 
-def _send_setup_email(uid: str, *, new_user: bool) -> bool:
+def _send_setup_email(uid: str, institution_id: str, *, new_user: bool) -> bool:
     try:
-        directory().send_setup_email(uid, new_user=new_user)
+        directory_for(institution_id).send_setup_email(uid, new_user=new_user)
         return True
     except IdentityError:
         return False
@@ -610,10 +616,10 @@ def _release_reset_keycloak(conn: Session, action_id: str, me: str, claims: dict
             {"actor": claims.get("sub"), "iid": claimed.institution_id, "aid": action_id},
         )
     try:
-        directory().logout(member.uid)
+        directory_for(str(claimed.institution_id)).logout(member.uid)
     except IdentityError:
         pass                     # the link below still forces a new password
-    email_sent = _send_setup_email(member.uid, new_user=False)
+    email_sent = _send_setup_email(member.uid, str(claimed.institution_id), new_user=False)
     return {
         "ok": True, "email": member.email, "full_name": member.full_name, "email_sent": email_sent,
         "message": ("We emailed them a link to choose a new password (valid 24 hours). "

@@ -199,6 +199,7 @@ class _Row:
     def __init__(self, uid: str, active: bool, email: str | None = None,
                  full_name: str | None = None) -> None:
         self.uid, self.active = uid, active
+        self.realm = None            # the shared realm (no bank has its own here)
         # Default: what the user was created with (see create_user calls), i.e. no change.
         self.email = email
         self.full_name = full_name
@@ -208,8 +209,12 @@ def _fake_session(rows: list[_Row]):
     @contextlib.contextmanager
     def cm() -> Iterator[Any]:
         class C:
+            n = 0
+
             def execute(self, *_: Any, **__: Any) -> _Rows:
-                return _Rows(rows)
+                # 1st query: members; 2nd: banks with their own realm (none here).
+                C.n += 1
+                return _Rows(rows if C.n == 1 else [])
         yield C()
     return cm
 
@@ -228,17 +233,19 @@ def test_reconciler_disables_deactivated_and_enables_reactivated(
     kc.users[back]["enabled"] = False
     monkeypatch.setattr(identity.settings, "keycloak_internal_url", "http://kc.test")
     monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "s")
-    monkeypatch.setattr(identity_sync, "directory", lambda: d)
+    monkeypatch.setattr(identity_sync, "directory", lambda *_a: d)
     monkeypatch.setattr(identity_sync, "service_session", _fake_session([
         _Row(off, False, "off@bank.test", "Off"), _Row(back, True, "back@bank.test", "Back"),
         _Row(same, True, "same@bank.test", "Same"),
         _Row("not-in-keycloak", False),                           # not in Keycloak: left alone
     ]))
-    assert identity_sync.reconcile_once() == dict(disabled=1, enabled=1, profile=0, failed=0)
+    assert identity_sync.reconcile_once() == dict(disabled=1, enabled=1, profile=0, failed=0,
+                                                  policy=0)
     assert kc.users[off]["enabled"] is False and kc.users[back]["enabled"] is True
     assert ("POST", f"/admin/realms/ficium/users/{off}/logout", {}) in kc.calls
     # Second run: nothing left to change.
-    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=0)
+    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=0,
+                                                  policy=0)
 
 
 # ── the reconciler (email / name changes) ────────────────────────────────────
@@ -246,7 +253,7 @@ def test_reconciler_disables_deactivated_and_enables_reactivated(
 def _on(monkeypatch: pytest.MonkeyPatch, d: KeycloakDirectory, rows: list[_Row]) -> None:
     monkeypatch.setattr(identity.settings, "keycloak_internal_url", "http://kc.test")
     monkeypatch.setattr(identity.settings, "keycloak_provisioner_secret", "s")
-    monkeypatch.setattr(identity_sync, "directory", lambda: d)
+    monkeypatch.setattr(identity_sync, "directory", lambda *_a: d)
     monkeypatch.setattr(identity_sync, "service_session", _fake_session(rows))
 
 
@@ -282,7 +289,8 @@ def test_an_email_taken_by_another_login_is_reported_not_forced(
     uid, _ = d.create_user("a@bank.test", "A")
     d.create_user("b@bank.test", "B")
     _on(monkeypatch, d, [_Row(uid, True, "b@bank.test", "A")])
-    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=1)
+    assert identity_sync.reconcile_once() == dict(disabled=0, enabled=0, profile=0, failed=1,
+                                                  policy=0)
     assert kc.users[uid]["email"] == "a@bank.test"
 
 
@@ -293,7 +301,8 @@ def test_invites_only_after_a_fresh_successful_command(
     from app.api import internal_admin as ia
     d = _dir(kc)
     uid, _ = d.create_user("admin@bank.test", "Bank Admin")
-    monkeypatch.setattr(ia, "directory", lambda: d)
+    monkeypatch.setattr(ia, "directory", lambda *_a: d)
+    monkeypatch.setattr(ia, "directory_for", lambda *_a: d)
     result = {"data": {"admins": [{"email": "admin@bank.test", "login_id": uid}]}}
     calls: list[str] = []
 
@@ -323,7 +332,8 @@ def test_a_failed_invite_email_is_reported_not_fatal(
     d = _dir(kc)
     uid, _ = d.create_user("admin@bank.test", "Bank Admin")
     kc.email_status = 500
-    monkeypatch.setattr(ia, "directory", lambda: d)
+    monkeypatch.setattr(ia, "directory", lambda *_a: d)
+    monkeypatch.setattr(ia, "directory_for", lambda *_a: d)
     payload = {"data": {"admin_email": "admin@bank.test", "admin_login_id": uid}}
     ia._send_invites(payload)
     assert payload["data"]["invites"] == [{"email": "admin@bank.test", "email_sent": False,

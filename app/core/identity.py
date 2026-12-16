@@ -20,6 +20,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -141,9 +142,9 @@ class KeycloakDirectory:
             self._remove_otp(user_id)
         actions = ["UPDATE_PASSWORD"]
         if new_user:
-            actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD", "CONFIGURE_TOTP"]
+            actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD", self._second_factor_action()]
         elif reset_otp:
-            actions.append("CONFIGURE_TOTP")
+            actions.append(self._second_factor_action())
         r = self._call("PUT", f"/users/{user_id}/execute-actions-email", params={
             "client_id": settings.keycloak_login_client_id,
             "lifespan": str(settings.keycloak_action_lifespan_s),
@@ -153,6 +154,17 @@ class KeycloakDirectory:
                 raise IdentityError(502, "email_not_sent",
                                     "Keycloak could not send the email (is its SMTP set up?).")
             raise self._fail(r, "send the email")
+
+    def _second_factor_action(self) -> str:
+        """What a new user sets up as their second factor: the realm's default
+        (CONFIGURE_TOTP, or webauthn-register for a bank that chose passkeys, ADR 0009)."""
+        r = self._call("GET", "/authentication/required-actions")
+        if r.status_code == 200:
+            for a in r.json():
+                if (a.get("alias") == "webauthn-register" and a.get("defaultAction")
+                        and a.get("enabled")):
+                    return "webauthn-register"
+        return "CONFIGURE_TOTP"
 
     def _remove_otp(self, user_id: str) -> None:
         r = self._call("GET", f"/users/{user_id}/credentials")
@@ -257,7 +269,7 @@ class KeycloakDirectory:
         return out
 
 
-_directory: KeycloakDirectory | None = None
+_directories: dict[str, KeycloakDirectory] = {}
 _dir_lock = threading.Lock()
 
 
@@ -267,13 +279,36 @@ def split_name(full_name: str, email: str) -> tuple[str, str]:
     return first or email, last.strip() or "-"
 
 
-def directory() -> KeycloakDirectory:
-    """The process-wide Keycloak directory. 503 identity_not_configured until the
-    provisioner's address and secret are set."""
-    global _directory
+def directory(realm: str | None = None) -> KeycloakDirectory:
+    """The Keycloak directory for a bank's realm (ADR 0009), or the legacy shared realm when
+    realm is None (a bank not yet moved). 503 identity_not_configured until configured.
+    A bank realm's provisioner secret is derived from the root, never stored per bank."""
+    key = realm or settings.keycloak_realm
     with _dir_lock:
-        if _directory is None:
-            _directory = KeycloakDirectory(
-                settings.keycloak_internal_url, settings.keycloak_realm,
-                settings.keycloak_provisioner_client_id, settings.keycloak_provisioner_secret)
-        return _directory
+        d = _directories.get(key)
+        if d is None:
+            if realm:
+                from .realms import derive_secret  # realms imports this module
+                secret = derive_secret(settings.keycloak_provisioner_root, realm)
+            else:
+                secret = settings.keycloak_provisioner_secret
+            d = _directories[key] = KeycloakDirectory(
+                settings.keycloak_internal_url, key,
+                settings.keycloak_provisioner_client_id, secret)
+        return d
+
+
+def realm_of_institution(conn: Any, institution_id: str) -> str | None:
+    """institution.keycloak_realm: the bank's own realm, or None (legacy shared realm)."""
+    from sqlalchemy import text
+    row = conn.execute(text(
+        "SELECT keycloak_realm FROM institution.institution WHERE id = CAST(:i AS uuid)"),
+        {"i": institution_id}).fetchone()
+    return row.keycloak_realm if row else None
+
+
+def directory_for(institution_id: str) -> KeycloakDirectory:
+    """The directory of the realm this bank signs in through."""
+    from .db import service_session
+    with service_session() as conn:
+        return directory(realm_of_institution(conn, institution_id))

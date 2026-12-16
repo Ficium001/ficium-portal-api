@@ -42,10 +42,31 @@ class FakeDirectory:
         self.emailed.append(user_id)
 
 
+class FakeRealmAdmin:
+    """Bank realms (ADR 0009), in memory."""
+
+    def __init__(self) -> None:
+        self.realms: dict[str, str] = {}
+        self.deleted: list[str] = []
+
+    def create_bank_realm(self, slug: str, display: str, iid: str, policy: Any = None) -> str:
+        self.realms["bank-" + slug] = iid
+        return "bank-" + slug
+
+    def delete(self, realm: str) -> None:
+        self.deleted.append(realm)
+        self.realms.pop(realm, None)
+
+
 @pytest.fixture(autouse=True)
 def kc() -> Any:
     d = FakeDirectory()
-    with patch.object(internal_admin, "directory", lambda: d):
+    ra = FakeRealmAdmin()
+    with patch.object(internal_admin, "directory", lambda *_a: d), \
+         patch.object(internal_admin, "directory_for", lambda *_a: d), \
+         patch.object(internal_admin, "realm_of_institution", lambda *_a: "bank-x"), \
+         patch.object(internal_admin, "realm_admin", lambda: ra):
+        d.realm_admin = ra    # type: ignore[attr-defined]
         yield d
 NEW_INST = "66666666-6666-6666-6666-666666666666"
 
@@ -449,3 +470,47 @@ def test_provision_refuses_when_any_listed_admin_email_is_taken() -> None:
     with chan(conn) as c:
         r = call(c, "commands", provision(admins=THREE))
     assert r.status_code == 409 and r.json()["error"] == "email_in_use" and conn.created() == []
+
+
+# ── One realm per bank (ADR 0009) ─────────────────────────────────────────────
+
+def test_provision_creates_the_banks_own_realm_before_its_admins(kc: FakeDirectory) -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(portal_slug="zzbank"))
+    assert r.status_code == 200, r.text
+    assert kc.realm_admin.realms == {"bank-zzbank": NEW_INST}          # type: ignore[attr-defined]
+    ins = next(p for q, p in conn.nsql() if q.startswith("INSERT INTO institution.institution"))
+    assert (ins["slug"], ins["realm"]) == ("zzbank", "bank-zzbank")
+    data = r.json()["data"]
+    assert (data["portal_slug"], data["keycloak_realm"]) == ("zzbank", "bank-zzbank")
+
+
+def test_provision_suggests_the_address_from_the_name(kc: FakeDirectory) -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision())
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["portal_slug"] == "zz-bank"                 # "ZZ Bank"
+
+
+def test_provision_refuses_a_bad_address(kc: FakeDirectory) -> None:
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(portal_slug="admin"))         # reserved
+    assert r.status_code == 422 and "reserved" in r.text
+    assert kc.realm_admin.realms == {}                                  # type: ignore[attr-defined]
+
+
+def test_provision_deletes_the_realm_if_an_admin_cannot_be_created(kc: FakeDirectory) -> None:
+    from app.core.identity import IdentityError
+
+    def boom(email: str, full_name: str) -> tuple[str, bool]:
+        raise IdentityError(503, "identity_unavailable", "down")
+    kc.create_user = boom                                               # type: ignore[method-assign]
+    conn = AccessConn(status="approved")
+    with chan(conn) as c:
+        r = call(c, "commands", provision(portal_slug="zzbank"))
+    assert r.status_code == 503
+    assert kc.realm_admin.deleted == ["bank-zzbank"]                    # type: ignore[attr-defined]
+    assert kc.realm_admin.realms == {}                                  # type: ignore[attr-defined]

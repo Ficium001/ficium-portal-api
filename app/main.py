@@ -46,6 +46,7 @@ from .api.pipeline_templates import router as pipeline_templates_router
 from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
 from .api.request_chat import router as request_chat_router
+from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.webhooks import router as webhooks_router
@@ -218,4 +219,5 @@ app.include_router(access_requests_router)  # institution applications (public, 
 # institutions apply via /access-requests and are provisioned by two admins.
 app.include_router(offer_flow_router)       # one-step send offer from a deal
 app.include_router(offer_setup_router)      # offer setup checklist + standard defaults
+app.include_router(security_settings_router)  # Setup > Security: bank sign-in rules (ADR 0009)
 app.include_router(onboarding_router)      # onboarding submit (documents + prefs + stage)

@@ -27,8 +27,10 @@ _SQL = text("""
     SELECT m.id::text             AS member_id,
            m.institution_id::text AS institution_id,
            (m.is_primary_admin OR COALESCE(sg.slug, '') = 'institution_admin') AS is_admin,
-           COALESCE(cg.module_permissions, sg.module_permissions, '{}'::text[]) AS modules
+           COALESCE(cg.module_permissions, sg.module_permissions, '{}'::text[]) AS modules,
+           i.keycloak_realm
       FROM institution.member m
+      JOIN institution.institution i ON i.id = m.institution_id
       LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
       LEFT JOIN institution.system_group sg ON sg.id = m.group_id
      WHERE m.auth_user_id = CAST(:sub AS uuid) AND m.active
@@ -49,6 +51,10 @@ def member_claims(claims: dict[str, Any]) -> dict[str, Any]:
     if len(rows) > 1:
         raise NotAMember("This login belongs to more than one bank.")
     m = rows[0]
+    # The token must come from this bank's own realm (ADR 0009). A bank not yet moved to its
+    # own realm (keycloak_realm NULL) signs in through the shared realm only.
+    if claims.get("idp") == "keycloak" and claims.get("realm") != m["keycloak_realm"]:
+        raise NotAMember("This login is not from your bank's sign-in.")
     out = {k: v for k, v in claims.items()
            if k not in ("institution_id", "member_id", "user_role", "module_permissions")}
     out.update({

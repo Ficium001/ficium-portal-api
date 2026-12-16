@@ -1,5 +1,5 @@
 -- =============================================================================
--- 106 — Named or anonymous bids (contract 1.11.0).
+-- 107 — Named or anonymous bids (contract 1.11.0).
 --
 -- Ficium decides, per bank, whether it bids with its name or anonymously. The rule is
 -- reciprocal:

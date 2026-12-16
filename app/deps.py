@@ -34,22 +34,25 @@ from .core.api_keys import ApiKeyError, verify_api_key
 from .core.config import settings
 from .core.db import service_session, tenant_session
 from .core.member_context import NotAMember, member_claims
+from .core.realms import realm_for_origin
 from .core.security import TokenError, verify_token
 
 _API_KEY_PREFIX = "fic_live_"
 
 
-async def _user_claims(token: str) -> dict[str, Any]:
+async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
     """Verify a user's Keycloak JWT -> claims, or 401 / 403.
 
     The token carries identity only: the bank, role and module permissions are read
     from the bank database at each request (core/member_context.py)."""
     try:
-        claims = await verify_token(token)
+        claims = await verify_token(token, bank_realm=realm_for_origin(origin))
     except TokenError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
     amr = claims.get("amr")
-    if settings.keycloak_require_otp and not (isinstance(amr, list) and "otp" in amr):
+    if settings.keycloak_require_otp and not (
+        isinstance(amr, list) and ("otp" in amr or "hwk" in amr)
+    ):
         # Signed in without the second factor (e.g. the sign-in that only enrolled the
         # authenticator app): the portal sends the user to sign in again.
         raise HTTPException(status_code=401, detail="mfa_required")
@@ -59,11 +62,14 @@ async def _user_claims(token: str) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(e)) from e
 
 
-async def current_claims(authorization: str = Header(default="")) -> dict[str, Any]:
-    """Extract and verify an RS256 JWT bearer token; return its claims or 401."""
+async def current_claims(authorization: str = Header(default=""),
+                         origin: str = Header(default="")) -> dict[str, Any]:
+    """Extract and verify an RS256 JWT bearer token; return its claims or 401. The portal
+    address the request comes from (Origin) names the bank's realm (ADR 0009)."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
-    return await _user_claims(authorization[7:].strip())
+    # (Called directly, e.g. by other dependencies, origin is FastAPI's Header default.)
+    return await _user_claims(authorization[7:].strip(), origin if isinstance(origin, str) else "")
 
 
 def tenant_conn(
@@ -143,7 +149,7 @@ async def api_or_jwt_claims(
             raise HTTPException(status_code=401, detail=str(e)) from e
 
     # JWT path
-    claims = await _user_claims(token)
+    claims = await _user_claims(token, request.headers.get("origin", ""))
     claims.setdefault("auth_method", "jwt")
     return claims
 

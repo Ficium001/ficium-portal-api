@@ -130,7 +130,7 @@ async def list_my_bids(
 ) -> list[dict]:
     if claims.get("user_role") in INSTITUTION_ADMIN_ROLES:
         return []
-    # identity_disclosed: the borrower's identity reached this bank before acceptance (db/106;
+    # identity_disclosed: the borrower's identity reached this bank before acceptance (db/107;
     # identity_disclosure is RLS-scoped to the caller's bank).
     sql = (
         "SELECT mb.*, EXISTS (SELECT 1 FROM marketplace.identity_disclosure d"
@@ -323,7 +323,7 @@ async def get_disclosed_identity(
 ) -> dict:
     """
     The borrower's identity, before acceptance, for a bank that bid with its name on a
-    request whose borrower agreed to that (db/106, contract 1.11.0). RLS returns only the
+    request whose borrower agreed to that (db/107, contract 1.11.0). RLS returns only the
     caller's own bank's row; 404 when there is none (anonymous bank, no consent, or not
     received yet), the same shape as get_bid_reveal.
     """

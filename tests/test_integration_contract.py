@@ -210,7 +210,7 @@ def _disclosed_env() -> dict[str, Any]:
 
 @pytest.mark.parametrize("outcome", ["stored", "refused:no_consent", "refused:not_a_named_bidder"])
 def test_identity_disclosed_goes_through_the_guarded_sql_function(outcome):
-    """The handler never writes the identity itself: db/106's function checks consent and a
+    """The handler never writes the identity itself: db/107's function checks consent and a
     named bid, and refuses otherwise."""
     from app.api import integration as api
 
