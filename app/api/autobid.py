@@ -49,8 +49,10 @@ from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
     RuleValidationError,
+    action_rates_pct,
     matches,
     price,
+    rule_products,
     validate_action,
     validate_guardrails,
     validate_predicate,
@@ -153,6 +155,31 @@ def _json(obj: Any) -> str:
     return json.dumps(obj, default=str)
 
 
+def _check_product_limits(institution_id: str, predicate: dict[str, Any],
+                          action: dict[str, Any]) -> None:
+    """A rule can't bid outside the bank's own product limits (Products page). Checked
+    when it is saved; the bid guard (db/103) refuses it again when a bid is placed."""
+    rates = [r / 100 for r in action_rates_pct(action)]
+    amount = float(action["amount"]["value"]) if action["amount"]["mode"] == "fixed" else None
+    term = int(action["term"]["value"]) if action["term"]["mode"] == "fixed" else None
+    with service_session() as svc:
+        for product in sorted(rule_products(predicate)):
+            pid = svc.execute(text("SELECT catalog.product_id_for_app_type(:t)"),
+                              {"t": product}).scalar()
+            if pid is None:
+                continue
+            for rate in rates:
+                problem = svc.execute(
+                    text("SELECT marketplace.bid_limit_problem("
+                         "CAST(:iid AS uuid), CAST(:pid AS uuid), :rate, :amount, :term)"),
+                    {"iid": institution_id, "pid": str(pid), "rate": rate,
+                     "amount": amount, "term": term},
+                ).scalar()
+                if problem:
+                    raise HTTPException(status_code=422,
+                                        detail=f"Outside your product limits: {problem}.")
+
+
 def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
     try:
         validate_predicate(predicate)
@@ -250,6 +277,7 @@ def create_rule(
     """Create a rule with version 1 in draft. Nothing runs until a second person approves."""
     m = _member(conn, claims)
     _validate_payload(body.predicate, body.action, body.guardrails)
+    _check_product_limits(m.institution_id, body.predicate, body.action)
     if conn.execute(
         text("SELECT 1 FROM autobid.rule WHERE institution_id = CAST(:iid AS uuid) AND name = :n"),
         {"iid": m.institution_id, "n": body.name},
@@ -317,6 +345,7 @@ def new_version(
     """Next immutable version; the rule drops to draft until the new version is approved."""
     m = _member(conn, claims)
     _validate_payload(body.predicate, body.action, body.guardrails)
+    _check_product_limits(m.institution_id, body.predicate, body.action)
     rule = _get_rule(conn, m.institution_id, rule_id)
     if rule["status"] == "retired":
         raise HTTPException(status_code=409, detail="Rule is retired.")
@@ -567,7 +596,7 @@ def list_rules(
         SELECT r.id, r.name, r.description, r.status, r.priority, r.created_at, r.updated_at,
                v.version_no AS current_version_no, v.submitted_by, v.approved_at,
                ms.full_name AS submitted_by_name, ma.full_name AS approved_by_name,
-               v.action, v.guardrails
+               v.action, v.guardrails, v.predicate
           FROM autobid.rule r
           LEFT JOIN autobid.rule_version v ON v.id = r.current_version_id
           LEFT JOIN institution.member ms ON ms.id = v.submitted_by
@@ -581,10 +610,20 @@ def list_rules(
         .mappings()
         .all()
     )
-    return [
-        {**dict(r), "mine": str(r["submitted_by"]) == m.id if r["submitted_by"] else False}
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        d = dict(r)
+        pred = d.pop("predicate", None)
+        # Which products the rule bids on (the Products page lists each product's rules).
+        d["products"] = sorted(rule_products(pred)) if isinstance(pred, dict) else []
+        d["mine"] = str(r["submitted_by"]) == m.id if r["submitted_by"] else False
+        out.append(d)
+    # Catalogue ids for those products (rule names like "mortgage" are app types; the
+    # catalogue says "home_loan"), resolved by the same function the bid path uses.
+    ids = _product_ids(conn, sorted({t for d in out for t in d["products"]}))
+    for d in out:
+        d["product_ids"] = sorted({ids[t] for t in d["products"] if t in ids})
+    return out
 
 
 @router.get("/rules/{rule_id}")
@@ -713,6 +752,21 @@ def validate_config(merged: dict[str, Any]) -> None:
             bad(f"engine_url refused: {e}")
 
 
+def _product_ids(conn: Session, types: list[str]) -> dict[str, str]:
+    """Catalogue id for each autobid product name ("mortgage" -> the home_loan product),
+    resolved by the same function the bid path uses. Names with no catalogue product are left out."""
+    if not types:
+        return {}
+    return {
+        str(t): str(pid)
+        for t, pid in conn.execute(
+            text("SELECT t, catalog.product_id_for_app_type(t) FROM unnest(CAST(:ts AS text[])) t"),
+            {"ts": sorted(set(types))},
+        ).fetchall()
+        if pid is not None
+    }
+
+
 @router.get("/config")
 def get_config(
     conn: Session = Depends(tenant_conn), claims: dict[str, Any] = Depends(current_claims)
@@ -748,7 +802,7 @@ def get_config(
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": vocabulary(),
+        "vocabulary": {**vocabulary(), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 

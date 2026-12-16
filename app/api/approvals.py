@@ -382,6 +382,11 @@ async def approve_action(
             raise HTTPException(status_code=409, detail=(
                 "This record changed after the request was made, so it is no longer what was "
                 "asked for. Reject it and ask for the change again.")) from e
+        if "BID_OUTSIDE_PRODUCT_LIMITS: " in msg:
+            # db/103: the bid breaks the bank's own product limits. Say which, plainly.
+            why = msg.split("BID_OUTSIDE_PRODUCT_LIMITS: ", 1)[1].split("\n")[0]
+            raise HTTPException(status_code=422,
+                                detail=f"This bid is outside your product limits: {why}.") from e
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"result": result.res if result else None}
 
