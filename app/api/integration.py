@@ -51,7 +51,26 @@ def _handle_request_published(session: Session, envelope: dict[str, Any]) -> boo
         text("SELECT integration.apply_request_published(CAST(:e AS jsonb))"),
         {"e": json.dumps(envelope)},
     )
-    return _live(session, envelope)
+    is_new = _live(session, envelope)
+    # Contract 1.11.0: did the borrower agree to be named to banks that bid with their name?
+    # Absent means no. Set on every publish, so withdrawing consent before bids arrive sticks.
+    session.execute(
+        text("UPDATE marketplace.request SET named_bidder_consent = :c WHERE id = CAST(:r AS uuid)"),
+        {"c": envelope["data"].get("named_bidder_consent") is True, "r": envelope["aggregate_id"]},
+    )
+    return is_new
+
+
+def _handle_identity_disclosed(session: Session, envelope: dict[str, Any]) -> None:
+    """A borrower's identity for ONE bank that bid with its name (contract 1.11.0). Stored only
+    if the borrower consented and that bank holds a named bid on the request (db/103);
+    otherwise refused, logged, nothing stored."""
+    outcome = str(session.execute(
+        text("SELECT integration.apply_identity_disclosed(CAST(:e AS jsonb))"),
+        {"e": json.dumps(envelope)},
+    ).scalar_one())
+    if outcome != "stored":
+        log.warning("identity_disclosed_refused", event_id=envelope.get("id"), outcome=outcome)
 
 
 def _handle_request_status_changed(session: Session, envelope: dict[str, Any]) -> bool:
@@ -87,6 +106,7 @@ HANDLERS: dict[str, Handler] = {
     "request.published": _handle_request_published,
     "request.status_changed": _handle_request_status_changed,
     "chat.message": _handle_chat_message,
+    "request.identity_disclosed": _handle_identity_disclosed,
 }
 
 

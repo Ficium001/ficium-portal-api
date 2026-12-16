@@ -175,11 +175,49 @@ def test_request_handlers_call_the_matching_sql_function(etype, fn):
     }
     is_new = api.HANDLERS[etype](rec, env)
     # shadow first, then the live marketplace (db/034): no App DB read anywhere
-    assert len(rec.calls) == 2 and f"integration.{fn}(" in rec.calls[0][0]
+    assert len(rec.calls) == (3 if etype == "request.published" else 2)
+    assert f"integration.{fn}(" in rec.calls[0][0]
     assert json.loads(rec.calls[0][1]["e"]) == env
     assert "integration.apply_request_live(" in rec.calls[1][0] and rec.calls[1][1] == {"r": "r"}
     # only a newly published request alerts institutions
     assert is_new is (etype == "request.published")
+
+
+@pytest.mark.parametrize(("sent", "stored"), [(True, True), (False, False), (None, False)])
+def test_published_records_named_bidder_consent(sent, stored):
+    """Contract 1.11.0: only an explicit true is consent; absent or false is no."""
+    from app.api import integration as api
+
+    rec = _Rec(is_new=True)
+    data: dict[str, Any] = {"request_id": "r"}
+    if sent is not None:
+        data["named_bidder_consent"] = sent
+    env = {"id": "evt_0123456789abcdef", "type": "request.published", "sequence": 1,
+           "aggregate_id": "r", "data": data}
+    api.HANDLERS["request.published"](rec, env)
+    sql, params = rec.calls[2]
+    assert "SET named_bidder_consent" in sql and params == {"c": stored, "r": "r"}
+
+
+def _disclosed_env() -> dict[str, Any]:
+    return {
+        "id": "evt_0123456789abcdef",
+        "type": "request.identity_disclosed",
+        "source": "borrower",
+        "data": {"request_id": "r", "institution_id": "i", "bid_id": "b"},
+    }
+
+
+@pytest.mark.parametrize("outcome", ["stored", "refused:no_consent", "refused:not_a_named_bidder"])
+def test_identity_disclosed_goes_through_the_guarded_sql_function(outcome):
+    """The handler never writes the identity itself: db/103's function checks consent and a
+    named bid, and refuses otherwise."""
+    from app.api import integration as api
+
+    rec = _Rec(is_new=outcome)  # type: ignore[arg-type]
+    api.HANDLERS["request.identity_disclosed"](rec, _disclosed_env())
+    assert len(rec.calls) == 1 and "integration.apply_identity_disclosed(" in rec.calls[0][0]
+    assert all("INSERT" not in c[0] for c in rec.calls)
 
 
 def test_new_request_alerts_institutions_after_commit(client):

@@ -34,7 +34,7 @@ async def list_requests(
                r.params, r.metadata, r.status, r.allocation_mode,
                r.bid_window_opens_at, r.bid_window_closes_at,
                r.source, r.created_at,
-               r.ficium_risk_tier, r.ficium_score,
+               r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent,
                (SELECT COUNT(*) FROM marketplace.bid b
                 WHERE b.request_id = r.id
                   AND b.status NOT IN ('withdrawn','rejected')) AS bid_count,
@@ -305,6 +305,40 @@ async def get_bid_reveal(
         # existing get_bid() above does — same 404 shape either way.
         raise HTTPException(status_code=404, detail="No reveal available for this bid.")
 
+    return _row(row)
+
+
+# ── GET /marketplace/requests/{request_id}/identity ─────────────────────────
+@router.get("/requests/{request_id}/identity")
+async def get_disclosed_identity(
+    request_id: str,
+    claims: dict = Depends(current_claims),
+    conn: Session = Depends(tenant_conn),
+) -> dict:
+    """
+    The borrower's identity, before acceptance, for a bank that bid with its name on a
+    request whose borrower agreed to that (db/103, contract 1.11.0). RLS returns only the
+    caller's own bank's row; 404 when there is none (anonymous bank, no consent, or not
+    received yet), the same shape as get_bid_reveal.
+    """
+    if not claims.get("institution_id"):
+        raise HTTPException(status_code=403, detail="No institution context.")
+    try:
+        uuid.UUID(request_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="No identity disclosed for this request.") from None
+    row = conn.execute(
+        text("""
+            SELECT request_id, bid_id, full_name, email, phone, address, date_of_birth,
+                   document_number, disclosed_at
+              FROM marketplace.identity_disclosure
+             WHERE request_id = CAST(:rid AS uuid)
+               AND institution_id = CAST(:iid AS uuid)
+        """),
+        {"rid": request_id, "iid": claims["institution_id"]},
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="No identity disclosed for this request.")
     return _row(row)
 
 

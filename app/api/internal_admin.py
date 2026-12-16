@@ -66,6 +66,7 @@ ACTOR_HEADER = "X-Ficium-Actor"
 FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
+    "institution.set_bid_disclosure",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin",
     "api_channel.resume",
@@ -305,7 +306,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
     rows = conn.execute(text("""
         SELECT i.id AS institution_id, i.name, i.legal_name, i.institution_type, i.country,
                i.onboarding_stage, i.approved, i.approved_at, i.suspended_at, i.suspension_reason,
-               i.primary_contact_name, i.primary_contact_email, i.created_at,
+               i.primary_contact_name, i.primary_contact_email, i.created_at, i.bid_disclosure,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m
@@ -823,6 +824,35 @@ def _c_institution_suspend(conn: Session, args: dict, ctx: dict) -> dict:
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
             "before": before})
     return _institution_row(conn, iid)
+
+
+BID_DISCLOSURES = frozenset({"named", "anonymous"})
+
+
+def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> dict:
+    """Ficium decides whether a bank bids with its name (db/103). Its next bids only: a bid
+    placed keeps the mode it was placed with."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    mode = args.get("bid_disclosure")
+    if mode not in BID_DISCLOSURES:
+        raise ChannelError(422, "invalid_field", "bid_disclosure must be named or anonymous")
+    reason = _reason(args.get("reason"))
+    row = conn.execute(text(
+        "SELECT bid_disclosure FROM institution.institution WHERE id = CAST(:iid AS uuid) FOR UPDATE"
+    ), {"iid": iid}).fetchone()
+    if row is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    before = row.bid_disclosure
+    if before == mode:
+        raise ChannelError(409, "unchanged", f"This bank already bids {mode}.")
+    conn.execute(text(
+        "UPDATE institution.institution SET bid_disclosure = :m, updated_at = now() "
+        "WHERE id = CAST(:iid AS uuid) -- bid disclosure"
+    ), {"iid": iid, "m": mode})
+    _audit(conn, ctx["checker"], "institution.bid_disclosure_set", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "before": before, "after": mode})
+    return {**_institution_row(conn, iid), "bid_disclosure": mode}
 
 
 ENTITLEMENT_STATUSES = frozenset({"active", "trial", "suspended", "expired"})
@@ -1368,6 +1398,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.approve": _c_institution_approve,
     "institution.suspend": _c_institution_suspend,
     "entitlement.set": _c_entitlement_set,
+    "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
     "commission.set": _c_commission_set,
     "commission.end": _c_commission_end,
     "access_request.review": _c_access_request_review,
