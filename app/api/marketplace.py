@@ -130,12 +130,18 @@ async def list_my_bids(
 ) -> list[dict]:
     if claims.get("user_role") in INSTITUTION_ADMIN_ROLES:
         return []
-    sql = "SELECT * FROM marketplace.my_bids"
+    # identity_disclosed: the borrower's identity reached this bank before acceptance (db/103;
+    # identity_disclosure is RLS-scoped to the caller's bank).
+    sql = (
+        "SELECT mb.*, EXISTS (SELECT 1 FROM marketplace.identity_disclosure d"
+        " WHERE d.request_id = mb.request_id) AS identity_disclosed"
+        " FROM marketplace.my_bids mb"
+    )
     params: dict = {}
     if status:
-        sql += " WHERE status = :st"
+        sql += " WHERE mb.status = :st"
         params["st"] = status
-    sql += " ORDER BY submitted_at DESC"
+    sql += " ORDER BY mb.submitted_at DESC"
     return [_row(r) for r in conn.execute(text(sql), params).fetchall()]
 
 # ── POST /marketplace/bids ────────────────────────────────────────────────────
