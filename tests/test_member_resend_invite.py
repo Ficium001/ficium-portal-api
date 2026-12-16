@@ -68,7 +68,7 @@ def member(**over: Any) -> SimpleNamespace:
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch):
     state: dict[str, Any] = {"dir": Dir(), "svc": Svc(recent=False)}
-    monkeypatch.setattr(members, "directory", lambda: state["dir"])
+    monkeypatch.setattr(members, "directory_for", lambda _iid: state["dir"])
 
     @contextlib.contextmanager
     def svc() -> Iterator[Svc]:

@@ -23,6 +23,7 @@ import structlog
 from jwt import PyJWK, PyJWTError
 
 from .config import settings
+from .realms import BANK_REALM_PREFIX, bank_realm_of_issuer, issuer_for_realm
 
 log = structlog.get_logger()
 
@@ -91,6 +92,26 @@ def _keycloak_keys() -> _JWKSCache:
     return _keycloak_jwks
 
 
+# One cache per bank realm (ADR 0009), fetched on Keycloak's private address. Bounded: an
+# issuer is only cached once it names a bank realm on Ficium's own Keycloak.
+_bank_jwks: dict[str, _JWKSCache] = {}
+_MAX_BANK_REALMS = 2000
+
+
+def _bank_keys(realm: str) -> _JWKSCache:
+    if not realm.startswith(BANK_REALM_PREFIX):
+        raise TokenError("Unknown realm.")
+    cache = _bank_jwks.get(realm)
+    if cache is None:
+        if len(_bank_jwks) >= _MAX_BANK_REALMS:
+            raise TokenError("Too many realms.")
+        base = settings.keycloak_internal_url.rstrip("/")
+        root = f"{base}/realms/{realm}" if base else issuer_for_realm(realm)
+        cache = _bank_jwks[realm] = _JWKSCache(root + "/protocol/openid-connect/certs",
+                                               settings.jwks_cache_ttl)
+    return cache
+
+
 _staff_jwks: _JWKSCache | None = None
 
 
@@ -107,12 +128,14 @@ def _staff_keys() -> _JWKSCache:
     return _staff_jwks
 
 
-async def verify_token(token: str, *, staff: bool = False) -> dict[str, Any]:
+async def verify_token(token: str, *, staff: bool = False,
+                       bank_realm: str | None = None) -> dict[str, Any]:
     """
     Verify an access token and return its claims, with "idp" set to the realm kind.
     Raises TokenError on any failure (caller maps to 401).
 
-    staff=False: the bank realm only. staff=True (admin channel): the staff realm only, so
+    staff=False: a bank realm: bank_realm (from the request's portal address, ADR 0009),
+    else the legacy shared realm. staff=True (admin channel): the staff realm only, so
     a bank user's token can never act as staff. The staff rules (client, passkey, email)
     are the caller's: see api/internal_admin.py.
     """
@@ -135,8 +158,15 @@ async def verify_token(token: str, *, staff: bool = False) -> dict[str, Any]:
     else:
         if not settings.keycloak_issuer:
             raise TokenError("Sign-in is not configured.")
-        cache, issuer, audience, idp = (_keycloak_keys(), settings.keycloak_issuer,
-                                        settings.keycloak_audience, IDP_KEYCLOAK)
+        # Which realm: the bank's own (ADR 0009), named by the portal address the request
+        # comes from (realm_for_origin), or the legacy shared realm. The token body is never
+        # read before its signature is checked; jwt.decode then requires that realm's exact
+        # issuer, and member_context requires it to be the member's own bank's realm.
+        if bank_realm:
+            cache, issuer = _bank_keys(bank_realm), issuer_for_realm(bank_realm)
+        else:
+            cache, issuer = _keycloak_keys(), settings.keycloak_issuer
+        audience, idp = settings.keycloak_audience, IDP_KEYCLOAK
 
     key = await cache.get_key(kid)       # TokenError: unknown key or keys unavailable
     try:
@@ -153,4 +183,7 @@ async def verify_token(token: str, *, staff: bool = False) -> dict[str, Any]:
         # Expired, bad signature, wrong issuer/audience — all untrusted.
         raise TokenError(str(e)) from e
     claims["idp"] = idp
+    if not staff:
+        # The realm the token came from; None = the legacy shared realm `ficium`.
+        claims["realm"] = bank_realm_of_issuer(str(claims.get("iss", "")))
     return claims

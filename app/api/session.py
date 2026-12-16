@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 
 from ..core.db import tenant_session
+from ..core.realms import SecurityPolicy
 from ..deps import current_claims
 
 router = APIRouter(prefix="/session", tags=["session"])
@@ -42,9 +43,10 @@ async def get_session(
     with tenant_session(claims) as conn:
         row = conn.execute(
             text("""
-                SELECT id::text AS member_id, full_name, email
-                  FROM institution.member
-                 WHERE auth_user_id = CAST(:sub AS uuid) AND active
+                SELECT m.id::text AS member_id, m.full_name, m.email, i.security_policy
+                  FROM institution.member m
+                  JOIN institution.institution i ON i.id = m.institution_id
+                 WHERE m.auth_user_id = CAST(:sub AS uuid) AND m.active
                  LIMIT 1
             """),
             {"sub": claims.get("sub")},
@@ -53,4 +55,7 @@ async def get_session(
         out["member_id"] = out["member_id"] or row["member_id"]
         out["display_name"] = out["display_name"] or row["full_name"]
         out["email"] = out["email"] or row["email"]
+        # The bank's idle timeout (Setup > Security); the portal signs out after it.
+        out["idle_timeout_minutes"] = SecurityPolicy.from_dict(
+            row.get("security_policy")).idle_timeout_minutes
     return out

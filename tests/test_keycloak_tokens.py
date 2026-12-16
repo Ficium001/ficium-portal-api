@@ -148,7 +148,8 @@ def _db(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> _Conn:
 
 def _row(admin: bool, modules: list[str] | None = None) -> dict:
     return {"member_id": "m-1", "institution_id": IID, "is_admin": admin,
-            "modules": modules if modules is not None else ["inst:documents"]}
+            "modules": modules if modules is not None else ["inst:documents"],
+            "keycloak_realm": None}
 
 
 def test_bank_admin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -332,3 +333,76 @@ async def test_token_issued_well_in_the_future_is_refused(keycloak_on: None) -> 
     now = int(time.time())
     with pytest.raises(security.TokenError):
         await security.verify_token(kc_token(iat=now + 600, exp=now + 900))
+
+
+
+# ── One realm per bank (ADR 0009) ─────────────────────────────────────────────
+
+BANK_PRIV, BANK_JWK = _key("bank-absa-1")
+BANK_ISS = "https://auth-uat.ficium.test/realms/bank-absa"
+ABSA_ORIGIN = "https://absa.portal-uat.ficium.net"
+
+
+def bank_token(**claims: Any) -> str:
+    return _token(BANK_PRIV, "bank-absa-1", **{"iss": BANK_ISS, "aud": "ficium-portal-api",
+                                                "amr": ["pwd", "otp"], **claims})
+
+
+@pytest.fixture
+def bank_realm(keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = security._JWKSCache("https://kc.invalid/realms/bank-absa/certs", 3600)
+    cache._keys, cache._fetched_at = {"bank-absa-1": BANK_JWK}, time.monotonic()
+    monkeypatch.setattr(security, "_bank_jwks", {"bank-absa": cache})
+    monkeypatch.setattr(settings, "bank_portal_url_template", "https://{slug}.portal-uat.ficium.net")
+
+
+async def test_bank_realm_token_accepted_from_its_own_address(
+        bank_realm: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
+    c = await deps.current_claims(f"Bearer {bank_token()}", origin=ABSA_ORIGIN)
+    assert c["institution_id"] == IID and c["realm"] == "bank-absa"
+
+
+async def test_bank_token_from_another_banks_address_is_refused(
+        bank_realm: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Presented at mcb's address: checked against bank-mcb's keys and issuer, so it fails.
+    async def no_keys(self: Any) -> None:
+        self._keys, self._fetched_at = {}, time.monotonic()   # bank-mcb's keys: not absa's
+    monkeypatch.setattr(security._JWKSCache, "_refresh", no_keys)
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {bank_token()}",
+                                  origin="https://mcb.portal-uat.ficium.net")
+    assert e.value.status_code == 401
+
+
+async def test_bank_token_at_the_shared_address_is_refused(bank_realm: None) -> None:
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {bank_token()}", origin="https://portal-uat.ficium.net")
+    assert e.value.status_code == 401
+
+
+async def test_realm_must_be_the_members_own_bank(bank_realm: None,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    # A valid bank-absa login whose member belongs to a bank on another realm: refused.
+    _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-mcb"}])
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {bank_token()}", origin=ABSA_ORIGIN)
+    assert e.value.status_code == 403
+
+
+async def test_shared_realm_token_refused_for_a_bank_with_its_own_realm(
+        keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {kc_token()}")
+    assert e.value.status_code == 403
+
+
+async def test_passkey_counts_as_the_second_factor(bank_realm: None,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
+    c = await deps.current_claims(f"Bearer {bank_token(amr=['pwd', 'hwk'])}", origin=ABSA_ORIGIN)
+    assert c["realm"] == "bank-absa"
+    with pytest.raises(HTTPException) as e:
+        await deps.current_claims(f"Bearer {bank_token(amr=['pwd'])}", origin=ABSA_ORIGIN)
+    assert e.value.detail == "mfa_required"

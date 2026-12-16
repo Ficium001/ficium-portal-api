@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory
+from ..core.identity import IdentityError, directory_for
 from ..core.pending import pending_actions
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -189,14 +189,15 @@ async def get_member(
         raise HTTPException(status_code=404, detail="Member not found.")
     out = _serialize(dict(row._mapping))
     if out.get("auth_user_id"):
-        out["login"] = await _keycloak_login(out["auth_user_id"])
+        out["login"] = await _keycloak_login(out["auth_user_id"], str(out["institution_id"]))
     return out
 
 
-async def _keycloak_login(uid: str) -> dict:
-    """Sign-in state read live from Keycloak (never copied here)."""
+async def _keycloak_login(uid: str, institution_id: str) -> dict:
+    """Sign-in state read live from Keycloak (never copied here), in the bank's realm."""
     try:
-        st = await run_in_threadpool(directory().login_state, uid)
+        d = await run_in_threadpool(directory_for, institution_id)
+        st = await run_in_threadpool(d.login_state, uid)
     except IdentityError:
         return {"available": False}
     return {"available": True, "exists": st.exists, "enabled": st.enabled,
@@ -364,7 +365,8 @@ async def resend_member_invite(
         raise HTTPException(status_code=409, detail="This user has no sign-in yet.")
     uid = str(row.auth_user_id)
     try:
-        state = await run_in_threadpool(directory().login_state, uid)
+        bank_dir = await run_in_threadpool(directory_for, str(row.institution_id))
+        state = await run_in_threadpool(bank_dir.login_state, uid)
     except IdentityError as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     if state.password_set:
@@ -381,7 +383,7 @@ async def resend_member_invite(
             raise HTTPException(status_code=429,
                                 detail=f"An invitation was sent in the last {RESEND_COOLDOWN_MIN} minutes. Ask them to check spam first.")
         try:
-            await run_in_threadpool(directory().send_setup_email, uid, new_user=True)
+            await run_in_threadpool(bank_dir.send_setup_email, uid, new_user=True)
         except IdentityError as e:
             raise HTTPException(status_code=502 if e.code == "email_not_sent" else e.status,
                                 detail="The email could not be sent. Try again later." if e.code == "email_not_sent" else e.detail) from None
@@ -410,7 +412,8 @@ async def get_member_audit(
     """
     # Get member's auth_user_id and email
     member = conn.execute(
-        text("SELECT auth_user_id, email, full_name, active FROM institution.member WHERE id = :mid"),
+        text("SELECT auth_user_id, email, full_name, active, institution_id "
+             "FROM institution.member WHERE id = :mid"),
         {"mid": member_id},
     ).fetchone()
     if member is None:
@@ -426,7 +429,8 @@ async def get_member_audit(
     login_history = "ok"
     if auth_uid:
         try:
-            logins = await run_in_threadpool(directory().login_events, auth_uid, limit)
+            bank_dir = await run_in_threadpool(directory_for, str(member.institution_id))
+            logins = await run_in_threadpool(bank_dir.login_events, auth_uid, limit)
         except IdentityError as e:
             log.warning("member_login_history_unavailable", code=e.code)
             login_history = "unavailable"

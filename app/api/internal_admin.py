@@ -54,7 +54,8 @@ from sqlalchemy.orm import Session
 from ..core import api_traffic
 from ..core.config import settings
 from ..core.db import service_session
-from ..core.identity import IdentityError, directory
+from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
+from ..core.realms import realm_admin, realm_for_slug, suggest_slug, validate_slug
 from ..core.security import IDP_KEYCLOAK_STAFF, TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
 
@@ -67,7 +68,7 @@ FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
     "commission.set", "commission.end",
-    "institution.provision", "institution.invite_admin",
+    "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
     "api_channel.resume",
     "doc_type.set",
 })
@@ -306,6 +307,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
         SELECT i.id AS institution_id, i.name, i.legal_name, i.institution_type, i.country,
                i.onboarding_stage, i.approved, i.approved_at, i.suspended_at, i.suspension_reason,
                i.primary_contact_name, i.primary_contact_email, i.created_at,
+               i.portal_slug, i.keycloak_realm,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m
@@ -1138,7 +1140,7 @@ def _create_bank_admin(conn: Session, iid: str, email: str, name: str, primary: 
     the institution_admin group. This API emails the set-password link once the command has
     committed (see commands()). Returns the login id."""
     try:
-        login_id, _ = directory().create_user(email, name)
+        login_id, _ = directory(realm_of_institution(conn, iid)).create_user(email, name)
     except IdentityError as e:
         raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
     _insert_bank_admin_member(conn, iid, login_id, email, name, primary)
@@ -1169,10 +1171,11 @@ def _c_institution_resend_invite(conn: Session, args: dict, ctx: dict) -> dict:
     if m is None:
         raise ChannelError(404, "not_found", "No active member with that email at this bank.")
     try:
-        state = directory().login_state(m.uid)
+        bank_dir = directory(realm_of_institution(conn, iid))
+        state = bank_dir.login_state(m.uid)
         if state.password_set:
             raise ChannelError(409, "already_active", "That person has already set a password.")
-        directory().send_setup_email(m.uid, new_user=True)
+        bank_dir.send_setup_email(m.uid, new_user=True)
     except IdentityError as e:
         raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
     _audit(conn, ctx["checker"], "institution.admin_invite_resent", "institution", iid, iid,
@@ -1217,18 +1220,20 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
          LIMIT 1
     """), {"n": req["institution_name"], "reg": req["reg_number"], "c": req["country"]}).fetchone():
         raise ChannelError(409, "institution_exists", "An institution with this name or registration already exists.")
+    slug = _portal_slug(conn, args.get("portal_slug") or suggest_slug(req["institution_name"]))
 
     inst = conn.execute(text("""
         INSERT INTO institution.institution
           (name, legal_name, institution_type, country, reg_number, regulator, website,
            deployment_model, modules, onboarding_stage, compliance_status, approved,
-           primary_contact_email, primary_contact_name, primary_contact_phone, metadata)
+           primary_contact_email, primary_contact_name, primary_contact_phone, metadata,
+           portal_slug, keycloak_realm)
         VALUES
           (:name, :name, :type, :country, :reg, :regulator, :website,
            :model, '["marketplace"]'::jsonb, 'registered', 'not_submitted', false,
-           :email, :cname, :phone, CAST(:meta AS jsonb))
+           :email, :cname, :phone, CAST(:meta AS jsonb), :slug, :realm)
         RETURNING id
-    """), {"name": req["institution_name"], "type": req["institution_type"],
+    """), {"slug": slug, "realm": realm_for_slug(slug),"name": req["institution_name"], "type": req["institution_type"],
            "country": req["country"], "reg": req["reg_number"], "regulator": req["regulator"],
            "website": req["website"], "model": model, "email": admins[0]["email"],
            "cname": admins[0]["name"],
@@ -1240,8 +1245,16 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
     if inst is None:
         raise ChannelError(500, "provision_failed", "The institution could not be created.")
     iid = str(inst.id)
-    created = [{**a, "login_id": _create_bank_admin(conn, iid, a["email"], a["name"], a["primary"])}
-               for a in admins]
+    # The bank's own realm (ADR 0009), before its admins, who are created inside it. If
+    # anything after this fails, the realm goes too, so a retry starts clean.
+    realm = _create_realm(slug, req["institution_name"], iid)
+    try:
+        created = [{**a, "login_id": _create_bank_admin(conn, iid, a["email"], a["name"],
+                                                        a["primary"])}
+                   for a in admins]
+    except Exception:
+        realm_admin().delete(realm)
+        raise
     # second_admin_* records the first created admin other than the contact (082 requires one
     # on a provisioned application); provisioned_admins records all of them.
     contact = req["contact_email"].strip().lower()
@@ -1265,6 +1278,7 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
            {**meta, "access_request_id": rid})
     _audit(conn, ctx["checker"], "access_request.provisioned", "access_request", rid, iid, meta)
     return {"institution_id": iid, "institution_name": req["institution_name"],
+            "portal_slug": slug, "keycloak_realm": realm,
             "admin_email": emails[0], "admin_login_id": created[0]["login_id"],
             "admins": [{"email": c["email"], "name": c["name"], "login_id": c["login_id"],
                         "primary": c["primary"]} for c in created],
@@ -1273,6 +1287,76 @@ def _c_institution_provision(conn: Session, args: dict, ctx: dict) -> dict:
 
 
 MAX_PROVISION_ADMINS = 10
+
+
+def _portal_slug(conn: Session, raw: Any) -> str:
+    """The bank's address part: absa -> absa.portal.ficium.net, realm bank-absa (ADR 0009)."""
+    try:
+        slug = validate_slug(str(raw or ""))
+    except ValueError as e:
+        raise ChannelError(422, "invalid_field", f"portal_slug: {e}") from None
+    if conn.execute(text("SELECT 1 FROM institution.institution WHERE portal_slug = :s"),
+                    {"s": slug}).fetchone():
+        raise ChannelError(409, "slug_taken", f"The address '{slug}' is already used by another bank.")
+    return slug
+
+
+def _create_realm(slug: str, display: str, iid: str) -> str:
+    try:
+        return realm_admin().create_bank_realm(slug, display, iid)
+    except IdentityError as e:
+        raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
+
+
+def _c_institution_move_to_own_realm(conn: Session, args: dict, ctx: dict) -> dict:
+    """Move a bank that signs in through the shared realm to its own (ADR 0009). Each active
+    member gets a new login in the bank's realm and an email to set a password and second
+    factor; their old login is disabled once this commits. Four-eyes. For test users only
+    before go-live: people must set their password again."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    inst = conn.execute(text("""
+        SELECT id, name, keycloak_realm FROM institution.institution
+         WHERE id = CAST(:iid AS uuid) FOR UPDATE
+    """), {"iid": iid}).fetchone()
+    if inst is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    if inst.keycloak_realm:
+        raise ChannelError(409, "already_moved", f"This bank already signs in through {inst.keycloak_realm}.")
+    slug = _portal_slug(conn, args.get("portal_slug") or suggest_slug(inst.name))
+    realm = _create_realm(slug, inst.name, iid)
+    members = conn.execute(text("""
+        SELECT id::text AS id, email, full_name, auth_user_id::text AS old_uid, is_primary_admin
+          FROM institution.member
+         WHERE institution_id = CAST(:iid AS uuid) AND active AND auth_user_id IS NOT NULL
+         ORDER BY is_primary_admin DESC, created_at
+    """), {"iid": iid}).fetchall()
+    moved: list[dict[str, Any]] = []
+    try:
+        bank_dir = directory(realm)
+        for m in members:
+            new_uid, _ = bank_dir.create_user(m.email, m.full_name or m.email)
+            conn.execute(text("""
+                UPDATE institution.member SET auth_user_id = CAST(:uid AS uuid), activated_at = NULL,
+                       updated_at = now()
+                 WHERE id = CAST(:mid AS uuid)
+            """), {"uid": new_uid, "mid": m.id})
+            moved.append({"email": m.email, "name": m.full_name, "login_id": new_uid,
+                          "old_login_id": m.old_uid, "primary": m.is_primary_admin})
+        conn.execute(text("""
+            UPDATE institution.institution SET portal_slug = :s, keycloak_realm = :r, updated_at = now()
+             WHERE id = CAST(:iid AS uuid)
+        """), {"s": slug, "r": realm, "iid": iid})
+    except IdentityError as e:
+        realm_admin().delete(realm)
+        raise ChannelError(e.status if e.status < 500 else 503, e.code, e.detail) from None
+    except Exception:
+        realm_admin().delete(realm)
+        raise
+    _audit(conn, ctx["checker"], "institution.moved_to_own_realm", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "portal_slug": slug,
+            "keycloak_realm": realm, "members": [m["email"] for m in moved]})
+    return {"institution_id": iid, "institution_name": inst.name, "portal_slug": slug,
+            "keycloak_realm": realm, "admins": moved}
 
 
 def _provision_admins(args: dict, req: dict) -> list[dict]:
@@ -1374,6 +1458,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.provision": _c_institution_provision,
     "institution.invite_admin": _c_institution_invite_admin,
     "institution.resend_invite": _c_institution_resend_invite,
+    "institution.move_to_own_realm": _c_institution_move_to_own_realm,
     "api_channel.pause": _c_api_channel("paused"),
     "api_channel.resume": _c_api_channel("enabled"),
 }
@@ -1381,7 +1466,8 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
 
 # Commands that create bank-admin logins: in Keycloak mode their set-password emails go out
 # after the command has committed, once (a replay of the same command_id sends nothing).
-_INVITING_OPS = frozenset({"institution.provision", "institution.invite_admin"})
+_INVITING_OPS = frozenset({"institution.provision", "institution.invite_admin",
+                           "institution.move_to_own_realm"})
 
 
 def _send_invites(payload: dict) -> None:
@@ -1394,13 +1480,23 @@ def _send_invites(payload: dict) -> None:
     invites = []
     for a in logins:
         try:
-            directory().send_setup_email(str(a["login_id"]), new_user=True)
+            iid = data.get("institution_id")
+            bank_dir = directory_for(str(iid)) if iid else directory()
+            bank_dir.send_setup_email(str(a["login_id"]), new_user=True)
             invites.append({"email": a["email"], "email_sent": True})
         except IdentityError as e:
             log.warning("invite_email_failed", email=a["email"], code=e.code)
             invites.append({"email": a["email"], "email_sent": False, "error": e.code})
     data["identity"] = "keycloak"
     data["invites"] = invites
+    # institution.move_to_own_realm: the old logins in the shared realm stop working.
+    for a in logins:
+        if a.get("old_login_id"):
+            try:
+                directory().set_enabled(str(a["old_login_id"]), False)
+                directory().logout(str(a["old_login_id"]))
+            except IdentityError as e:
+                log.warning("old_login_not_disabled", email=a.get("email"), code=e.code)
 
 
 def _run_command(raw: bytes, body: dict, actor: str) -> tuple[int, dict]:
