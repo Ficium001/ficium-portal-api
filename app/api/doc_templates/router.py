@@ -28,6 +28,7 @@ from fastapi.responses import Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ...core import four_eyes
 from ...core.db import service_session
 from ...core.roles import INSTITUTION_ADMIN_ROLES
 from ...core.storage import storage_download as _storage_download
@@ -427,8 +428,13 @@ async def decide_version(
             raise HTTPException(status_code=404, detail="Version not found.")
         if version["status"] not in ("draft", "pending_approval"):
             raise HTTPException(status_code=409, detail=f"Version is already {version['status']}.")
-        if str(version["created_by"]) == checker_id:
+        alone = str(version["created_by"]) == checker_id
+        if alone and not four_eyes.allow_self_approval(institution_id, "doc_template.publish"):
             raise HTTPException(status_code=403, detail="Maker and checker must be different members.")
+        if alone and body.action == "approve":
+            four_eyes.record_single_control(institution_id, "doc_template.publish",
+                                            "doc_template_version", str(version_id),
+                                            claims.get("sub"), claims.get("user_role"))
 
         if body.action == "approve":
             row = _one_required(conn.execute(

@@ -34,7 +34,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Qu
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..core import doa
+from ..core import doa, four_eyes
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.credit_decision import (
     CreditDecisionInput,
@@ -384,10 +384,16 @@ async def approve_stage(
         if stage["status"] != "awaiting_approval":
             raise HTTPException(status_code=409,
                 detail=f"Stage is '{stage['status']}', not awaiting approval.")
-        # Basic 4-eyes: approver must differ from submitter
-        if stage["submitted_by"] and stage["submitted_by"] == member_id:
+        # Four-eyes: the approver differs from the submitter, unless the bank switched
+        # "Approve a deal stage" off in Setup › Controls (db/109).
+        alone = bool(stage["submitted_by"]) and str(stage["submitted_by"]) == str(member_id)
+        if alone and not four_eyes.allow_self_approval(institution_id, "deal.stage_approve"):
             raise HTTPException(status_code=403,
                 detail="Maker and checker must be different users.")
+        if alone:
+            four_eyes.record_single_control(institution_id, "deal.stage_approve",
+                                            "pipeline_stage", stage_id, member_id,
+                                            claims.get("user_role"), {"pipeline_id": pipeline_id})
 
         conn.execute(text("""
             UPDATE marketplace.pipeline_stage_instance

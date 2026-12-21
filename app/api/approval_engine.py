@@ -27,7 +27,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import Row, text
 from sqlalchemy.orm import Session
 
-from ..core import doa
+from ..core import doa, four_eyes
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims as get_claims
@@ -389,11 +389,17 @@ async def activate_template(
         conn.commit()
         return {"status": "pending_activation"}
     if tpl.status == "pending_activation":
-        if str(tpl.created_by) == str(claims["sub"]):
+        alone = str(tpl.created_by) == str(claims["sub"])
+        if alone and not four_eyes.allow_self_approval(
+                str(claims.get("institution_id")), "approval.template_activate"):
             raise HTTPException(
                 status_code=409,
                 detail="Activation requires a different admin (dual control).",
             )
+        if alone:
+            four_eyes.record_single_control(str(claims.get("institution_id")),
+                                            "approval.template_activate", "approval_template",
+                                            template_id, claims["sub"], claims.get("user_role"))
         conn.execute(text("""
             UPDATE institution.approval_template
             SET status = 'active', approved_by = :uid WHERE id = :tid
