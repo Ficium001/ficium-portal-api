@@ -1,0 +1,1 @@
+-- Rollback for 110: nothing to undo safely (restoring anon EXECUTE would reopen the leak).
