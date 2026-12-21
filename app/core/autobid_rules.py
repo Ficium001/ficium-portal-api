@@ -26,7 +26,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TypeGuard
 
@@ -210,10 +212,39 @@ def rule_products(node: dict[str, Any]) -> set[str]:
     return {str(x) for x in v} if isinstance(v, list) else {str(v)}
 
 
-def action_rates_pct(action: dict[str, Any]) -> list[float]:
-    """Every rate the action can bid at, in % a year (base and per tier)."""
-    tiers = action.get("rate_by_tier") or {}
-    return [float(action["rate_pct"]), *(float(v) for v in tiers.values())]
+def action_values_pct(action: dict[str, Any]) -> list[float]:
+    """Every rate value the action holds, as written: % a year, or the margin in
+    percentage points when the action prices from a reference rate."""
+    out: list[float] = []
+    if action.get("rate_pct") is not None:
+        out.append(float(action["rate_pct"]))
+    out += [float(v) for v in (action.get("rate_by_tier") or {}).values()]
+    grid = action.get("grid")
+    if grid:
+        for rows in grid["rates"].values():
+            out += [float(v) for row in rows for v in row if v is not None]
+    return out
+
+
+def action_rates_pct(
+    action: dict[str, Any], reference_rates: Mapping[str, float] | None = None
+) -> list[float]:
+    """Every rate the action can bid at today, in % a year. For a reference-priced
+    action that is reference + each margin, so it needs the bank's current rates;
+    an unknown reference gives an empty list (nothing can be priced)."""
+    values = action_values_pct(action)
+    ref = action.get("reference")
+    if not ref:
+        return values
+    base = (reference_rates or {}).get(ref["code"])
+    if base is None:
+        return []
+    return [round(base + v, 4) for v in values]
+
+
+def action_reference_code(action: dict[str, Any]) -> str | None:
+    ref = action.get("reference")
+    return str(ref["code"]) if ref else None
 
 
 def _mentions(node: dict[str, Any], field: str) -> bool:
@@ -229,8 +260,21 @@ def _mentions(node: dict[str, Any], field: str) -> bool:
 # ---------------------------------------------------------------------------
 # Action: the bid a matching rule makes
 #   {
-#     "rate_pct": 11.9,                       # base rate, % a year
+#     "rate_pct": 11.9,                       # base rate, % a year (optional with a grid)
 #     "rate_by_tier": {"A": 9.9, "B": 11.9},  # optional; overrides rate_pct per tier
+#     "grid": {                               # optional rate card; replaces both above
+#       "amount_bands": [0, 500000, 2000000], # lower bounds of each amount band, MUR
+#       "term_bands":   [0, 60, 120],         # lower bounds of each term band, months
+#       "rates": {"A": [[9.5, 9.9, 10.4],     # tier -> one row per amount band,
+#                       [9.2, 9.6, 10.1],     #   one value per term band;
+#                       [8.9, 9.3, null]],    #   null = don't bid in that cell
+#                 "B": [...]}                 # a tier not listed = don't bid;
+#                                             #   {"ANY": [...]} alone ignores the tier
+#     },
+#     "reference": {"code": "KEY_RATE"},      # optional: every value above is then a
+#                                             #   MARGIN (percentage points, may be
+#                                             #   negative) over the bank's current
+#                                             #   reference rate (db/108)
 #     "rate_type": "fixed" | "variable",
 #     "amount": {"mode": "requested" | "fixed" | "pct_of_requested", "value": n},
 #     "term":   {"mode": "requested" | "fixed", "value": n},
@@ -242,6 +286,8 @@ def _mentions(node: dict[str, Any], field: str) -> bool:
 _ACTION_KEYS = {
     "rate_pct",
     "rate_by_tier",
+    "grid",
+    "reference",
     "rate_type",
     "amount",
     "term",
@@ -254,23 +300,101 @@ def _rate_ok(v: Any) -> bool:
     return _is_num(v) and 0 < v <= 100
 
 
+def _margin_ok(v: Any) -> bool:
+    return _is_num(v) and -50 <= v <= 50
+
+
+REFERENCE_CODE = re.compile(r"[A-Z][A-Z0-9_]{1,23}")
+MAX_BANDS = 8
+# A grid keyed by ANY prices on amount and term only (deposits, investments): the
+# request's risk tier is not used, and a request without one can still be priced.
+ANY_TIER = "ANY"
+
+
+def _bands(v: Any, name: str, top: float) -> None:
+    if (not isinstance(v, list) or not 1 <= len(v) <= MAX_BANDS
+            or not all(_is_num(x) for x in v)):
+        raise RuleValidationError(f"grid.{name} must be 1 to {MAX_BANDS} numbers")
+    if v[0] != 0:
+        raise RuleValidationError(f"grid.{name} must start at 0, so every request falls in a band")
+    if any(b <= a for a, b in zip(v, v[1:], strict=False)) or v[-1] > top:
+        raise RuleValidationError(f"grid.{name} must rise strictly and stay at most {top:,.0f}")
+
+
+def _validate_grid(grid: Any, ok: Any, what: str) -> None:
+    if not isinstance(grid, dict) or set(grid) != {"amount_bands", "term_bands", "rates"}:
+        raise RuleValidationError("grid needs exactly amount_bands, term_bands and rates")
+    _bands(grid["amount_bands"], "amount_bands", 1e12)
+    _bands(grid["term_bands"], "term_bands", 480)
+    rates = grid["rates"]
+    if not isinstance(rates, dict) or not rates:
+        raise RuleValidationError("grid.rates must have at least one row set")
+    if ANY_TIER in rates:
+        if len(rates) != 1:
+            raise RuleValidationError(f"grid.rates uses either {ANY_TIER} or risk tiers, not both")
+    elif set(rates) - set(RISK_TIERS):
+        raise RuleValidationError(
+            f"grid.rates keys must be risk tiers {', '.join(RISK_TIERS)} (or {ANY_TIER} alone)")
+    n_a, n_t = len(grid["amount_bands"]), len(grid["term_bands"])
+    priced = 0
+    for tier, rows in rates.items():
+        if (not isinstance(rows, list) or len(rows) != n_a
+                or not all(isinstance(r, list) and len(r) == n_t for r in rows)):
+            raise RuleValidationError(
+                f"grid.rates.{tier} must have {n_a} row(s) of {n_t} value(s), one per band")
+        for row in rows:
+            for v in row:
+                if v is None:
+                    continue
+                if not ok(v):
+                    raise RuleValidationError(f"every grid value must be {what}, or empty")
+                priced += 1
+    if priced == 0:
+        raise RuleValidationError("the grid has no rate in any cell, so it would never bid")
+
+
+def band_index(bands: list[float], value: float) -> int:
+    """Index of the band whose lower bound is the highest one <= value."""
+    i = 0
+    for n, lower in enumerate(bands):
+        if value >= lower:
+            i = n
+    return i
+
+
 def validate_action(action: Any) -> None:
     if not isinstance(action, dict):
         raise RuleValidationError("action must be an object")
     extra = set(action) - _ACTION_KEYS
     if extra:
         raise RuleValidationError(f"action has unexpected keys: {sorted(extra)}")
-    for k in ("rate_pct", "rate_type", "amount", "term", "rate_valid_days"):
+    grid = action.get("grid")
+    required = ("rate_type", "amount", "term", "rate_valid_days")
+    for k in required if grid is not None else ("rate_pct", *required):
         if k not in action:
             raise RuleValidationError(f"action needs {k}")
-    if not _rate_ok(action["rate_pct"]):
-        raise RuleValidationError("rate_pct must be a number above 0 and at most 100")
+    ref = action.get("reference")
+    if ref is not None:
+        if (not isinstance(ref, dict) or set(ref) != {"code"}
+                or not isinstance(ref["code"], str) or not REFERENCE_CODE.fullmatch(ref["code"])):
+            raise RuleValidationError(
+                "reference must be {\"code\": ...}: capitals, digits and _, 2 to 24 characters")
+    ok = _margin_ok if ref is not None else _rate_ok
+    what = ("a margin from -50 to +50 percentage points" if ref is not None
+            else "a number above 0 and at most 100")
+    if grid is not None:
+        if action.get("rate_by_tier") is not None:
+            raise RuleValidationError("use either a rate grid or rate_by_tier, not both")
+        _validate_grid(grid, ok, what)
+    if action.get("rate_pct") is not None or grid is None:
+        if not ok(action.get("rate_pct")):
+            raise RuleValidationError(f"rate_pct must be {what}")
     tiers = action.get("rate_by_tier")
     if tiers is not None:
         if not isinstance(tiers, dict) or not tiers or set(tiers) - set(RISK_TIERS):
             raise RuleValidationError(f"rate_by_tier keys must be {', '.join(RISK_TIERS)}")
-        if not all(_rate_ok(v) for v in tiers.values()):
-            raise RuleValidationError("every rate_by_tier rate must be above 0 and at most 100")
+        if not all(ok(v) for v in tiers.values()):
+            raise RuleValidationError(f"every rate_by_tier value must be {what}")
     if action["rate_type"] not in ("fixed", "variable"):
         raise RuleValidationError("rate_type must be fixed or variable")
 
@@ -423,15 +547,19 @@ class PricedBid:
     conditions: str | None
 
 
-def price(action: dict[str, Any], facts: dict[str, Any]) -> PricedBid | None:
-    """The bid this action makes for these facts, or None when it cannot be priced
-    (e.g. 'requested' term on a request with no term)."""
-    rate = float(action["rate_pct"])
-    tier = facts.get("risk_tier")
-    tiers = action.get("rate_by_tier") or {}
-    if tier in tiers:
-        rate = float(tiers[tier])
+@dataclass(frozen=True)
+class Pricing:
+    """What pricing decided, and why. bid is None when no bid is made:
+    declined=True means the rule's own grid says "don't bid" here (a choice the
+    bank made); declined=False means the rule could not price the request."""
 
+    bid: PricedBid | None
+    reason: str | None = None
+    declined: bool = False
+    trace: dict[str, Any] = field(default_factory=dict)
+
+
+def _offer(action: dict[str, Any], facts: dict[str, Any]) -> tuple[float, int] | str:
     raw_req = facts.get("amount")
     requested: float | None = float(raw_req) if _is_num(raw_req) else None
     a = action["amount"]
@@ -439,7 +567,7 @@ def price(action: dict[str, Any], facts: dict[str, Any]) -> PricedBid | None:
         amount = float(a["value"])
     else:
         if requested is None or requested <= 0:
-            return None
+            return "the request has no amount"
         amount = requested * (
             float(a["value"]) / 100 if a["mode"] == "pct_of_requested" else 1.0
         )
@@ -447,24 +575,89 @@ def price(action: dict[str, Any], facts: dict[str, Any]) -> PricedBid | None:
         amount = min(amount, requested)  # never offer more than was asked
     amount = round(amount, 2)
     if amount <= 0:
-        return None
-
+        return "the amount works out at zero"
     t = action["term"]
     if t["mode"] == "fixed":
-        term = int(t["value"])
+        return amount, int(t["value"])
+    req_term = facts.get("term_months")
+    if not isinstance(req_term, int) or isinstance(req_term, bool) or req_term < 1:
+        return "the request has no term"
+    return amount, req_term
+
+
+def _fmt_band(bands: list[float], i: int, unit: str) -> str:
+    lo = bands[i]
+    if i + 1 < len(bands):
+        return f"{lo:,.0f}-{bands[i + 1]:,.0f} {unit}".strip()
+    return f"{lo:,.0f}+ {unit}".strip()
+
+
+def price_explained(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    reference_rates: Mapping[str, float] | None = None,
+) -> Pricing:
+    """The bid this action makes for these facts, with the reason for the rate."""
+    offer = _offer(action, facts)
+    if isinstance(offer, str):
+        return Pricing(None, offer)
+    amount, term = offer
+    tier = facts.get("risk_tier")
+    trace: dict[str, Any] = {}
+
+    grid = action.get("grid")
+    if grid:
+        row_key = ANY_TIER if ANY_TIER in grid["rates"] else tier
+        if row_key not in grid["rates"]:
+            why = ("the request has no risk tier" if tier is None
+                   else f"the grid has no row for tier {tier}")
+            return Pricing(None, why, declined=tier is not None)
+        ai = band_index(grid["amount_bands"], amount)
+        ti = band_index(grid["term_bands"], term)
+        trace = {
+            "source": "grid", "tier": row_key,
+            "amount_band": _fmt_band(grid["amount_bands"], ai, "MUR"),
+            "term_band": _fmt_band(grid["term_bands"], ti, "months"),
+        }
+        cell = grid["rates"][row_key][ai][ti]
+        if cell is None:
+            return Pricing(None, "the grid says don't bid for this tier, amount and term",
+                           declined=True, trace=trace)
+        value = float(cell)
     else:
-        req_term = facts.get("term_months")
-        if not isinstance(req_term, int) or isinstance(req_term, bool) or req_term < 1:
-            return None
-        term = req_term
-    return PricedBid(
-        rate,
-        action["rate_type"],
-        amount,
-        term,
-        int(action["rate_valid_days"]),
-        action.get("conditions"),
+        tiers = action.get("rate_by_tier") or {}
+        if tier in tiers:
+            value, trace = float(tiers[tier]), {"source": "tier", "tier": tier}
+        else:
+            value, trace = float(action["rate_pct"]), {"source": "base"}
+
+    rate = value
+    ref = action.get("reference")
+    if ref:
+        base = (reference_rates or {}).get(ref["code"])
+        if base is None:
+            return Pricing(None, f"reference rate {ref['code']} is not set", trace=trace)
+        rate = round(base + value, 4)
+        trace = {**trace, "reference_code": ref["code"], "reference_rate_pct": base,
+                 "margin_pct": value}
+        if not 0 < rate <= 100:
+            return Pricing(None, f"{ref['code']} {base} + margin {value} gives {rate} %",
+                           trace=trace)
+    trace["rate_pct"] = rate
+    return Pricing(
+        PricedBid(rate, action["rate_type"], amount, term,
+                  int(action["rate_valid_days"]), action.get("conditions")),
+        trace=trace,
     )
+
+
+def price(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    reference_rates: Mapping[str, float] | None = None,
+) -> PricedBid | None:
+    """The bid this action makes for these facts, or None when it makes none."""
+    return price_explained(action, facts, reference_rates).bid
 
 
 # ---------------------------------------------------------------------------
@@ -500,4 +693,6 @@ def vocabulary() -> dict[str, Any]:
         ],
         "products": list(PRODUCT_TYPES),
         "risk_tiers": list(RISK_TIERS),
+        "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
+        "margin_pct": {"min": -50, "max": 50},
     }

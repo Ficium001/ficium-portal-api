@@ -45,19 +45,22 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core import autobid_decision
+from ..core.autobid_engine import reference_rates
 from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
     RuleValidationError,
     action_rates_pct,
+    action_reference_code,
     matches,
-    price,
+    price_explained,
     rule_products,
     validate_action,
     validate_guardrails,
     validate_predicate,
     vocabulary,
 )
+from ..core.autobid_templates import TemplateError, starter_rule
 from ..core.db import service_session
 from ..core.entitlements import require_module
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
@@ -159,10 +162,20 @@ def _check_product_limits(institution_id: str, predicate: dict[str, Any],
                           action: dict[str, Any]) -> None:
     """A rule can't bid outside the bank's own product limits (Products page). Checked
     when it is saved; the bid guard (db/103) refuses it again when a bid is placed."""
-    rates = [r / 100 for r in action_rates_pct(action)]
     amount = float(action["amount"]["value"]) if action["amount"]["mode"] == "fixed" else None
     term = int(action["term"]["value"]) if action["term"]["mode"] == "fixed" else None
     with service_session() as svc:
+        code = action_reference_code(action)
+        refs = reference_rates(svc, institution_id) if code else {}
+        if code and code not in refs:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Reference rate {code} isn't set. Add it in Setup › Products first.",
+            )
+        # For a reference-priced rule this checks today's rates; a later move in the
+        # reference is caught when a bid is placed (db/103) and when the reference
+        # change is asked for (app/api/reference_rates.py lists the rules it pushes out).
+        rates = [r / 100 for r in action_rates_pct(action, refs)]
         for product in sorted(rule_products(predicate)):
             pid = svc.execute(text("SELECT catalog.product_id_for_app_type(:t)"),
                               {"t": product}).scalar()
@@ -534,7 +547,7 @@ def preview_rule(
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
     """How this rule would have bid on the requests this bank saw recently. Nothing is placed."""
-    _member(conn, claims)
+    m = _member(conn, claims)
     try:
         validate_predicate(body.predicate)
         validate_action(body.action)
@@ -553,16 +566,22 @@ def preview_rule(
         .mappings()
         .all()
     )
+    with service_session() as svc:
+        refs = reference_rates(svc, m.institution_id)
     sample: list[dict[str, Any]] = []
-    matched, total_amount = 0, 0.0
+    matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
         facts = build_facts(dict(r))
         if not matches(body.predicate, facts):
             continue
         matched += 1
-        bid = price(body.action, facts)
+        pricing = price_explained(body.action, facts, refs)
+        bid = pricing.bid
         if bid:
+            priced_n += 1
             total_amount += bid.amount
+        elif pricing.declined:
+            declined_n += 1
         if len(sample) < 20:
             sample.append(
                 {
@@ -572,15 +591,53 @@ def preview_rule(
                     "term_months": facts.get("term_months"),
                     "risk_tier": facts.get("risk_tier"),
                     "bid": bid.__dict__ if bid else None,
+                    "pricing": pricing.trace or None,
+                    "reason": pricing.reason,
                 }
             )
     return {
         "days": body.days,
         "requests_checked": len(rows),
-        "would_bid": matched,
+        "matched": matched,
+        "would_bid": priced_n,
+        "declined_by_grid": declined_n,
         "total_amount": round(total_amount, 2),
         "sample": sample,
     }
+
+
+@router.get("/rules/template")
+def rule_template(
+    product: str = Query(..., max_length=40),
+    conn: Session = Depends(tenant_conn),
+    claims: dict[str, Any] = Depends(current_claims),
+) -> dict[str, Any]:
+    """A starter rule for one product, a rate grid built from the bank's own product
+    limits. Not saved: the portal opens it as a draft to edit, submit and approve."""
+    m = _member(conn, claims)
+    if product not in PRODUCT_TYPES:
+        raise HTTPException(status_code=422, detail="Unknown product.")
+    with service_session() as svc:
+        row = (
+            svc.execute(
+                text("""
+            SELECT pc.enabled, pc.min_rate, pc.max_rate, pc.min_amount, pc.max_amount,
+                   pc.min_term_months, pc.max_term_months
+              FROM institution.product_config pc
+             WHERE pc.institution_id = CAST(:iid AS uuid)
+               AND pc.product_id = catalog.product_id_for_app_type(:t)
+        """),
+                {"iid": m.institution_id, "t": product},
+            )
+            .mappings()
+            .first()
+        )
+    if row is None or not row["enabled"]:
+        raise HTTPException(status_code=409, detail="Your bank isn't licensed for this product.")
+    try:
+        return starter_rule(product, dict(row))
+    except TemplateError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
 
 @router.get("/rules")

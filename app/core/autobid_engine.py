@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from . import autobid_decision
 from .autobid_facts import load_request, request_object
-from .autobid_rules import CandidateRule, PricedBid, price, select_winning_rule
+from .autobid_rules import CandidateRule, PricedBid, price_explained, select_winning_rule
 from .bidding import BidInput, BidPlacementError, place_bid
 from .config import settings
 from .db import service_session
@@ -77,6 +77,20 @@ _ELIGIBLE_SQL = """
                         WHERE k.institution_id = c.institution_id
                           AND k.request_id = CAST(:rid AS uuid))
 """
+
+# The bank's current reference rates (db/108), read once per evaluation so every
+# rule in it prices off the same values. Inactive rates are left out: a rule on one
+# then cannot price, and says so.
+_REFERENCE_SQL = """
+    SELECT code, rate_pct FROM institution.reference_rate
+     WHERE institution_id = CAST(:iid AS uuid) AND is_active
+"""
+
+
+def reference_rates(conn: Session, institution_id: str) -> dict[str, float]:
+    rows = conn.execute(text(_REFERENCE_SQL), {"iid": institution_id}).all()
+    return {str(r[0]): float(r[1]) for r in rows}
+
 
 _RULES_SQL = """
     SELECT r.id AS rule_id, r.name, r.priority, v.id AS rule_version_id, v.version_no,
@@ -296,6 +310,7 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
         rules = active_rules(
             [dict(r) for r in conn.execute(text(_RULES_SQL), {"iid": iid}).mappings().all()], now
         )
+        refs = reference_rates(conn, iid) if rules else {}
 
     rule: dict[str, Any] | None = None
     priced: PricedBid | None = None
@@ -308,10 +323,18 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
             "rule_version_id": str(rule["rule_version_id"]),
         }
         g = rule["guardrails"]
-        priced = price(rule["action"], facts)
+        pricing = price_explained(rule["action"], facts, refs)
+        if pricing.trace:
+            base["pricing"] = pricing.trace
+        priced = pricing.bid
         if priced is None:
+            if pricing.declined:
+                return Outcome(
+                    iid, "declined_by_rule", **ids, detail={**base, "reason": pricing.reason}
+                )
             return Outcome(
-                iid, "error", **ids, detail={**base, "reason": "rule cannot price this request"}
+                iid, "error", **ids,
+                detail={**base, "reason": f"rule cannot price this request: {pricing.reason}"},
             )
         with service_session() as conn:
             n, amt = _rule_usage_today(conn, iid, ids["rule_id"])

@@ -194,6 +194,10 @@ class TestAuthBoundary:
         ("GET", "/approvals/pending"),
         ("GET", "/products"),
         ("GET", "/webhooks"),
+        ("GET", "/institution/reference-rates"),
+        ("GET", "/institution/reference-rates/PLR/history"),
+        ("PUT", "/institution/reference-rates/PLR"),
+        ("GET", "/v1/autobid/rules/template?product=personal_loan"),
     ]
 
     def _req(self, client, method, path, headers):

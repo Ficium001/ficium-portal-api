@@ -45,6 +45,7 @@ from .api.pipeline import router as pipeline_router
 from .api.pipeline_templates import router as pipeline_templates_router
 from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
+from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
@@ -205,6 +206,7 @@ app.include_router(booking_router)        # deal booking hand-off (inst:booking)
 app.include_router(pipeline_router)
 app.include_router(notifications_router)
 app.include_router(product_limits_router)
+app.include_router(reference_rates_router)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management
 app.include_router(webhooks_router)     # webhook CRUD + delivery log

@@ -302,3 +302,89 @@ def test_pre_approved_auto_bid_sends_rate_as_fraction(monkeypatch: pytest.Monkey
     o = eng._act(cfg, "req-1", priced, {"name": "r"}, {}, {})
     assert o.outcome == "bid_placed"
     assert sent == {"rate": pytest.approx(0.119), "via": "autobid"}
+
+
+# ── rate grids and reference rates in the engine (db/108) ──────────────────
+
+
+def _decide_with(monkeypatch: pytest.MonkeyPatch, action: dict[str, Any],
+                 refs: dict[str, float]) -> Any:
+    from contextlib import contextmanager
+
+    from app.core import autobid_engine as eng
+
+    rule = {"rule_id": "r1", "name": "grid", "priority": 1, "rule_version_id": "v1",
+            "version_no": 1, "approved_at": datetime(2026, 12, 1, tzinfo=UTC),
+            "submitted_by": None,
+            "predicate": {"field": "product", "op": "eq", "value": "personal_loan"},
+            "action": action,
+            "guardrails": {"max_bids_per_day": 10, "max_amount_per_day": 1e9}}
+
+    @contextmanager
+    def fake_session() -> Any:
+        class _Res:
+            def mappings(self) -> Any:
+                return self
+
+            def all(self) -> list[dict[str, Any]]:
+                return [rule]
+
+        class _Conn:
+            def execute(self, *a: Any, **k: Any) -> Any:
+                return _Res()
+
+        yield _Conn()
+
+    acted: dict[str, Any] = {}
+
+    def fake_act(cfg: Any, rid: Any, priced: Any, rule: Any, ids: Any, detail: Any) -> Any:
+        acted["priced"], acted["detail"] = priced, detail
+        return eng.Outcome(str(cfg["institution_id"]), "bid_placed", detail=detail)
+
+    monkeypatch.setattr(eng, "service_session", fake_session)
+    monkeypatch.setattr(eng, "_can_bid", lambda conn, iid: (True, []))
+    monkeypatch.setattr(eng, "reference_rates", lambda conn, iid: refs)
+    monkeypatch.setattr(eng, "_rule_usage_today", lambda conn, iid, rid: (0, 0.0))
+    monkeypatch.setattr(eng, "_act", fake_act)
+    cfg = {"institution_id": "inst-1", "decision_mode": "rules", "approval_mode": "pre_approved",
+           "version": 1}
+    req = {**ROW, "metadata": {**ROW["metadata"], "risk_tier": "B"}}
+    return eng.decide_for_bank(cfg, req, datetime(2026, 12, 2, tzinfo=UTC)), acted
+
+
+GRID = {
+    "grid": {"amount_bands": [0, 1_000_000], "term_bands": [0, 48],
+             "rates": {"B": [[1.5, None], [1.0, 1.25]]}},
+    "reference": {"code": "PLR"},
+    "rate_type": "fixed", "amount": {"mode": "requested"}, "term": {"mode": "requested"},
+    "rate_valid_days": 14,
+}
+
+
+def test_engine_logs_grid_decline_as_its_own_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 500k over 60 months, tier B -> band (0, 48+) -> empty cell
+    o, acted = _decide_with(monkeypatch, GRID, {"PLR": 7.0})
+    assert o.outcome == "declined_by_rule" and not acted
+    assert o.detail["pricing"]["term_band"] == "48+ months"
+
+
+def test_engine_prices_reference_plus_margin_and_records_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    g = json.loads(json.dumps(GRID))
+    g["grid"]["rates"]["B"][0][1] = 2.0
+    o, acted = _decide_with(monkeypatch, g, {"PLR": 7.0})
+    assert o.outcome == "bid_placed"
+    assert acted["priced"].rate_pct == 9.0
+    why = acted["detail"]["pricing"]
+    assert why["reference_code"] == "PLR" and why["margin_pct"] == 2.0 and why["rate_pct"] == 9.0
+
+
+def test_engine_without_reference_rate_is_an_error_not_a_bid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    g = json.loads(json.dumps(GRID))
+    g["grid"]["rates"]["B"][0][1] = 2.0
+    o, acted = _decide_with(monkeypatch, g, {})
+    assert o.outcome == "error" and not acted
+    assert "PLR" in o.detail["reason"]
