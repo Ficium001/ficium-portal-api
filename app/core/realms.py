@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import structlog
 
 from .config import settings
 from .identity import IdentityError
@@ -38,6 +39,8 @@ RESERVED_SLUGS = frozenset({
     "www", "api", "app", "admin", "portal", "auth", "identity", "login", "mail", "status",
     "docs", "uat", "prod", "staging", "test", "demo", "ficium", "staff", "master", "support",
 })
+
+log = structlog.get_logger(__name__)
 
 _TEMPLATE = Path(__file__).parent / "keycloak" / "bank_realm.json"
 _TIMEOUT = httpx.Timeout(15.0, connect=5.0)
@@ -300,19 +303,10 @@ class RealmAdmin:
         except httpx.HTTPError as e:
             raise IdentityError(503, "identity_unavailable", "Keycloak is unreachable.") from e
 
-    def exists(self, realm: str) -> bool:
-        r = self._call("GET", f"/{realm}")
-        if r.status_code == 404:
-            return False
-        if r.status_code in (401, 403):
-            # Exists but not ours (created by someone else), or ours: either way it is taken.
-            return True
-        if r.status_code != 200:
-            raise IdentityError(502, "identity_error", f"Keycloak answered {r.status_code}.")
-        return True
-
     def owner(self, realm: str) -> str | None:
-        """The institution a realm was created for (its ficium.institution_id attribute)."""
+        """The institution a realm was created for (its ficium.institution_id attribute), or
+        None if the realm cannot be read. A realm this client created is always readable (its
+        creator is given the realm's admin roles), so an unreadable realm is someone else's."""
         r = self._call("GET", f"/{realm}")
         if r.status_code != 200:
             return None
@@ -322,19 +316,26 @@ class RealmAdmin:
                           policy: SecurityPolicy | None = None) -> str:
         """Create `bank-<slug>` and give its provisioner its roles. Idempotent for the same
         institution; 409 if the address belongs to another. On a failure after the realm was
-        created, the realm is deleted so nothing half-made is left."""
+        created, the realm is deleted so nothing half-made is left.
+
+        Creates first and asks only on a conflict: this client holds create-realm alone, and
+        Keycloak refuses (403) to say whether a realm it cannot see exists, so asking first
+        turned every new address into "already used" (21 Dec 2026, ABSA)."""
         realm = realm_for_slug(slug)
-        if self.exists(realm):
+        r = self._call("POST", "", json=realm_representation(slug, display, institution_id, policy))
+        if r.status_code == 409:
             if self.owner(realm) == institution_id:
                 self._grant_provisioner_roles(realm)
                 return realm
             raise IdentityError(409, "realm_taken",
                                 f"The address '{slug}' is already used by another bank.")
-        r = self._call("POST", "", json=realm_representation(slug, display, institution_id, policy))
-        if r.status_code == 409:
-            raise IdentityError(409, "realm_taken",
-                                f"The address '{slug}' is already used by another bank.")
+        if r.status_code in (401, 403):
+            log.warning("realm_create_refused", realm=realm, status=r.status_code)
+            raise IdentityError(503, "identity_unauthorised",
+                                "Keycloak refused to create the bank's realm: the realm "
+                                "administrator needs the create-realm role.")
         if r.status_code != 201:
+            log.warning("realm_create_failed", realm=realm, status=r.status_code)
             raise IdentityError(502, "identity_error",
                                 f"Keycloak could not create the bank's realm ({r.status_code}).")
         try:

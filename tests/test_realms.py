@@ -124,7 +124,10 @@ def test_realm_representation_fills_the_template() -> None:
 # ── RealmAdmin against a fake Keycloak ────────────────────────────────────────
 
 class FakeKeycloak:
-    def __init__(self, *, existing: dict[str, str] | None = None, fail_roles: bool = False) -> None:
+    def __init__(self, *, existing: dict[str, str] | None = None, fail_roles: bool = False,
+                 hidden: bool = False, refuse_create: bool = False) -> None:
+        # hidden: like the real Keycloak, a realm this client did not create answers 403
+        self.hidden, self.refuse_create, self.created_here = hidden, refuse_create, set()
         self.realms: dict[str, dict] = {k: {"attributes": {"ficium.institution_id": v}}
                                         for k, v in (existing or {}).items()}
         self.fail_roles = fail_roles
@@ -138,15 +141,20 @@ class FakeKeycloak:
         tail = path.split("/admin/realms")[1].strip("/") if "/admin/realms" in path else ""
         parts = tail.split("/") if tail else []
         if m == "POST" and not parts:
+            if self.refuse_create:
+                return httpx.Response(403)
             body = json.loads(req.content)
             if body["realm"] in self.realms:
                 return httpx.Response(409)
             self.realms[body["realm"]] = body
+            self.created_here.add(body["realm"])
             return httpx.Response(201)
         realm = parts[0] if parts else ""
         if m == "DELETE" and len(parts) == 1:
             self.realms.pop(realm, None)
             return httpx.Response(204)
+        if self.hidden and realm not in self.created_here:
+            return httpx.Response(403)
         if realm not in self.realms:
             return httpx.Response(404)
         if m == "GET" and len(parts) == 1:
@@ -189,6 +197,26 @@ def test_an_address_owned_by_another_bank_is_refused() -> None:
     with pytest.raises(IdentityError) as e:
         _admin(fake).create_bank_realm("absa", "ABSA", "iid-1")
     assert e.value.code == "realm_taken"
+
+
+def test_a_new_address_is_created_when_keycloak_hides_unknown_realms() -> None:
+    # 21 Dec 2026: create-realm alone gets 403 for a realm it cannot see, which read as "taken".
+    fake = FakeKeycloak(hidden=True)
+    assert _admin(fake).create_bank_realm("absa", "ABSA", "iid-1") == "bank-absa"
+    assert "bank-absa" in fake.realms
+
+
+def test_a_hidden_existing_realm_is_another_banks() -> None:
+    fake = FakeKeycloak(existing={"bank-absa": "iid-1"}, hidden=True)
+    with pytest.raises(IdentityError) as e:
+        _admin(fake).create_bank_realm("absa", "ABSA", "iid-2")
+    assert e.value.code == "realm_taken"
+
+
+def test_no_create_right_is_a_config_error_not_taken() -> None:
+    with pytest.raises(IdentityError) as e:
+        _admin(FakeKeycloak(refuse_create=True)).create_bank_realm("absa", "ABSA", "iid-1")
+    assert e.value.code == "identity_unauthorised"
 
 
 def test_a_failed_setup_deletes_the_new_realm() -> None:
