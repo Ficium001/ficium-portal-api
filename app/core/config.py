@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     # Clock skew allowed on exp/iat/nbf. Keycloak and this service run on different hosts;
     # with zero leeway a token minted a few ms "in the future" is refused ("not yet valid (iat)").
     jwt_leeway_seconds: int = 5
+    # Keycloak's clock has run ahead of ours by more than the 5 s leeway (21 Dec 2026).
+    # 'Issued at' in the future proves nothing on its own (expiry is what limits a token),
+    # so it gets a wider bound; anything further ahead is still refused as nonsense.
+    jwt_max_future_iat_seconds: int = 120
 
     # Bank realm. Empty = no bank token is accepted (every request 401).
     # e.g. https://identity-uat.ficium.net/realms/ficium

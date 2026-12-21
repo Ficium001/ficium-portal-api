@@ -329,6 +329,27 @@ async def test_token_issued_seconds_in_the_future_is_accepted(keycloak_on: None)
     assert claims["sub"] == SUB
 
 
+async def test_token_issued_a_minute_in_the_future_is_accepted(keycloak_on: None) -> None:
+    # 21 Dec 2026: Keycloak ran ahead by more than the 5 s leeway; staff admin calls all 401'd.
+    now = int(time.time())
+    claims = await security.verify_token(kc_token(iat=now + 60, exp=now + 360))
+    assert claims["sub"] == SUB
+
+
+async def test_staff_token_issued_a_minute_ahead_is_accepted(
+    keycloak_on: None, staff_on: None,
+) -> None:
+    now = int(time.time())
+    claims = await security.verify_token(staff_token(iat=now + 60, exp=now + 360), staff=True)
+    assert claims["sub"]
+
+
+async def test_expiry_still_has_only_the_short_leeway(keycloak_on: None) -> None:
+    now = int(time.time())
+    with pytest.raises(security.TokenError):
+        await security.verify_token(kc_token(iat=now - 400, exp=now - 30))
+
+
 async def test_token_issued_well_in_the_future_is_refused(keycloak_on: None) -> None:
     now = int(time.time())
     with pytest.raises(security.TokenError):

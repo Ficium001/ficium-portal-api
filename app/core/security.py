@@ -177,11 +177,16 @@ async def verify_token(token: str, *, staff: bool = False,
             audience=audience,
             issuer=issuer,
             leeway=settings.jwt_leeway_seconds,
-            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+            options={"require": ["exp", "iat", "iss", "aud", "sub"], "verify_iat": False},
         )
     except PyJWTError as e:
         # Expired, bad signature, wrong issuer/audience — all untrusted.
         raise TokenError(str(e)) from e
+    # Issued-at is bounded by hand: Keycloak's clock can run ahead of ours by more than the
+    # expiry leeway, and a slightly-future iat carries no risk (exp still limits the token).
+    iat = claims.get("iat")
+    if not isinstance(iat, (int, float)) or iat > time.time() + settings.jwt_max_future_iat_seconds:
+        raise TokenError("The token is not yet valid (iat)")
     claims["idp"] = idp
     if not staff:
         # The realm the token came from; None = the legacy shared realm `ficium`.
