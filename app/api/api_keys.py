@@ -23,6 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..core import four_eyes
 from ..core.api_keys import generate_api_key
 from ..deps import current_claims, tenant_conn
 
@@ -183,7 +184,10 @@ def approve_key(
         raise HTTPException(status_code=404, detail="API key not found.")
     if row.mc_status != "pending_approval":
         raise HTTPException(status_code=409, detail=f"Key is already {row.mc_status}.")
-    if str(row.requested_by) == uid:
+    # Locked on for every bank (db/109 api_key.create); read through the switch so the
+    # register on Setup › Controls and this check can never disagree.
+    alone = str(row.requested_by) == uid
+    if alone and not four_eyes.allow_self_approval(iid, "api_key.create"):
         raise HTTPException(
             status_code=403,
             detail="Maker-checker: approver must be different from requester.",
@@ -201,6 +205,9 @@ def approve_key(
         {"kid": key_id, "uid": uid},
     )
     conn.commit()
+    if alone:
+        four_eyes.record_single_control(iid, "api_key.create", "api_key", key_id, uid,
+                                        claims.get("user_role"))
     return {"status": "approved", "key_id": key_id}
 
 

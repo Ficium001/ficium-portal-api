@@ -198,6 +198,8 @@ class TestAuthBoundary:
         ("GET", "/institution/reference-rates/PLR/history"),
         ("PUT", "/institution/reference-rates/PLR"),
         ("GET", "/v1/autobid/rules/template?product=personal_loan"),
+        ("POST", "/controls/four-eyes/enable-all"),
+        ("POST", "/controls/four-eyes/disable"),
     ]
 
     def _req(self, client, method, path, headers):

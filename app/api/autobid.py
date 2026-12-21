@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..core import autobid_decision
+from ..core import autobid_decision, four_eyes
 from ..core.autobid_engine import reference_rates
 from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
@@ -117,15 +117,20 @@ def _member(conn: Session, claims: dict[str, Any]) -> Member:
     return m
 
 
-def _approver(m: Member, maker_id: str | None) -> None:
+def _approver(m: Member, maker_id: str | None, control: str) -> bool:
+    """May this member decide? Returns True when they are deciding their own request,
+    which the bank allows only with that control switched off (Setup › Controls, db/109)."""
     if not m.may_approve:
         raise HTTPException(
             status_code=403, detail="Only an approver (checker) or an admin can approve."
         )
     if maker_id and str(maker_id) == m.id:
+        if four_eyes.allow_self_approval(m.institution_id, control):
+            return True
         raise HTTPException(
             status_code=403, detail="Four eyes: someone else must approve your own request."
         )
+    return False
 
 
 def _audit(
@@ -442,7 +447,7 @@ def approve_rule(
     v = _current_version(conn, rule["current_version_id"])
     if v is None or v["submitted_by"] is None:
         raise HTTPException(status_code=409, detail="Current version was never submitted.")
-    _approver(m, str(v["submitted_by"]))
+    alone = _approver(m, str(v["submitted_by"]), "autobid.rule_approve")
     conn.execute(
         text("""
         UPDATE autobid.rule_version SET approved_by = CAST(:mid AS uuid), approved_at = now()
@@ -459,6 +464,10 @@ def approve_rule(
         rule_id,
         {"version_no": v["version_no"], "maker": str(v["submitted_by"])},
     )
+    if alone:
+        four_eyes.record_single_control(m.institution_id, "autobid.rule_approve", "autobid_rule",
+                                        rule_id, m.claims.get("sub"), m.claims.get("user_role"),
+                                        {"version_no": v["version_no"]})
     return {"rule_id": rule_id, "status": "active"}
 
 
@@ -476,7 +485,7 @@ def reject_rule(
             status_code=409, detail=f"Rule is {rule['status']}, not pending approval."
         )
     v = _current_version(conn, rule["current_version_id"])
-    _approver(m, str(v["submitted_by"]) if v else None)
+    _approver(m, str(v["submitted_by"]) if v else None, "autobid.rule_approve")
     conn.execute(
         text("""
         UPDATE autobid.rule_version
@@ -968,7 +977,7 @@ def approve_config(
     new_secret: str | None = None
     with service_session() as svc:
         ch = _pending(svc, m.institution_id, change_id)
-        _approver(m, str(ch["proposed_by"]))
+        alone = _approver(m, str(ch["proposed_by"]), "autobid.settings_change")
         p = ch["proposed"]
         live = (
             svc.execute(
@@ -1060,6 +1069,10 @@ def approve_config(
             "new_engine_secret": new_secret is not None,
         },
     )
+    if alone:
+        four_eyes.record_single_control(m.institution_id, "autobid.settings_change",
+                                        "autobid_config", change_id, m.claims.get("sub"),
+                                        m.claims.get("user_role"))
     out: dict[str, Any] = {"id": change_id, "status": "approved"}
     if new_secret:
         out["engine_signing_secret"] = new_secret
@@ -1080,7 +1093,7 @@ def reject_config(
     m = _member(conn, claims)
     with service_session() as svc:
         ch = _pending(svc, m.institution_id, change_id)
-        _approver(m, str(ch["proposed_by"]))
+        _approver(m, str(ch["proposed_by"]), "autobid.settings_change")
         svc.execute(
             text("""
             UPDATE autobid.config_change SET status = 'rejected', decided_by = CAST(:mid AS uuid),

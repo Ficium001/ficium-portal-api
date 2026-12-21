@@ -12,7 +12,8 @@ doc_types.list, institutions.list, entitlements.catalog, groups.list, audit.sear
 access_requests.list, commission.rules, commission.statement, commission.preview (queries);
 document.review, document.register, access_request.review (one person); waiver.grant,
 waiver.revoke, institution.approve, institution.suspend, entitlement.set,
-institution.provision, institution.invite_admin, doc_type.set (four-eyes).
+institution.provision, institution.invite_admin, doc_type.set, four_eyes.lock,
+four_eyes.unlock (four-eyes). four_eyes.controls (query) lists one bank's controls.
 
 Every call must pass BOTH checks, so neither a leaked signing key nor a stolen
 staff token is enough on its own:
@@ -68,6 +69,7 @@ FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
     "institution.set_bid_disclosure",
+    "four_eyes.lock", "four_eyes.unlock",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
     "api_channel.resume",
@@ -857,6 +859,97 @@ def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> d
     return {**_institution_row(conn, iid), "bid_disclosure": mode}
 
 
+# ── Four-eyes locks per bank (db/109) ───────────────────────────────────────────
+
+
+def _q_four_eyes_controls(conn: Session, args: dict, actor: str) -> list[dict]:
+    """One bank's controls: its own switch, the platform lock, and any Ficium lock."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    rows = conn.execute(text("""
+        SELECT c.category, c.label, c.screen, c.sort_order,
+               c.locked AS platform_locked, c.locked_reason AS platform_reason,
+               l.reason AS ficium_reason, l.locked_at AS ficium_locked_at,
+               governance.four_eyes_required(CAST(:iid AS uuid), c.category) AS enabled
+          FROM governance.four_eyes_catalog c
+          LEFT JOIN governance.four_eyes_bank_lock l
+                 ON l.institution_id = CAST(:iid AS uuid) AND l.category = c.category
+         WHERE c.category <> 'four_eyes.disable'
+         ORDER BY c.sort_order, c.category
+    """), {"iid": iid}).mappings().all()
+    return [{**dict(r), "ficium_locked": r["ficium_reason"] is not None} for r in rows]
+
+
+def _lockable(conn: Session, category: Any) -> dict:
+    cat = str(category or "")
+    if not re.fullmatch(r"[a-z_]+\.[a-z_]+", cat) or cat.startswith("four_eyes."):
+        raise ChannelError(422, "invalid_field", "category must be a four-eyes control")
+    row = conn.execute(text(
+        "SELECT category, label, locked FROM governance.four_eyes_catalog WHERE category = :c"
+    ), {"c": cat}).mappings().first()
+    if row is None:
+        raise ChannelError(404, "not_found", "Unknown control.")
+    return dict(row)
+
+
+def _c_four_eyes_lock(conn: Session, args: dict, ctx: dict) -> dict:
+    """Ficium locks a control ON for one bank: the bank's switch is set on, any pending
+    request to switch it off is withdrawn, and the bank cannot ask again until unlocked."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    cat = _lockable(conn, args.get("category"))
+    reason = _reason(args.get("reason"))
+    if cat["locked"]:
+        raise ChannelError(409, "unchanged", f"{cat['label']} is already locked for every bank.")
+    if conn.execute(text("SELECT 1 FROM institution.institution WHERE id = CAST(:iid AS uuid)"),
+                    {"iid": iid}).first() is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    done = conn.execute(text("""
+        INSERT INTO governance.four_eyes_bank_lock
+          (institution_id, category, reason, maker_sub, checker_sub, command_id)
+        VALUES (CAST(:iid AS uuid), :c, :r, CAST(:m AS uuid), CAST(:k AS uuid), CAST(:cmd AS uuid))
+        ON CONFLICT (institution_id, category) DO NOTHING
+        RETURNING category
+    """), {"iid": iid, "c": cat["category"], "r": reason, "m": ctx["maker"],
+           "k": ctx["checker"], "cmd": ctx["command_id"]}).first()
+    if done is None:
+        raise ChannelError(409, "unchanged", f"{cat['label']} is already locked for this bank.")
+    conn.execute(text("""
+        INSERT INTO governance.four_eyes_policy (institution_id, category, enabled, changed_at)
+        VALUES (CAST(:iid AS uuid), :c, true, now())
+        ON CONFLICT (institution_id, category) DO UPDATE
+          SET enabled = true, changed_at = now(), changed_by = NULL, via_action_id = NULL
+    """), {"iid": iid, "c": cat["category"]})
+    withdrawn = conn.execute(text("""
+        UPDATE governance.action SET status = 'cancelled', updated_at = now()
+         WHERE institution_id = CAST(:iid AS uuid) AND category = 'four_eyes.disable'
+           AND status = 'pending' AND :c = ANY (governance.four_eyes_targets(payload))
+        RETURNING id
+    """), {"iid": iid, "c": cat["category"]}).fetchall()
+    _audit(conn, ctx["checker"], "four_eyes.locked_by_ficium", "four_eyes_policy", None, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "category": cat["category"],
+            "withdrawn_requests": [str(r.id) for r in withdrawn]})
+    return {"institution_id": iid, "category": cat["category"], "ficium_locked": True,
+            "enabled": True, "withdrawn_requests": len(withdrawn)}
+
+
+def _c_four_eyes_unlock(conn: Session, args: dict, ctx: dict) -> dict:
+    """Lift Ficium's lock. The control stays ON; the bank may then ask to switch it off."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    cat = _lockable(conn, args.get("category"))
+    reason = _reason(args.get("reason"))
+    gone = conn.execute(text("""
+        DELETE FROM governance.four_eyes_bank_lock
+         WHERE institution_id = CAST(:iid AS uuid) AND category = :c
+        RETURNING reason
+    """), {"iid": iid, "c": cat["category"]}).first()
+    if gone is None:
+        raise ChannelError(409, "unchanged", f"{cat['label']} isn't locked for this bank.")
+    _audit(conn, ctx["checker"], "four_eyes.unlocked_by_ficium", "four_eyes_policy", None, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "category": cat["category"], "lock_reason_was": gone.reason})
+    return {"institution_id": iid, "category": cat["category"], "ficium_locked": False}
+
+
 ENTITLEMENT_STATUSES = frozenset({"active", "trial", "suspended", "expired"})
 PLAN_TIERS = frozenset({"trial", "standard", "professional", "enterprise"})
 
@@ -1061,6 +1154,7 @@ def _q_commission_preview(conn: Session, args: dict, actor: str) -> dict:
 
 
 SYNC_QUERIES["commission.preview"] = _q_commission_preview
+SYNC_QUERIES["four_eyes.controls"] = _q_four_eyes_controls
 
 
 def _c_commission_set(conn: Session, args: dict, ctx: dict) -> dict:
@@ -1483,6 +1577,8 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.suspend": _c_institution_suspend,
     "entitlement.set": _c_entitlement_set,
     "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
+    "four_eyes.lock": _c_four_eyes_lock,
+    "four_eyes.unlock": _c_four_eyes_unlock,
     "commission.set": _c_commission_set,
     "commission.end": _c_commission_end,
     "access_request.review": _c_access_request_review,
