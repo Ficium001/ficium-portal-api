@@ -233,8 +233,9 @@ def test_a_country_names_its_own_apr_and_old_offers_keep_theirs(f: Flow) -> None
 def test_ficium_switches_products_on_and_off_for_a_bank(f: Flow) -> None:
     w = f.w
     code = w.q("SELECT p.code FROM catalog.product p JOIN marketplace.request r ON r.product_id = p.id LIMIT 1")
-    other = w.q("SELECT code FROM catalog.product WHERE active AND id NOT IN "
-                "(SELECT product_id FROM institution.product_config) LIMIT 1")
+    other = "test_other_loan"
+    w.q("INSERT INTO catalog.product (family_id, code, label, pricing) "
+        "SELECT family_id, %s, 'Other Loan', pricing FROM catalog.product WHERE code = %s", other, code)
     bid = str(w.place())
     w.q("UPDATE institution.product_config SET max_rate = 0.5")
     ctx = {"checker": str(uuid.uuid4()), "maker": str(uuid.uuid4()), "command_id": str(uuid.uuid4())}
