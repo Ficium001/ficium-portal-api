@@ -34,7 +34,7 @@ async def list_requests(
                r.params, r.metadata, r.status, r.allocation_mode,
                r.bid_window_opens_at, r.bid_window_closes_at,
                r.source, r.created_at,
-               r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent,
+               r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent, r.client_name,
                (SELECT COUNT(*) FROM marketplace.bid b
                 WHERE b.request_id = r.id
                   AND b.status NOT IN ('withdrawn','rejected')) AS bid_count,
@@ -134,7 +134,10 @@ async def list_my_bids(
     # identity_disclosure is RLS-scoped to the caller's bank).
     sql = (
         "SELECT mb.*, EXISTS (SELECT 1 FROM marketplace.identity_disclosure d"
-        " WHERE d.request_id = mb.request_id) AS identity_disclosed"
+        " WHERE d.request_id = mb.request_id) AS identity_disclosed,"
+        # A bank that lost keeps no name.
+        " CASE WHEN mb.status IN ('submitted', 'under_review', 'accepted') THEN"
+        " (SELECT r.client_name FROM marketplace.request r WHERE r.id = mb.request_id) END AS client_name"
         " FROM marketplace.my_bids mb"
     )
     params: dict = {}

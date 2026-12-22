@@ -110,7 +110,9 @@ def _state(svc: Any, request_id: str, institution_id: str) -> Any:
             SELECT s.is_open, s.is_winner, s.closed_reason,
                    (SELECT r.currency::text FROM marketplace.request r WHERE r.id = CAST(:r AS uuid)) AS currency,
                    EXISTS (SELECT 1 FROM marketplace.identity_disclosure d
-                            WHERE d.request_id = CAST(:r AS uuid) AND d.institution_id = CAST(:i AS uuid)) AS disclosed
+                            WHERE d.request_id = CAST(:r AS uuid) AND d.institution_id = CAST(:i AS uuid))
+                   OR EXISTS (SELECT 1 FROM marketplace.request r
+                               WHERE r.id = CAST(:r AS uuid) AND r.client_name IS NOT NULL) AS disclosed
               FROM marketplace.chat_thread_state(CAST(:r AS uuid), CAST(:i AS uuid)) s
         """),
         {"r": request_id, "i": institution_id},
@@ -186,8 +188,8 @@ async def list_messages(
         "closed_reason": st.closed_reason,
         "can_send": bool(st.is_open and writes),
         "can_send_free_text": bool(st.is_open and st.is_winner and writes),
-        # The client's name and contact details reached this bank (named offer with the client's
-        # consent, or accepted): the screens must not call the client anonymous.
+        # The bank knows who the client is (anonymity off, named offer with the client's consent,
+        # or accepted): the screens must not call the client anonymous.
         "knows_client": bool(st.is_winner or st.disclosed),
         "currency": st.currency,
     }

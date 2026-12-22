@@ -196,7 +196,20 @@ def test_published_records_named_bidder_consent(sent, stored):
            "aggregate_id": "r", "data": data}
     api.HANDLERS["request.published"](rec, env)
     sql, params = rec.calls[2]
-    assert "SET named_bidder_consent" in sql and params == {"c": stored, "r": "r"}
+    assert "SET named_bidder_consent" in sql and params == {"c": stored, "n": None, "r": "r"}
+
+
+def test_published_stores_the_client_name_only_when_sent():
+    """Contract 1.13.0: absent means anonymous, and a later publish without it clears it."""
+    from app.api import integration as api
+
+    for data, stored in (({"client_name": "Sam Sample"}, "Sam Sample"), ({}, None)):
+        rec = _Rec(is_new=True)
+        api.HANDLERS["request.published"](rec, {
+            "id": "evt_0123456789abcdef", "type": "request.published", "sequence": 1,
+            "aggregate_id": "r", "data": {"request_id": "r", **data}})
+        sql, params = rec.calls[2]
+        assert "client_name = :n" in sql and params["n"] == stored
 
 
 def _disclosed_env() -> dict[str, Any]:

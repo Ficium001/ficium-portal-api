@@ -68,7 +68,7 @@ ACTOR_HEADER = "X-Ficium-Actor"
 FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
-    "institution.set_bid_disclosure",
+    "institution.set_bid_disclosure", "institution.set_anonymous_bids",
     "four_eyes.lock", "four_eyes.unlock",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
@@ -859,6 +859,37 @@ def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> d
     return {**_institution_row(conn, iid), "bid_disclosure": mode}
 
 
+def _q_marketplace_settings(conn: Session, args: dict, actor: str) -> dict:
+    row = conn.execute(text(
+        "SELECT anonymous_bids_allowed, updated_at FROM marketplace.setting")).fetchone()
+    if row is None:  # pragma: no cover - db/113 creates the one row
+        raise ChannelError(500, "setting_missing")
+    return dict(row._mapping)
+
+
+def _c_institution_set_anonymous_bids(conn: Session, args: dict, ctx: dict) -> dict:
+    """One switch for every bank (db/113). Off: new bids carry the bank's name whatever its own
+    mode is. Bids already placed, and each bank's mode, are left as they are."""
+    allowed = args.get("allowed")
+    if not isinstance(allowed, bool):
+        raise ChannelError(422, "invalid_field", "allowed must be true or false")
+    reason = _reason(args.get("reason"))
+    row = conn.execute(text(
+        "SELECT anonymous_bids_allowed FROM marketplace.setting FOR UPDATE")).fetchone()
+    if row is None:  # pragma: no cover - db/113 creates the one row
+        raise ChannelError(500, "setting_missing")
+    before = bool(row.anonymous_bids_allowed)
+    if before is allowed:
+        raise ChannelError(409, "unchanged", f"Anonymous bids are already {'on' if allowed else 'off'}.")
+    conn.execute(text(
+        "UPDATE marketplace.setting SET anonymous_bids_allowed = :a, updated_at = now(), "
+        "updated_by = CAST(:by AS uuid)"), {"a": allowed, "by": ctx["checker"]})
+    _audit(conn, ctx["checker"], "marketplace.anonymous_bids_set", "marketplace_setting", None, None,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "before": before, "after": allowed})
+    return {"anonymous_bids_allowed": allowed}
+
+
 # ── Four-eyes locks per bank (db/109) ───────────────────────────────────────────
 
 
@@ -1155,6 +1186,7 @@ def _q_commission_preview(conn: Session, args: dict, actor: str) -> dict:
 
 SYNC_QUERIES["commission.preview"] = _q_commission_preview
 SYNC_QUERIES["four_eyes.controls"] = _q_four_eyes_controls
+SYNC_QUERIES["marketplace.settings"] = _q_marketplace_settings
 
 
 def _c_commission_set(conn: Session, args: dict, ctx: dict) -> dict:
@@ -1577,6 +1609,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.suspend": _c_institution_suspend,
     "entitlement.set": _c_entitlement_set,
     "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
+    "institution.set_anonymous_bids": _c_institution_set_anonymous_bids,
     "four_eyes.lock": _c_four_eyes_lock,
     "four_eyes.unlock": _c_four_eyes_unlock,
     "commission.set": _c_commission_set,

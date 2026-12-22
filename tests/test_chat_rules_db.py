@@ -334,3 +334,71 @@ def test_only_client_messages_are_applied(w: World) -> None:
     w.offer(w.a)
     w.refused("borrower messages only", w.q, "SELECT integration.apply_chat_message(%s::jsonb)",
               json.dumps({"data": {"sender_side": "institution"}}))
+
+
+# ── anonymity switches (db/113) ──────────────────────────────────────────────
+
+
+def _placed(w: World, bank: str) -> tuple[str, str]:
+    """(bid id, how it shows the bank): only the two disclosure triggers run, not the bidding rules."""
+    w.q("ALTER TABLE marketplace.bid DISABLE TRIGGER USER")
+    w.q("ALTER TABLE marketplace.bid ENABLE TRIGGER bid_set_disclosure")
+    w.q("ALTER TABLE marketplace.bid ENABLE TRIGGER bid_set_disclosure_platform")
+    bid = str(uuid.uuid4())
+    return bid, w.q("""INSERT INTO marketplace.bid (id, request_id, institution_id, rate, rate_type, amount_offered, term_months, status, submitted_via)
+                       VALUES (%s,%s,%s,0.05,'fixed',1500000,240,'draft','portal') RETURNING disclosure""", bid, w.request, bank)
+
+
+def test_bank_anonymity_follows_the_switch_and_placed_bids_keep_their_mode(w: World) -> None:
+    def new_bid_shows(bank: str) -> str:
+        w.q("SAVEPOINT bid")
+        mode = _placed(w, bank)[1]
+        w.q("ROLLBACK TO SAVEPOINT bid")
+        return mode
+
+    w.q("UPDATE institution.institution SET bid_disclosure = 'anonymous' WHERE id = %s", w.a)
+    assert (new_bid_shows(w.a), new_bid_shows(w.b)) == ("anonymous", "named")  # on: each bank's own mode
+    w.q("SAVEPOINT placed")
+    placed = _placed(w, w.a)[0]
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+    w.q("UPDATE marketplace.bid SET rate = 0.06 WHERE id = %s", placed)
+    assert w.q("SELECT disclosure FROM marketplace.bid WHERE id = %s", placed) == "anonymous"
+    w.q("ROLLBACK TO SAVEPOINT placed")
+
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+    assert new_bid_shows(w.a) == "named"
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = true")
+    assert new_bid_shows(w.a) == "anonymous"  # the bank's own mode was kept
+
+
+def test_a_bank_cannot_touch_the_switch(w: World) -> None:
+    w.q("SET LOCAL ROLE authenticated")
+    assert w.q("SELECT anonymous_bids_allowed FROM marketplace.setting") is True
+    w.refused("permission denied", w.q, "UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+
+
+def test_the_client_name_shows_in_messages_and_goes_when_the_request_ends(w: World) -> None:
+    w.offer(w.a)
+    w.client_says(w.a)
+    assert w.threads("asha")[0]["client_name"] is None
+    w.q("UPDATE marketplace.request SET client_name = 'Sam Sample' WHERE id = %s", w.request)
+    assert w.threads("asha")[0]["client_name"] == "Sam Sample"
+    with w.triggers_off():
+        w.q("ALTER TABLE marketplace.request ENABLE ALWAYS TRIGGER request_drop_client_name")
+        w.q("UPDATE marketplace.request SET status = 'closed' WHERE id = %s", w.request)
+        assert w.q("SELECT client_name FROM marketplace.request WHERE id = %s", w.request) == "Sam Sample"
+        w.q("UPDATE marketplace.request SET status = 'expired' WHERE id = %s", w.request)
+    assert w.q("SELECT client_name FROM marketplace.request WHERE id = %s", w.request) is None
+
+
+def test_two_requests_of_one_client_cannot_be_matched(w: World) -> None:
+    """A named request must not tell a bank who posted the client's anonymous ones."""
+    ids = [str(uuid.uuid4()) for _ in range(2)]
+    w.q("ALTER TABLE marketplace.request DISABLE TRIGGER USER")
+    w.q("ALTER TABLE marketplace.request ENABLE TRIGGER request_own_reference")
+    for rid in ids:
+        w.new_request(rid, w.home, ref="lasting")
+    refs = w.rows("SELECT id::text AS id, consumer_ref FROM marketplace.request WHERE id::text = ANY(%s)", ids)
+    assert {r["id"]: r["consumer_ref"] for r in refs} == {i: i[:8] for i in ids}
+    w.q("UPDATE marketplace.request SET consumer_ref = 'lasting' WHERE id = %s", ids[0])
+    assert w.q("SELECT consumer_ref FROM marketplace.request WHERE id = %s", ids[0]) == ids[0][:8]
