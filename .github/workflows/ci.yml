@@ -50,7 +50,11 @@ jobs:
       - name: Dependency audit (pip-audit)
         run: |
           pip install pip-audit==2.10.1
-          pip-audit -r requirements.txt --desc
+          # Accepted 2026-12-22 by KJ, no fixed release yet: a crash in Pillow's ImageMath. Pillow
+          # only comes with reportlab; no code here imports it. Fails again after the review date.
+          IGNORE=""
+          [ "$(date +%F)" \> "2027-01-30" ] || IGNORE="--ignore-vuln CVE-2026-137940"
+          pip-audit -r requirements.txt --desc $IGNORE
       - name: Lint (ruff)
         run: python -m ruff check app tests --no-cache
       - name: Type-check (mypy)
