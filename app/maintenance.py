@@ -30,7 +30,7 @@ async def run_once() -> dict[str, int] | None:
     except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
         log.exception("maintenance_close_expired_error")
         return None
-    if counts["closed"] or counts["expired"]:
+    if counts["closed"] or counts["expired"] or counts.get("lapsed"):
         log.info("maintenance_close_expired", **counts)
     return counts
 

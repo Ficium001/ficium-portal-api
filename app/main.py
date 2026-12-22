@@ -22,6 +22,7 @@ from .api.approval_engine import router as approval_engine_router
 from .api.approvals import router as approvals_router
 from .api.autobid import router as autobid_router
 from .api.benefits import router as benefits_router
+from .api.bids import router as bids_router
 from .api.booking import router as booking_router
 from .api.catalog import router as catalog_router
 from .api.controls import router as controls_router
@@ -192,6 +193,7 @@ app.include_router(approvals_router)
 app.include_router(approval_engine_router)  # configurable chains (inst:approvals)
 app.include_router(groups_router)
 app.include_router(marketplace_router)
+app.include_router(bids_router)
 app.include_router(request_chat_router)  # per-lender request chat (proxies App DB)
 app.include_router(entitlements_router)  # module packaging (plat:billing)
 app.include_router(autobid_router)  # auto-bid rules engine (inst:autobid)

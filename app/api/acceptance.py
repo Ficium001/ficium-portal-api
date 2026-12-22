@@ -101,6 +101,8 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
                 },
             ).scalar_one()
     except DBAPIError as exc:
+        if "OFFER_LAPSED" in str(getattr(exc, "orig", exc)):
+            return 409, _e("offer_lapsed", "This offer can no longer be accepted."), None
         return 409, _e("bid_not_acceptable", str(getattr(exc, "orig", exc))[:300]), None
 
     result = dict(res)

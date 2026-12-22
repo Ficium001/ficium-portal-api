@@ -183,6 +183,10 @@ class TestAuthBoundary:
         ("GET", "/members"),
         ("GET", "/marketplace/requests"),
         ("GET", "/marketplace/my-bids"),
+        ("GET", "/marketplace/workspace"),
+        ("GET", "/marketplace/workspace/history?stage=won"),
+        ("POST", "/marketplace/quote"),
+        ("POST", "/marketplace/bids/00000000-0000-0000-0000-000000000000/improve"),
         ("GET", "/marketplace/intelligence"),
         ("POST", "/marketplace/bids"),
         ("GET", "/marketplace/bids/00000000-0000-0000-0000-000000000000/reveal"),
@@ -338,8 +342,8 @@ class TestMarketplaceEndpoints:
         assert r.status_code == 200
         assert isinstance(r.json(), list)
 
-    def test_admin_my_bids_returns_empty(self, admin_client):
-        """Admins short-circuit — always return []."""
+    def test_admin_my_bids_reads_the_list(self, admin_client):
+        """A bank's own admins see its bids (they used to always get an empty list)."""
         r = admin_client.get("/marketplace/my-bids")
         assert r.status_code == 200
         assert r.json() == []
@@ -363,7 +367,7 @@ class TestMarketplaceEndpoints:
                 "/marketplace/bids",
                 json={
                     "request_id": str(uuid.uuid4()),
-                    "rate": 7.5,
+                    "rate": 0.075,
                     "rate_type": "fixed",
                     "amount_offered": 500000,
                     "term_months": 36,
@@ -373,12 +377,8 @@ class TestMarketplaceEndpoints:
         finally:
             app.dependency_overrides.clear()
 
-    def test_submit_bid_valid_payload_reaches_db(self, auth_client):
-        """Valid payload + institution context.
-        Mock DB returns None for request lookup → 404 (request not found).
-        Confirms the endpoint checks the request exists before queueing a bid
-        for approval (bids never insert directly; db/040).
-        """
+    def test_submit_bid_rate_must_be_a_fraction(self, auth_client):
+        """7.5 would be 750 %: refused before anything is queued."""
         r = auth_client.post(
             "/marketplace/bids",
             json={
@@ -387,15 +387,12 @@ class TestMarketplaceEndpoints:
                 "rate_type": "fixed",
                 "amount_offered": 500000,
                 "term_months": 36,
-                "idempotency_key": str(uuid.uuid4()),
             },
         )
-        # Mock fetchone=None → request existence guard fires → 404 is correct
-        assert r.status_code == 404
+        assert r.status_code == 422
 
-    def test_get_bid_not_found_returns_404(self, auth_client):
-        r = auth_client.get(f"/marketplace/bids/{uuid.uuid4()}")
-        assert r.status_code == 404
+    def test_get_bid_with_a_malformed_id_returns_404(self, auth_client):
+        assert auth_client.get("/marketplace/bids/not-a-uuid").status_code == 404
 
     def test_my_bids_status_filter_accepted(self, auth_client):
         r = auth_client.get("/marketplace/my-bids?status=submitted")

@@ -55,6 +55,11 @@ jobs:
         run: python -m ruff check app tests --no-cache
       - name: Type-check (mypy)
         run: python -m mypy app
+      - name: Build an empty cell for the bid rules (tests/test_bid_*_db.py)
+        run: |
+          python -c "import os, psycopg2; c = psycopg2.connect(os.environ['MIGRATE_TEST_PG']); c.autocommit = True; c.cursor().execute('create database bidrules')"
+          PORTAL_DB_DSN=postgresql://postgres:ci-only@localhost:5432/bidrules python scripts/migrate.py --apply --fresh
+          echo "BID_RULES_DSN=postgresql://postgres:ci-only@localhost:5432/bidrules" >> "$GITHUB_ENV"
       - name: Test (pytest)
         run: python -m pytest -q
       - name: Build image
