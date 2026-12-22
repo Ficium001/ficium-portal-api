@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 
 from ..core.db import service_session
 from ..core.live import require_live
-from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..core.webhooks import dispatch_event
 from ..deps import current_claims, tenant_conn
 
@@ -128,8 +127,6 @@ async def list_my_bids(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
-    if claims.get("user_role") in INSTITUTION_ADMIN_ROLES:
-        return []
     # identity_disclosed: the borrower's identity reached this bank before acceptance (db/107;
     # identity_disclosure is RLS-scoped to the caller's bank).
     sql = (
@@ -145,56 +142,6 @@ async def list_my_bids(
     return [_row(r) for r in conn.execute(text(sql), params).fetchall()]
 
 # ── POST /marketplace/bids ────────────────────────────────────────────────────
-@router.post("/bids", dependencies=[Depends(require_live)])
-async def submit_bid(
-    body: dict = Body(...),
-    claims: dict = Depends(current_claims),
-    conn: Session = Depends(tenant_conn),
-) -> dict:
-    """
-    Submit a bid FOR APPROVAL. Bids are platform-locked to four-eyes
-    (governance.four_eyes_catalog: bid.submit), so this always queues for a
-    checker; the bid reaches the borrower only when a second person approves.
-    Until 2026-10-19 this endpoint inserted a live bid in one step, bypassing
-    four-eyes (the portal UI never used it; any portal user could).
-    """
-    required = {"request_id", "rate", "rate_type", "amount_offered", "term_months"}
-    missing = required - set(body.keys())
-    if missing:
-        raise HTTPException(status_code=422, detail=f"Missing fields: {missing}")
-    if not claims.get("institution_id"):
-        raise HTTPException(status_code=403, detail="No institution context.")
-
-    req = conn.execute(
-        text("SELECT status FROM marketplace.request WHERE id = CAST(:rid AS uuid)"),
-        {"rid": body["request_id"]},
-    ).fetchone()
-    if req is None:
-        raise HTTPException(status_code=404, detail="Request not found.")
-    if req.status != "bidding":
-        raise HTTPException(status_code=409, detail="This request is not open for bids.")
-
-    payload = {k: body[k] for k in (*sorted(required), "conditions", "allocations") if k in body}
-    payload["submitted_via"] = "portal"
-    row = conn.execute(
-        text("""
-            SELECT institution.submit_for_approval(
-              'bid.submit', 'request', CAST(:rid AS uuid), CAST(:p AS jsonb)) AS id
-        """),
-        {"rid": body["request_id"], "p": json.dumps(payload, default=str)},
-    ).fetchone()
-    conn.commit()
-    return {"status": "pending_approval", "action_id": str(row.id) if row else None}
-
-# ── GET /marketplace/bids/{bid_id} ───────────────────────────────────────────
-@router.get("/bids/{bid_id}")
-async def get_bid(bid_id: str, conn: Session = Depends(tenant_conn)) -> dict:
-    row = conn.execute(text("SELECT * FROM marketplace.my_bids WHERE id = :id"), {"id": bid_id}).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Bid not found.")
-    return _row(row)
-
-# ── POST /marketplace/bids/{bid_id}/withdraw ─────────────────────────────────
 WITHDRAWABLE_BID_STATUSES = frozenset({"draft", "submitted", "under_review"})
 WITHDRAW_REASON_MAX = 500
 
@@ -439,13 +386,16 @@ def close_expired_once() -> dict[str, int]:
             text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _CLOSE_EXPIRED_LOCK_KEY}
         ).scalar()
         if not got:
-            return {"closed": 0, "expired": 0, "skipped": 1}
+            return {"closed": 0, "expired": 0, "lapsed": 0, "skipped": 1}
         rows = conn.execute(
             text("SELECT request_id, new_status FROM marketplace.close_expired_windows()")
         ).fetchall()
+        # Offers past the date they can be accepted by, and closed requests left with none.
+        lapsed = conn.execute(text("SELECT marketplace.expire_lapsed_offers()")).scalar()
     return {
         "closed": sum(1 for r in rows if r.new_status == "closed"),
         "expired": sum(1 for r in rows if r.new_status == "expired"),
+        "lapsed": int(lapsed or 0),
         "skipped": 0,
     }
 
