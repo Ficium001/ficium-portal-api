@@ -49,6 +49,9 @@ CREATE TABLE catalog.market_rule (
   default_validity_days  integer NOT NULL DEFAULT 30 CHECK (default_validity_days BETWEEN 1 AND 365),
   max_validity_days      integer NOT NULL DEFAULT 180 CHECK (max_validity_days BETWEEN 1 AND 365),
   apr_method             text NOT NULL DEFAULT 'nominal' CHECK (apr_method IN ('nominal','effective')),
+  apr_label              text NOT NULL DEFAULT 'APR' CHECK (char_length(btrim(apr_label)) BETWEEN 2 AND 30),
+  apr_note               text NOT NULL DEFAULT 'The yearly cost of the loan, with every fee counted.'
+                              CHECK (char_length(apr_note) <= 300),
   disclosure             text NOT NULL DEFAULT 'bank_choice' CHECK (disclosure IN ('bank_choice','named_only')),
   late_charges_required  boolean NOT NULL DEFAULT false,
   reference_required     boolean NOT NULL DEFAULT false,
@@ -58,10 +61,16 @@ CREATE TABLE catalog.market_rule (
   reviewed_by            text,
   reviewed_at            timestamptz,
   updated_at             timestamptz NOT NULL DEFAULT now(),
+  updated_by             uuid,
   CHECK (default_validity_days <= max_validity_days)
 );
 COMMENT ON TABLE catalog.market_rule IS
   'Bidding rules per country. draft = nobody can bid there. Set live only after local legal review; record who and when in reviewed_by/reviewed_at.';
+
+COMMENT ON COLUMN catalog.market_rule.apr_label IS
+  'What borrowers and banks in this country read for the yearly cost with fees. Edited in the portal admin (market.set, four-eyes).';
+COMMENT ON COLUMN catalog.market_rule.updated_by IS
+  'Staff member (admin directory subject) who approved the last change. No foreign key: another database.';
 
 INSERT INTO catalog.market_rule
   (country, status, apr_method, disclosure, late_charges_required, reference_required, locale, id_document_label, notes)
@@ -215,7 +224,7 @@ declare
   fs jsonb := coalesce(p_fee_structure, '{}'); f jsonb; k text; v_fees jsonb := '[]';
   v_ref jsonb; rr record; v_margin numeric; r record; q jsonb; v_late text; v_up numeric := 0;
 begin
-  select rq.country, p.pricing, m.apr_method, m.late_charges_required, m.reference_required
+  select rq.country, p.pricing, m.apr_method, m.apr_label, m.apr_note, m.late_charges_required, m.reference_required
     into r from marketplace.request rq
     join catalog.product p on p.id = rq.product_id
     left join catalog.market_rule m on m.country = rq.country
@@ -289,6 +298,11 @@ begin
   end if;
 
   q := marketplace.bid_quote(r.pricing, p_rate, p_amount, p_term, v_fees, coalesce(r.apr_method, 'nominal'));
+  -- The wording travels with the figure: the borrower's app needs no copy of it, and an
+  -- offer keeps the words it was made with when the country's setting changes later.
+  if q ->> 'apr' is not null then
+    q := q || jsonb_build_object('apr_label', coalesce(r.apr_label, 'APR'), 'apr_note', nullif(r.apr_note, ''));
+  end if;
   return jsonb_strip_nulls(jsonb_build_object('fees', v_fees, 'reference', v_ref, 'late_charges', v_late, 'quote', q));
 end $$;
 REVOKE EXECUTE ON FUNCTION marketplace.bid_terms(uuid, uuid, numeric, text, numeric, integer, jsonb) FROM PUBLIC, anon, authenticated;
@@ -471,7 +485,9 @@ begin
 
   if p_kind = 'improve' then
     select x.pricing into v_pricing from catalog.product x where x.id = r.product_id;
-    qo := b.fee_structure -> 'quote';
+    -- Compare like with like: the standing terms worked out by today's method.
+    qo := marketplace.bid_quote(v_pricing, b.rate, b.amount_offered, b.term_months, b.fee_structure -> 'fees',
+                                coalesce(m.apr_method, 'nominal'));
     if (t ->> 'amount_offered')::numeric < b.amount_offered then return 'An improved offer cannot be for less money.'; end if;
     if now() + make_interval(days => (t ->> 'rate_valid_days')::int) < b.expires_at
        and p ? 'rate_valid_days' then return 'An improved offer cannot end sooner than the one it replaces.'; end if;
@@ -487,7 +503,7 @@ begin
       if (t ->> 'rate')::numeric > b.rate then return 'An improved offer cannot have a higher rate.'; end if;
       if v_pricing = 'instalment_loan' then
         if (qn ->> 'apr') is null or (qn ->> 'apr')::numeric > (qo ->> 'apr')::numeric then
-          return 'An improved offer cannot have a higher APR.';
+          return format('An improved offer cannot have a higher %s.', coalesce(m.apr_label, 'APR'));
         end if;
         -- The same loan must not cost more, even where rounding leaves the APR unchanged.
         if (t ->> 'amount_offered')::numeric = b.amount_offered
@@ -621,7 +637,7 @@ begin
          coalesce((select string_agg((e ->> 'label') || ' ' || r.ccy || ' ' || to_char((e ->> 'amount')::numeric, 'FM999,999,990.00') || case when e ->> 'when' = 'monthly' then ' a month' else '' end, '; ') from jsonb_array_elements(nq -> 'fees') e), 'None'))
     || governance._row('Monthly repayment', case when oq ? 'monthly_total' then r.ccy || ' ' || to_char((oq ->> 'monthly_total')::numeric, 'FM999,999,990.00') end,
                        case when nq ? 'monthly_total' then r.ccy || ' ' || to_char((nq ->> 'monthly_total')::numeric, 'FM999,999,990.00') end)
-    || governance._row('APR', to_char((oq ->> 'apr')::numeric * 100, pct) || '%', to_char((nq ->> 'apr')::numeric * 100, pct) || '%')
+    || governance._row(coalesce(nq ->> 'apr_label', 'APR'), to_char((oq ->> 'apr')::numeric * 100, pct) || '%', to_char((nq ->> 'apr')::numeric * 100, pct) || '%')
     || governance._row('Valid for', case when b.id is not null and p ? 'rate_valid_days' then b.rate_valid_days || ' days' end,
                        case when p_kind = 'submit' or p ? 'rate_valid_days' then (t ->> 'rate_valid_days') || ' days' end)
     || governance._row('Late payment', null, case when p_kind = 'submit' then n ->> 'late_charges' end)

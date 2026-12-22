@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,6 +24,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/tes
 
 from app import deps  # noqa: E402
 from app.api import approvals, bids  # noqa: E402
+from app.api.internal_admin import ChannelError, _c_market_set, _q_markets_list  # noqa: E402
 from app.api.v1 import marketplace as v1  # noqa: E402
 from app.core.live import require_live, require_live_api  # noqa: E402
 from app.main import app  # noqa: E402
@@ -191,3 +193,30 @@ def test_api_key_202_then_201(f: Flow) -> None:
     assert r.status_code == 201 and r.json()["status"] == "submitted", r.text
     bad = f.http.post("/v1/bids", json={**body, "fee_structure": {"processing": 1}}, headers=head)
     assert bad.status_code == 422
+
+def test_a_country_names_its_own_apr_and_old_offers_keep_theirs(f: Flow) -> None:
+    w = f.w
+    bid = str(w.place(fee_structure={"fees": [{"label": "Fee", "type": "fixed", "value": 5000}]}))
+    old = w.q("SELECT fee_structure -> 'quote' FROM marketplace.bid WHERE id = %s", bid)
+    assert old["apr_label"] == "APR"
+    ctx = {"checker": str(uuid.uuid4()), "maker": str(uuid.uuid4()), "command_id": str(uuid.uuid4())}
+    args = {"country": "MU", "apr_label": "Effective annual cost", "apr_note": "All fees counted.",
+            "apr_method": "effective", "reason": "Bank of Mauritius wording"}
+    with f.role("portal_service", None) as s:
+        _c_market_set(s, args, ctx)
+        mu = next(m for m in _q_markets_list(s, {}, "x") if m["country"] == "MU")
+        assert mu["apr_label"] == "Effective annual cost" and mu["live_offers"] == 1
+        for bad in ({"apr_label": "A"}, {"apr_label": "two\nlines"}, {"apr_method": "flat"}, {"country": "mu"}, {"reason": "x"}):
+            with pytest.raises(ChannelError):
+                _c_market_set(s, {**args, **bad}, ctx)
+        with pytest.raises(ChannelError, match="Nothing would change"):
+            _c_market_set(s, args, ctx)
+        s.commit()
+
+    assert w.q("SELECT fee_structure -> 'quote' FROM marketplace.bid WHERE id = %s", bid) == old
+    w.four_eyes("bid.improve", False)
+    # A little cheaper is an improvement even though the new method gives a bigger number.
+    w.submit({"bid_id": bid, "rate": 0.0874}, "bid.improve")
+    new = w.q("SELECT fee_structure -> 'quote' FROM marketplace.bid WHERE id = %s", bid)
+    assert new["apr_label"] == "Effective annual cost" and new["apr"] > old["apr"]
+    w.refused(lambda: w.q("UPDATE catalog.market_rule SET apr_label = 'x' WHERE country = 'MU'"), "apr_label")

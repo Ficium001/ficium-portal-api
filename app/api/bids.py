@@ -237,7 +237,7 @@ _AWAITING_SQL = """
 MARKET_SQL = """
     SELECT c.code AS country, c.name AS country_name, c.currency, m.status, m.locale, m.id_document_label,
            m.acceptance_days, m.max_improvements, m.default_validity_days, m.max_validity_days,
-           m.apr_method, m.disclosure, m.late_charges_required, m.reference_required
+           m.apr_method, m.apr_label, m.apr_note, m.disclosure, m.late_charges_required, m.reference_required
       FROM catalog.country c LEFT JOIN catalog.market_rule m ON m.country = c.code
      WHERE c.code = institution.home_market(CAST(:iid AS uuid))
 """
