@@ -175,7 +175,7 @@ def test_request_handlers_call_the_matching_sql_function(etype, fn):
     }
     is_new = api.HANDLERS[etype](rec, env)
     # shadow first, then the live marketplace (db/034): no App DB read anywhere
-    assert len(rec.calls) == (3 if etype == "request.published" else 2)
+    assert len(rec.calls) == (4 if etype == "request.published" else 2)
     assert f"integration.{fn}(" in rec.calls[0][0]
     assert json.loads(rec.calls[0][1]["e"]) == env
     assert "integration.apply_request_live(" in rec.calls[1][0] and rec.calls[1][1] == {"r": "r"}
@@ -196,20 +196,20 @@ def test_published_records_named_bidder_consent(sent, stored):
            "aggregate_id": "r", "data": data}
     api.HANDLERS["request.published"](rec, env)
     sql, params = rec.calls[2]
-    assert "SET named_bidder_consent" in sql and params == {"c": stored, "n": None, "r": "r"}
+    assert "SET named_bidder_consent" in sql and params == {"c": stored, "r": "r"}
 
 
-def test_published_stores_the_client_name_only_when_sent():
-    """Contract 1.13.0: absent means anonymous, and a later publish without it clears it."""
+def test_published_replaces_the_client_details_every_time():
+    """Contract 1.13.0: absent means anonymous, and a later publish without them clears them."""
     from app.api import integration as api
 
-    for data, stored in (({"client_name": "Sam Sample"}, "Sam Sample"), ({}, None)):
+    for data, stored in (({"client_details": {"phone": "+230 5"}}, {"phone": "+230 5"}), ({}, {})):
         rec = _Rec(is_new=True)
         api.HANDLERS["request.published"](rec, {
             "id": "evt_0123456789abcdef", "type": "request.published", "sequence": 1,
             "aggregate_id": "r", "data": {"request_id": "r", **data}})
-        sql, params = rec.calls[2]
-        assert "client_name = :n" in sql and params["n"] == stored
+        sql, params = rec.calls[3]
+        assert "set_request_client" in sql and json.loads(params["d"]) == stored
 
 
 def _disclosed_env() -> dict[str, Any]:

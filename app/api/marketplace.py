@@ -34,7 +34,9 @@ async def list_requests(
                r.params, r.metadata, r.status, r.allocation_mode,
                r.bid_window_opens_at, r.bid_window_closes_at,
                r.source, r.created_at,
-               r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent, r.client_name,
+               r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent,
+               -- The list carries the name only; the rest is read when a request is opened (/identity).
+               rc.full_name AS client_name, rc.request_id IS NOT NULL AS client_details_shared,
                (SELECT COUNT(*) FROM marketplace.bid b
                 WHERE b.request_id = r.id
                   AND b.status NOT IN ('withdrawn','rejected')) AS bid_count,
@@ -51,6 +53,7 @@ async def list_requests(
         FROM marketplace.request r
         JOIN catalog.product        p  ON p.id  = r.product_id
         JOIN catalog.product_family pf ON pf.id = p.family_id
+        LEFT JOIN marketplace.request_client rc ON rc.request_id = r.id
         WHERE r.status IN ('open', 'bidding')
           AND r.bid_window_closes_at > now()
           AND r.bid_window_opens_at  <= now()
@@ -134,10 +137,8 @@ async def list_my_bids(
     # identity_disclosure is RLS-scoped to the caller's bank).
     sql = (
         "SELECT mb.*, EXISTS (SELECT 1 FROM marketplace.identity_disclosure d"
-        " WHERE d.request_id = mb.request_id) AS identity_disclosed,"
-        # A bank that lost keeps no name.
-        " CASE WHEN mb.status IN ('submitted', 'under_review', 'accepted') THEN"
-        " (SELECT r.client_name FROM marketplace.request r WHERE r.id = mb.request_id) END AS client_name"
+        " WHERE d.request_id = mb.request_id) OR EXISTS (SELECT 1 FROM marketplace.request_client c"
+        " WHERE c.request_id = mb.request_id) AS identity_disclosed"
         " FROM marketplace.my_bids mb"
     )
     params: dict = {}
@@ -325,10 +326,10 @@ async def get_disclosed_identity(
     conn: Session = Depends(tenant_conn),
 ) -> dict:
     """
-    The borrower's identity, before acceptance, for a bank that bid with its name on a
-    request whose borrower agreed to that (db/107, contract 1.11.0). RLS returns only the
-    caller's own bank's row; 404 when there is none (anonymous bank, no consent, or not
-    received yet), the same shape as get_bid_reveal.
+    What this bank may know about the client before acceptance: the items every bank sees from
+    posting (request_client, db/113) and those sent to it because it bid with its name
+    (identity_disclosure, db/107). Which items, and when, is set by Ficium and agreed to by the
+    client; a missing item is null. RLS limits both to what the caller may see; 404 when none.
     """
     if not claims.get("institution_id"):
         raise HTTPException(status_code=403, detail="No institution context.")
@@ -338,11 +339,17 @@ async def get_disclosed_identity(
         raise HTTPException(status_code=404, detail="No identity disclosed for this request.") from None
     row = conn.execute(
         text("""
-            SELECT request_id, bid_id, full_name, email, phone, address, date_of_birth,
-                   document_number, disclosed_at
-              FROM marketplace.identity_disclosure
-             WHERE request_id = CAST(:rid AS uuid)
-               AND institution_id = CAST(:iid AS uuid)
+            SELECT r.id AS request_id, d.bid_id,
+                   coalesce(d.full_name, c.full_name) AS full_name, coalesce(d.email, c.email) AS email,
+                   coalesce(d.phone, c.phone) AS phone, coalesce(d.address, c.address) AS address,
+                   coalesce(d.date_of_birth, c.date_of_birth) AS date_of_birth,
+                   coalesce(d.document_number, c.document_number) AS document_number,
+                   coalesce(d.disclosed_at, c.received_at) AS disclosed_at
+              FROM (SELECT CAST(:rid AS uuid) AS id) r
+              LEFT JOIN marketplace.identity_disclosure d
+                ON d.request_id = r.id AND d.institution_id = CAST(:iid AS uuid)
+              LEFT JOIN marketplace.request_client c ON c.request_id = r.id
+             WHERE d.request_id IS NOT NULL OR c.request_id IS NOT NULL
         """),
         {"rid": request_id, "iid": claims["institution_id"]},
     ).fetchone()
