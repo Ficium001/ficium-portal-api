@@ -85,27 +85,44 @@ GET /v1/requests?product_type=personal_loan&limit=20
   ]
 }
 
-# 2. Submit a bid
+# 2. Submit a bid. Rates are fractions: 0.0875 is 8.75 % a year.
 POST /v1/bids
+Idempotency-Key: los-2026-000123        # 8 to 100 characters; makes a retry safe
 {
   "request_id": "3f8a1b2c-...",
-  "rate": 8.75,
+  "rate": 0.0875,
   "rate_type": "fixed",
   "amount_offered": 250000,
   "term_months": 60,
   "rate_valid_days": 30,
-  "conditions": "Subject to satisfactory credit check and income verification."
+  "conditions": "Subject to satisfactory credit check and income verification.",
+  "fee_structure": {
+    "fees": [
+      {"label": "Processing fee", "type": "percent", "value": 1, "when": "upfront"},
+      {"label": "Account fee", "type": "fixed", "value": 100, "when": "monthly"}
+    ],
+    "reference": {"code": "PLR", "margin_pct": 1.5},   # optional; one of your active reference rates
+    "late_charges": "2 % a year on the late amount"    # optional; required in some markets
+  }
 }
 
-# Response (201)
-{
-  "id": "bid-uuid",
-  "request_id": "3f8a1b2c-...",
-  "status": "submitted",
-  "submitted_at": "2026-07-01T10:23:00Z",
-  "expires_at": "2026-07-31T10:23:00Z"
-}
+# 201: the client has the offer
+{"id": "bid-uuid", "action_id": "...", "status": "submitted"}
+
+# 202: your bank asks for a second person on offers (Setup > Controls). Somebody other than
+# the person who asked for the API key approves it in the portal; then it is in GET /v1/bids.
+{"id": null, "action_id": "...", "status": "pending_approval"}
+
+# 409 / 422: refused, with the reason in "detail"
+
+# 3. Improve a live bid (better for the client only, before the window closes)
+POST /v1/bids/{id}/improve
+{"rate": 0.085}
 ```
+
+Ficium works out the monthly repayment, total cost and APR from the rate, amount, term and
+fees, and returns them in `fee_structure.quote` on `GET /v1/bids`. State every fee: an
+unknown field in `fee_structure` is refused, because the APR would leave it out.
 
 ### 3b. Advance a pipeline stage
 

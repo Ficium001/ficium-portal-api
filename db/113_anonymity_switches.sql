@@ -68,9 +68,14 @@ COMMENT ON TABLE marketplace.request_client IS
   'Identifying items banks may see from posting, each agreed to by the client. No row: anonymous. Deleted when the request ends or is accepted.';
 ALTER TABLE marketplace.request_client ENABLE ROW LEVEL SECURITY;
 ALTER TABLE marketplace.request_client FORCE  ROW LEVEL SECURITY;
--- Whoever may see the request (bank, product scope): the request's own policy decides.
+-- Whoever may see the request (its own policy decides), while bidding is open; after that, only a
+-- bank whose offer the client can still accept.
 CREATE POLICY request_client_read ON marketplace.request_client FOR SELECT TO authenticated
-  USING (EXISTS (SELECT 1 FROM marketplace.request r WHERE r.id = request_id));
+  USING (EXISTS (SELECT 1 FROM marketplace.request r
+                  WHERE r.id = request_client.request_id
+                    AND (r.status IN ('open', 'bidding')
+                         OR EXISTS (SELECT 1 FROM marketplace.bid b
+                                     WHERE b.request_id = r.id AND b.status IN ('submitted', 'under_review')))));
 CREATE POLICY request_client_service ON marketplace.request_client FOR ALL TO portal_service USING (true) WITH CHECK (true);
 REVOKE ALL ON marketplace.request_client FROM PUBLIC, anon, authenticated, ci_readonly;
 GRANT SELECT ON marketplace.request_client TO authenticated;

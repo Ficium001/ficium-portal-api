@@ -66,6 +66,9 @@ _ELIGIBLE_SQL = """
        AND pc.enabled = true
      WHERE c.enabled = true
        AND institution.is_live(c.institution_id)
+       -- Its own country only (db/111); the bid guard refuses anything else anyway.
+       AND institution.home_market(c.institution_id) =
+           (SELECT r.country FROM marketplace.request r WHERE r.id = CAST(:rid AS uuid))
        -- product_codes picks what goes to the bank's own decision engine. In rules mode the
        -- rules name their products, so it does not apply (the portal hides it there).
        AND (c.decision_mode = 'rules' OR c.product_codes IS NULL

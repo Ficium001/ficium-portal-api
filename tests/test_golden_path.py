@@ -348,6 +348,15 @@ def test_golden_path(journey: Journey) -> None:
             {"i": j.bank},
         )
 
+    # The bank may bid only on products Ficium licensed to it (db/111). Which ones is a
+    # commercial setting; for this run it is licensed for the product the journey uses.
+    j.sql(
+        """INSERT INTO institution.product_config (institution_id, product_id, enabled)
+           SELECT CAST(:i AS uuid), p.id, true FROM catalog.product p WHERE p.code = 'personal_loan'
+           ON CONFLICT (institution_id, product_id) DO UPDATE SET enabled = true""",
+        {"i": j.bank},
+    )
+
     # 1 ── Borrower publishes a request (signed contract event) ───────────────
     j.say("1. Borrower publishes a personal loan request")
     env = {

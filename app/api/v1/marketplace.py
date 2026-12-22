@@ -20,14 +20,18 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from ...core.autobid_facts import REQUEST_SQL, request_object
-from ...core.bidding import BidInput, BidPlacementError, place_bid
+from ...core.bidding import refusal
 from ...core.booking import (
     BookingInput,
     ClosureInput,
@@ -38,10 +42,12 @@ from ...core.booking import (
 )
 from ...core.credit_decision import CreditDecisionInput, has_decision_permission, record_decision
 from ...core.db import service_session as _svc
+from ...core.db import tenant_session
 from ...core.live import require_live_api
 from ...core.ratelimit import limiter
 from ...core.webhooks import dispatch_event
 from ...deps import api_or_jwt_claims, require_scope
+from ..bids import FeeStructure, ImproveBody
 from ..pipeline import documents_gate
 
 router = APIRouter(prefix="/v1", tags=["v1-public-api"])
@@ -80,6 +86,7 @@ def list_requests(
     iid = _institution_id_from_claims(claims)
     where = """
         WHERE r.status = 'bidding' AND r.bid_window_closes_at > now()
+          AND r.country = institution.home_market(CAST(:iid AS uuid))
           AND EXISTS (SELECT 1 FROM institution.product_config pc
                        WHERE pc.institution_id = CAST(:iid AS uuid)
                          AND pc.product_id = r.product_id AND pc.enabled = true)
@@ -147,7 +154,8 @@ def list_bids(
                 SELECT
                     b.id, b.request_id, b.status,
                     b.rate, b.rate_type, b.amount_offered, b.term_months,
-                    b.rate_valid_days, b.conditions, b.submitted_at, b.expires_at,
+                    b.rate_valid_days, b.conditions, b.fee_structure, b.submitted_at, b.expires_at,
+                    marketplace.accept_by(b.id) AS accept_by, b.version, b.closed_reason, r.currency,
                     coalesce(r.params ->> 'app_product_type',
                              integration.app_type_for_product(p.code)) AS product_type,
                     r.amount AS amount_requested, r.ficium_risk_tier
@@ -180,69 +188,102 @@ def list_bids(
 # ---------------------------------------------------------------------------
 
 class BidSubmitRequest(BaseModel):
-    request_id: str
+    request_id: uuid.UUID
     # A fraction, as every bid is stored and shown: 0.0875 = 8.75 % a year. Was gt=0, lt=100,
     # which let a bank send 8.75 meaning 8.75 % and have it shown as 875 %.
     rate: float = Field(..., gt=0, le=1, description="Annual rate as a fraction: 0.0875 = 8.75 %")
     rate_type: str = Field(..., pattern="^(fixed|variable)$")
     amount_offered: float = Field(..., gt=0)
-    term_months: int = Field(..., gt=0)
+    term_months: int = Field(..., gt=0, le=600)
     rate_valid_days: int = Field(default=30, ge=1, le=365)
     conditions: str | None = Field(default=None, max_length=2000)
-    fee_structure: dict | None = None
+    # {"fees": [{"label", "type": fixed|percent, "value", "when": upfront|monthly}],
+    #  "reference": {"code", "margin_pct"}, "late_charges": "..."}. Ficium adds "quote".
+    fee_structure: FeeStructure | None = None
 
 
-@router.post("/bids", status_code=201,
+class BidImproveRequest(ImproveBody):
+    """Only better terms for the client: a lower rate or fee, a higher amount, or longer validity with one of them."""
+
+
+def _send(claims: dict[str, Any], category: str, rtype: str, rid: str, payload: dict[str, Any],
+          idempotency_key: str | None) -> JSONResponse:
+    """One bid action, under the bank's own four-eyes switch (Setup > Controls).
+
+    201 = it took effect. 202 = a second person in the bank must approve it in the portal
+    first; look for it in GET /v1/bids. The maker of record is the person who asked for the
+    API key, so somebody else has to approve.
+    """
+    if idempotency_key:
+        if not 8 <= len(idempotency_key) <= 100:
+            raise HTTPException(status_code=422, detail="Idempotency-Key must be 8 to 100 characters.")
+        payload["idempotency_key"] = idempotency_key
+    try:
+        if claims.get("key_id"):
+            with _svc() as conn:
+                res = conn.execute(
+                    text("SELECT marketplace.submit_for_key(CAST(:k AS uuid), :c, CAST(:p AS jsonb))"),
+                    {"k": claims["key_id"], "c": category, "p": json.dumps(payload)},
+                ).scalar_one()
+                conn.commit()
+        else:  # a person's token: the same path as the portal
+            with tenant_session(claims) as conn:
+                aid = conn.execute(
+                    text("SELECT institution.submit_for_approval(:c, :t, CAST(:rid AS uuid), CAST(:p AS jsonb))"),
+                    {"c": category, "t": rtype, "rid": rid, "p": json.dumps({**payload, "submitted_via": "api"})},
+                ).scalar()
+                row = conn.execute(text("""
+                    SELECT a.status, b.id AS bid_id FROM governance.action a
+                      LEFT JOIN marketplace.bid b ON b.via_action_id = a.id WHERE a.id = :a"""), {"a": aid}).one()
+                conn.commit()
+                res = {"action_id": str(aid), "bid_id": str(row.bid_id) if row.bid_id else payload.get("bid_id"),
+                       "status": "executed" if row.status == "approved" else row.status}
+    except DBAPIError as exc:
+        raise refusal(exc) from exc
+    live = res["status"] == "executed"
+    return JSONResponse(status_code=201 if live else 202, content={
+        "id": res.get("bid_id"), "action_id": res["action_id"],
+        "status": "submitted" if live else ("pending_approval" if res["status"] == "pending" else res["status"]),
+    })
+
+
+@router.post("/bids", status_code=201, response_model=None,
              dependencies=[Depends(require_scope("bids:write")), Depends(require_live_api)])
 @limiter.limit("60/minute")  # tighter than global default — bid writes are the key abuse vector
 def submit_bid(
     request: Request,  # required by slowapi's per-route limiter
     body: Annotated[BidSubmitRequest, Body()],
     claims: dict[str, Any] = Depends(api_or_jwt_claims),
-) -> dict:
+    idempotency_key: Annotated[str | None, Header()] = None,
+) -> JSONResponse:
     """
-    Submit a bid on a marketplace request from an institution system.
-    Validates the request is open, bid window is active, no duplicate bid
-    exists, and the institution is configured to bid on this product —
-    all via app.core.bidding.place_bid, the single canonical bid-placement
-    path shared with the portal UI and the auto-bid worker.
+    Submit a bid on a marketplace request from an institution system. The same rules as the
+    portal and Autobid (db/111): open request, licensed product, the bank's limits, one offer
+    per request, valid fees. Send an Idempotency-Key to make a retry safe.
+
+    No webhook here: 'bid.accepted' means the BORROWER accepted, and the caller already has
+    the result in this response.
     """
-    iid = _institution_id_from_claims(claims)
+    _institution_id_from_claims(claims)
+    p = body.model_dump(mode="json", exclude_none=True)
+    if body.conditions:
+        p["conditions"] = {"text": body.conditions}
+    return _send(claims, "bid.submit", "request", p["request_id"], p, idempotency_key)
 
-    bid = BidInput(
-        request_id=body.request_id,
-        institution_id=iid,
-        rate=body.rate,
-        rate_type=body.rate_type,
-        amount_offered=body.amount_offered,
-        term_months=body.term_months,
-        rate_valid_days=body.rate_valid_days,
-        conditions=body.conditions,
-        fee_structure=body.fee_structure,
-        submitted_via="api",
-    )
 
-    with _svc() as conn:
-        try:
-            result = place_bid(conn, bid)
-        except BidPlacementError as e:
-            raise HTTPException(status_code=e.status_code, detail=e.detail) from e
-        conn.commit()
-
-    response = {
-        "id": result.id,
-        "request_id": body.request_id,
-        "status": result.status,
-        "submitted_at": result.submitted_at,
-    }
-
-    # No webhook here. This used to send 'bid.accepted', which means the BORROWER
-    # accepted the bid, to a system that had only just submitted it; and it was
-    # scheduled with asyncio.create_task from a sync endpoint, which raises after
-    # the bid is committed (500 -> client retries -> duplicate-bid error).
-    # The caller already has the result in this response.
-
-    return response
+@router.post("/bids/{bid_id}/improve", status_code=201, response_model=None,
+             dependencies=[Depends(require_scope("bids:write")), Depends(require_live_api)])
+@limiter.limit("60/minute")
+def improve_bid(
+    request: Request,
+    bid_id: uuid.UUID,
+    body: Annotated[BidImproveRequest, Body()],
+    claims: dict[str, Any] = Depends(api_or_jwt_claims),
+    idempotency_key: Annotated[str | None, Header()] = None,
+) -> JSONResponse:
+    """Better terms on a live bid, before the window closes; once per bid in most markets."""
+    _institution_id_from_claims(claims)
+    return _send(claims, "bid.improve", "bid", str(bid_id), {**body.payload(), "bid_id": str(bid_id)}, idempotency_key)
 
 
 # ---------------------------------------------------------------------------

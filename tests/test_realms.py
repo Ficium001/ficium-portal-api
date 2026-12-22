@@ -166,6 +166,8 @@ class FakeKeycloak:
         if m == "GET" and path.endswith("/roles"):
             return httpx.Response(200, json=[{"name": n, "id": n} for n in
                                              ("manage-users", "view-users", "view-events", "x")])
+        if m == "POST" and "/scope-mappings/" in path:
+            return httpx.Response(204)
         if m == "POST" and "/role-mappings/" in path:
             return httpx.Response(500 if self.fail_roles else 204)
         if m == "PUT" and len(parts) == 1:
@@ -185,6 +187,10 @@ def test_create_bank_realm_and_grant_the_provisioner() -> None:
     assert "bank-absa" in fake.realms
     grant = "/admin/realms/bank-absa/users/sa-1/role-mappings/clients/realm-management-id"
     assert ("POST", grant) in fake.calls
+    # full scope is off: the roles must be in the token's scope too, or user creation is 403
+    scope = ("/admin/realms/bank-absa/clients/ficium-provisioner-id"
+             "/scope-mappings/clients/realm-management-id")
+    assert ("POST", scope) in fake.calls
 
 
 def test_create_is_idempotent_for_the_same_bank() -> None:

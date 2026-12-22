@@ -74,6 +74,7 @@ FOUR_EYES_OPS = frozenset({
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
     "api_channel.resume",
     "doc_type.set",
+    "market.set",
 })
 MAX_WAIVER_DAYS = 180
 
@@ -910,6 +911,59 @@ def _q_four_eyes_controls(conn: Session, args: dict, actor: str) -> list[dict]:
     return [{**dict(r), "ficium_locked": r["ficium_reason"] is not None} for r in rows]
 
 
+APR_METHODS = ("nominal", "effective")
+
+
+def _q_markets_list(conn: Session, args: dict, actor: str) -> list[dict]:
+    """Every country's bidding rules (catalog.market_rule, db/111)."""
+    return [dict(r) for r in conn.execute(text("""
+        SELECT c.code AS country, c.name, c.currency, m.status, m.apr_label, m.apr_note, m.apr_method,
+               m.reviewed_by, m.reviewed_at, m.updated_at,
+               (SELECT count(*) FROM marketplace.bid b JOIN marketplace.request r ON r.id = b.request_id
+                 WHERE r.country = c.code AND b.status IN ('submitted', 'under_review')) AS live_offers
+          FROM catalog.market_rule m JOIN catalog.country c ON c.code = m.country
+         ORDER BY (m.status = 'live') DESC, c.name
+    """)).mappings().all()]
+
+
+def _c_market_set(conn: Session, args: dict, ctx: dict) -> dict:
+    """How one country names, explains and works out the yearly cost of a loan. Four-eyes.
+
+    Offers already made keep the name and figure they were made with (both are stored in the
+    offer), so this never changes what a borrower was shown. It cannot open a country.
+    """
+    country = str(args.get("country") or "")
+    if not re.fullmatch(r"[A-Z]{2}", country):
+        raise ChannelError(422, "invalid_field", "country must be a 2-letter code")
+    label, note = (str(args.get(k) or "").strip() for k in ("apr_label", "apr_note"))
+    if not 2 <= len(label) <= 30 or not label.isprintable():
+        raise ChannelError(422, "invalid_field", "apr_label must be 2-30 characters on one line")
+    if len(note) > 300 or not note.isprintable():
+        raise ChannelError(422, "invalid_field", "apr_note must be at most 300 characters on one line")
+    method = args.get("apr_method")
+    if method not in APR_METHODS:
+        raise ChannelError(422, "invalid_field", "apr_method must be nominal or effective")
+    reason = _reason(args.get("reason"))
+    before = conn.execute(text("""
+        SELECT apr_label, apr_note, apr_method FROM catalog.market_rule WHERE country = :c FOR UPDATE
+    """), {"c": country}).mappings().first()
+    if before is None:
+        raise ChannelError(404, "not_found", "Country not found.")
+    after = {"apr_label": label, "apr_note": note, "apr_method": method}
+    if dict(before) == after:
+        raise ChannelError(409, "unchanged", "Nothing would change.")
+    conn.execute(text("""
+        UPDATE catalog.market_rule
+           SET apr_label = :apr_label, apr_note = :apr_note, apr_method = :apr_method,
+               updated_at = now(), updated_by = CAST(:by AS uuid)
+         WHERE country = :c
+    """), {**after, "by": ctx["checker"], "c": country})
+    _audit(conn, ctx["checker"], "market.changed", "market_rule", None, None,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "country": country, "before": dict(before), "after": after})
+    return {"country": country, **after}
+
+
 def _lockable(conn: Session, category: Any) -> dict:
     cat = str(category or "")
     if not re.fullmatch(r"[a-z_]+\.[a-z_]+", cat) or cat.startswith("four_eyes."):
@@ -1187,6 +1241,7 @@ def _q_commission_preview(conn: Session, args: dict, actor: str) -> dict:
 SYNC_QUERIES["commission.preview"] = _q_commission_preview
 SYNC_QUERIES["four_eyes.controls"] = _q_four_eyes_controls
 SYNC_QUERIES["marketplace.settings"] = _q_marketplace_settings
+SYNC_QUERIES["markets.list"] = _q_markets_list
 
 
 def _c_commission_set(conn: Session, args: dict, ctx: dict) -> dict:
@@ -1603,6 +1658,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "document.review": _c_document_review,
     "document.register": _c_document_register,
     "doc_type.set": _c_doc_type_set,
+    "market.set": _c_market_set,
     "waiver.grant": _c_waiver_grant,
     "waiver.revoke": _c_waiver_revoke,
     "institution.approve": _c_institution_approve,

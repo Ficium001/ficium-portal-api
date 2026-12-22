@@ -407,8 +407,17 @@ def test_client_details_are_replaced_on_every_publish_and_shown_to_bank_users(w:
 def test_client_details_are_read_only_for_banks_and_closed_to_ci(w: World) -> None:
     _details(w, full_name="Sam Sample")
     visible = "SELECT (SELECT count(*) FROM marketplace.request) AS r, (SELECT count(*) FROM marketplace.request_client) AS c"
-    for who in ("asha", "eve"):
-        assert _as_bank(w, who, visible) == [{"r": 1, "c": 1}]
+    w.offer(w.a)
+    # A bank that may see the request (db/111: it bid, or offers the product) sees the details; another sees neither.
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
+    assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
+    # Bidding closed, the client still choosing: only a bank with a live offer keeps them.
+    with w.triggers_off():
+        w.q("UPDATE marketplace.request SET status = 'closed' WHERE id = %s", w.request)
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
+    assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
+    w.q("UPDATE marketplace.bid SET status = 'withdrawn', withdraw_reason = 'x' WHERE request_id = %s", w.request)
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 0}]
     assert w.q("SELECT has_table_privilege('ci_readonly', 'marketplace.request_client', 'SELECT')") is False
     assert w.q("SELECT has_table_privilege('authenticated', 'marketplace.request_client', 'INSERT,UPDATE,DELETE')") is False
 
