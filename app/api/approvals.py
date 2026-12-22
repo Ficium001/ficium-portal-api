@@ -15,8 +15,10 @@ import json
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from ..core.bidding import refusal
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
 from ..core.roles import INSTITUTION_ADMIN_ROLES
@@ -329,19 +331,22 @@ async def submit_for_approval(
                 ),
             )
 
-    result = conn.execute(
-        text("""
-            SELECT institution.submit_for_approval(
-                :cat, :rtype, :rid, CAST(:payload AS jsonb)
-            ) AS action_id
-        """),
-        {
-            "cat":     action_category,
-            "rtype":   body["resource_type"],
-            "rid":     resource_id,
-            "payload": json.dumps(body.get("payload", {})),
-        },
-    ).fetchone()
+    try:
+        result = conn.execute(
+            text("""
+                SELECT institution.submit_for_approval(
+                    :cat, :rtype, :rid, CAST(:payload AS jsonb)
+                ) AS action_id
+            """),
+            {
+                "cat":     action_category,
+                "rtype":   body["resource_type"],
+                "rid":     resource_id,
+                "payload": json.dumps(body.get("payload", {})),
+            },
+        ).fetchone()
+    except DBAPIError as exc:
+        raise refusal(exc) from exc
     if result is None:
         raise HTTPException(
             status_code=500,
@@ -387,6 +392,9 @@ async def approve_action(
             why = msg.split("BID_OUTSIDE_PRODUCT_LIMITS: ", 1)[1].split("\n")[0]
             raise HTTPException(status_code=422,
                                 detail=f"This bid is outside your product limits: {why}.") from e
+        if "BID_REFUSED: " in msg:
+            # db/111: it stopped being an offer the bank can make while it waited.
+            raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"result": result.res if result else None}
 

@@ -92,6 +92,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -140,6 +141,27 @@ class BidPlacementError(Exception):
         self.status_code = status_code
         self.detail = detail
         super().__init__(detail)
+
+
+_REFUSALS = {  # marker in the database message -> (status, wording; {} = the rest of the message)
+    "BID_REFUSED: ": (409, "{}"),
+    "BID_OUTSIDE_PRODUCT_LIMITS: ": (422, "This offer is outside your product limits: {}."),
+    "This institution cannot bid yet: ": (409, "Your bank cannot bid yet: {}."),
+}
+
+
+def refusal(exc: Exception) -> HTTPException:
+    """The database's reason for refusing a bid, as the answer to send. Anything that is not
+    a business rule stays an error (re-raised by the caller's `raise ... from`)."""
+    msg = str(getattr(exc, "orig", exc)).split("\n")[0]
+    for marker, (code, wording) in _REFUSALS.items():
+        if marker in msg:
+            return HTTPException(status_code=code, detail=wording.format(msg.split(marker, 1)[1]))
+    if "You do not have access to" in msg:
+        return HTTPException(status_code=403, detail="You do not have access to this action.")
+    if "Not an active institution member" in msg:
+        return HTTPException(status_code=403, detail="Not an active member of a bank.")
+    raise exc
 
 
 def _encode_conditions(value: dict[str, Any] | str | None) -> str:

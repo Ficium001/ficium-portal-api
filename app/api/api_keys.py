@@ -133,7 +133,7 @@ def create_key(
                 (institution_id, label, key_prefix, key_hash, key_hmac,
                  scopes, active, mc_status, requested_by, expires_at)
             VALUES
-                (CAST(:iid AS uuid), :label, :prefix, :hash, '',
+                (CAST(:iid AS uuid), :label, :prefix, :hash, :hash,
                  CAST(:scopes AS text[]), false, 'pending_approval',
                  CAST(:uid AS uuid), {expires_sql})
             RETURNING id, label, key_prefix, scopes, mc_status, created_at, expires_at

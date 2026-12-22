@@ -364,6 +364,13 @@ class RealmAdmin:
                        json=want)
         if r.status_code not in (200, 204):
             raise IdentityError(502, "identity_error", "Could not give the provisioner its roles.")
+        # The provisioner has full scope off, so its token carries only roles in its scope
+        # too (as realm ficium's CUTOVER step 4). Without this, user creation is 403.
+        r = self._call("POST", f"/{realm}/clients/{prov_id}/scope-mappings/clients/{mgmt_id}",
+                       json=want)
+        if r.status_code not in (200, 204):
+            raise IdentityError(502, "identity_error",
+                                "Could not put the provisioner's roles in its token.")
 
     def apply_policy(self, realm: str, policy: SecurityPolicy) -> None:
         r = self._call("PUT", f"/{realm}", json=realm_settings(policy))

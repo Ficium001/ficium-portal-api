@@ -70,7 +70,9 @@ def test_keycloak_caller_gets_bank_context_and_name() -> None:
     claims = {"sub": SUB, "idp": "keycloak", "email": "k@example.com",
               "user_role": "institution_admin", "institution_id": INST,
               "member_id": MEMBER, "module_permissions": ["inst:deals"]}
-    conn = _Conn({"member_id": MEMBER, "full_name": "Namara Jeebun", "email": "k@example.com"})
+    conn = _Conn({"member_id": MEMBER, "full_name": "Namara Jeebun", "email": "k@example.com",
+                  "country": "MU", "currency": "MUR", "locale": "en-MU",
+                  "id_document_label": "NIC"})
     r = _client(claims, conn).get("/session")
     assert r.status_code == 200
     body = r.json()
@@ -79,15 +81,19 @@ def test_keycloak_caller_gets_bank_context_and_name() -> None:
         "user_role": "institution_admin", "institution_id": INST, "member_id": MEMBER,
         "module_permissions": ["inst:deals"], "display_name": "Namara Jeebun",
         "idle_timeout_minutes": 5,           # the bank's policy; {} = the default
+        "market": {"country": "MU", "currency": "MUR", "locale": "en-MU",
+                  "id_document_label": "NIC"},
     }
-    assert conn.calls == [{"sub": SUB}]
+    assert conn.calls == [{"sub": SUB}, {"iid": INST}]
 
 
 def test_ficium_auth_caller_keeps_token_values() -> None:
     claims = {"sub": SUB, "idp": "ficium-auth", "email": "a@example.com",
               "user_role": "member", "institution_id": INST, "display_name": "From Token",
               "module_permissions": []}
-    conn = _Conn({"member_id": MEMBER, "full_name": "From DB", "email": "db@example.com"})
+    conn = _Conn({"member_id": MEMBER, "full_name": "From DB", "email": "db@example.com",
+                  "country": "MU", "currency": "MUR", "locale": "en-MU",
+                  "id_document_label": "NIC"})
     body = _client(claims, conn).get("/session").json()
     assert body["display_name"] == "From Token"     # token value wins
     assert body["email"] == "a@example.com"

@@ -175,7 +175,16 @@ def _seed_catalog_and_request(cur) -> tuple[str, str]:
            status, bid_window_opens_at, bid_window_closes_at, source, idempotency_key)
         VALUES (%s,%s,%s,'MU','MUR',500000,36,'bidding',now(),now()+interval '1 day','app',%s)
     """, (req, str(uuid.uuid4()), prod, "zz-" + req))
+    license_product(cur, MCB_INSTITUTION_ID, prod)
     return req, prod
+
+
+def license_product(cur, institution_id: str, product_id: str) -> None:
+    """A bank bids only on products it is licensed for (db/111 trg_guard_bid_market)."""
+    cur.execute("""
+        INSERT INTO institution.product_config (institution_id, product_id, enabled)
+        VALUES (%s, %s, true) ON CONFLICT (institution_id, product_id) DO UPDATE SET enabled = true
+    """, (institution_id, product_id))
 
 
 # ===========================================================================
@@ -289,7 +298,7 @@ class TestPortalBidding:
                     INSERT INTO marketplace.bid
                       (request_id, institution_id, rate, rate_type, amount_offered,
                        term_months, submitted_via, idempotency_key)
-                    VALUES (%s,%s,7.5,'fixed',500000,36,'portal',%s)
+                    VALUES (%s,%s,0.075,'fixed',500000,36,'portal',%s)
                 """, (req, MCB_INSTITUTION_ID, "zzbid-" + req))
 
     def test_bid_submission_queues_for_a_second_person(self):
@@ -299,7 +308,7 @@ class TestPortalBidding:
                                  institution_id=MCB_INSTITUTION_ID)
             action_id = scalar(cur, """
                 SELECT institution.submit_for_approval('bid.submit', 'request', %s, %s::jsonb)
-            """, (req, json.dumps({"request_id": req, "rate": 7.5, "rate_type": "fixed",
+            """, (req, json.dumps({"request_id": req, "rate": 0.075, "rate_type": "fixed",
                                    "amount_offered": 500000, "term_months": 36})))
             assert scalar(cur, "SELECT status FROM governance.action WHERE id = %s",
                           (action_id,)) == "pending"
@@ -317,7 +326,7 @@ class TestPortalBidding:
                     INSERT INTO marketplace.bid
                       (request_id, institution_id, rate, rate_type, amount_offered,
                        term_months, submitted_via, idempotency_key)
-                    VALUES (%s, %s, 5.0,'fixed',500000,36,'portal',%s)
+                    VALUES (%s, %s, 0.050,'fixed',500000,36,'portal',%s)
                 """, (req, str(uuid.uuid4()), "evil-" + req))
 
     def test_bid_acceptance_reveals_phase2_pii(self):
@@ -336,7 +345,7 @@ class TestPortalBidding:
                 INSERT INTO marketplace.bid
                   (request_id, institution_id, rate, rate_type, amount_offered,
                    term_months, submitted_via, idempotency_key)
-                VALUES (%s,%s,7.5,'fixed',500000,36,'portal',%s)
+                VALUES (%s,%s,0.075,'fixed',500000,36,'portal',%s)
                 RETURNING id
             """, (req, MCB_INSTITUTION_ID, "zzbid2-" + req))
             bid_id = str(cur.fetchone()[0])
@@ -379,14 +388,14 @@ class TestPortalBidding:
         """Calling accept_bid twice on an already-accepted request must raise."""
         with rolled_back_tx(PORTAL_DSN) as cur:
             consumer_id = str(uuid.uuid4())
-            req, _      = _seed_catalog_and_request(cur)
+            req, prod = _seed_catalog_and_request(cur)
             cur.execute("UPDATE marketplace.request SET consumer_id = %s WHERE id = %s",
                         (consumer_id, req))
             cur.execute("""
                 INSERT INTO marketplace.bid
                   (request_id, institution_id, rate, rate_type, amount_offered,
                    term_months, submitted_via, idempotency_key)
-                VALUES (%s,%s,7.0,'fixed',500000,36,'portal',%s)
+                VALUES (%s,%s,0.070,'fixed',500000,36,'portal',%s)
                 RETURNING id
             """, (req, MCB_INSTITUTION_ID, "zzdup-" + req))
             bid_id = str(cur.fetchone()[0])
@@ -401,11 +410,12 @@ class TestPortalBidding:
                 VALUES (%s,'ZZ_BANK_B','ZZ Bank B','bank','MU',true,'approved','b@zz.mu')
             """, (bank_b,))
             make_compliant(cur, bank_b)
+            license_product(cur, bank_b, prod)
             cur.execute("""
                 INSERT INTO marketplace.bid
                   (request_id, institution_id, rate, rate_type, amount_offered,
                    term_months, submitted_via, idempotency_key)
-                VALUES (%s,%s,6.5,'fixed',500000,36,'portal',%s) RETURNING id
+                VALUES (%s,%s,0.065,'fixed',500000,36,'portal',%s) RETURNING id
             """, (req, bank_b, "zzdup2-" + req))
             other_bid = str(cur.fetchone()[0])
 
@@ -951,7 +961,7 @@ class TestComplianceGate:
                 INSERT INTO marketplace.bid
                   (request_id, institution_id, rate, rate_type, amount_offered,
                    term_months, submitted_via, idempotency_key)
-                VALUES (%s,%s,7.0,'fixed',500000,36,'portal',%s)
+                VALUES (%s,%s,0.070,'fixed',500000,36,'portal',%s)
             """, (req, bare, "zzbare-" + req), "cannot bid yet")
 
 
