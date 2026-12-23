@@ -68,15 +68,12 @@ def client(visible: bool = True, error: str | None = None):
     try:
         with (
             patch.object(mp, "service_session", service),
-            patch.object(mp, "dispatch_event", lambda *a, **k: _noop()),
+            patch.object(mp, "queue_event") as queued,
         ):
+            svc.queued = queued
             yield TestClient(app, raise_server_exceptions=False), svc
     finally:
         app.dependency_overrides.clear()
-
-
-async def _noop() -> None:
-    return None
 
 
 def test_decline_records_per_institution_and_audits():
@@ -86,6 +83,8 @@ def test_decline_records_per_institution_and_audits():
     assert r.json()["status"] == "declined"
     assert any("marketplace.decline_request" in q for q in svc.sql)
     assert any("'request.decline'" in q for q in svc.sql)
+    svc.queued.assert_called_once_with(
+        svc, INST, "request.rejected", {"request_id": RID, "reason": "Outside our criteria."})
     # never cancels the request for everyone
     assert not any("UPDATE marketplace.request" in q for q in svc.sql)
 

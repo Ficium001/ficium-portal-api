@@ -68,7 +68,7 @@ VALID_STAGE_KEYS = {
 
 # ── GET /pipelines/templates ───────────────────────────────────────────────────
 @router.get("")
-async def list_templates(
+def list_templates(
     claims: dict    = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -101,7 +101,7 @@ async def list_templates(
 
 # ── POST /pipelines/templates ──────────────────────────────────────────────────
 @router.post("", status_code=201, dependencies=[Depends(_admin_only)])
-async def create_template(
+def create_template(
     body:   dict = Body(...),
     claims: dict = Depends(current_claims),
 ) -> dict:
@@ -211,7 +211,7 @@ async def create_template(
 
 # ── GET /pipelines/templates/{id} ─────────────────────────────────────────────
 @router.get("/{template_id}")
-async def get_template(
+def get_template(
     template_id: str,
     claims:      dict    = Depends(current_claims),
     conn:        Session = Depends(tenant_conn),
@@ -246,7 +246,7 @@ async def get_template(
 
 # ── PUT /pipelines/templates/{id} ─────────────────────────────────────────────
 @router.put("/{template_id}", dependencies=[Depends(_admin_only)])
-async def update_template(
+def update_template(
     template_id: str,
     body:        dict = Body(...),
     claims:      dict = Depends(current_claims),
@@ -310,7 +310,7 @@ async def update_template(
 
 # ── POST /pipelines/templates/{id}/stages ─────────────────────────────────────
 @router.post("/{template_id}/stages", status_code=201, dependencies=[Depends(_admin_only)])
-async def add_stage(
+def add_stage(
     template_id: str,
     body:        dict = Body(...),
     claims:      dict = Depends(current_claims),
@@ -378,7 +378,7 @@ async def add_stage(
 
 # ── PUT /pipelines/templates/{id}/stages/{sid} ────────────────────────────────
 @router.put("/{template_id}/stages/{stage_id}", dependencies=[Depends(_admin_only)])
-async def update_stage(
+def update_stage(
     template_id: str,
     stage_id:    str,
     body:        dict = Body(...),
@@ -441,7 +441,7 @@ async def update_stage(
 
 # ── DELETE /pipelines/templates/{id}/stages/{sid} ─────────────────────────────
 @router.delete("/{template_id}/stages/{stage_id}", dependencies=[Depends(_admin_only)])
-async def delete_stage(
+def delete_stage(
     template_id: str,
     stage_id:    str,
     claims:      dict = Depends(current_claims),
@@ -469,7 +469,9 @@ async def delete_stage(
                 detail="Deals already use this stage, so it can't be deleted. Rename it, or "
                        "switch this workflow off and create a new one.") from exc
 
-        # Renumber remaining stages to stay contiguous
+        # Renumber the rest. In two steps, through negative numbers: a position is unique in its
+        # workflow at every moment, so one UPDATE failed whenever a stage moved up before the one
+        # ahead of it had made room.
         sconn.execute(text("""
             WITH ranked AS (
                 SELECT id, ROW_NUMBER() OVER (ORDER BY position) AS new_pos
@@ -477,8 +479,12 @@ async def delete_stage(
                 WHERE template_id = :tid AND institution_id = :iid
             )
             UPDATE institution.pipeline_stage_def s
-            SET position = ranked.new_pos
+            SET position = -ranked.new_pos
             FROM ranked WHERE s.id = ranked.id
+        """), {"tid": template_id, "iid": institution_id})
+        sconn.execute(text("""
+            UPDATE institution.pipeline_stage_def SET position = -position
+            WHERE template_id = :tid AND institution_id = :iid AND position < 0
         """), {"tid": template_id, "iid": institution_id})
 
         sconn.commit()

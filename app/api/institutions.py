@@ -18,7 +18,7 @@ _ADMIN_ROLES = ("admin", "super_admin")
 
 
 @router.get("/me")
-async def get_my_institution(
+def get_my_institution(
     claims: dict = Depends(current_claims),
 ) -> dict:
     """

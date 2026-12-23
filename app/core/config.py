@@ -16,9 +16,7 @@ class Settings(BaseSettings):
     # SaaS: Supabase transaction pooler (port 6543, not 5432)
     # Use: postgresql://postgres.[ref]:[password]@aws-0-*.pooler.supabase.com:6543/postgres
     database_url:        str = Field(..., description="Portal Postgres DSN")
-    db_pool_min:         int = 5
-    db_pool_max:         int = 10
-    db_command_timeout:  float = 30.0
+    db_pool_max:         int = 10       # connections for the whole process (core/db.py)
     # TLS to the Portal DB. Without a CA the connection is encrypted but the server is not
     # authenticated (sslmode=require). Set DB_SSL_ROOT_CERT to Supabase's CA (Dashboard >
     # Database > SSL configuration > Download certificate): either the PEM text itself or a
@@ -176,6 +174,10 @@ class Settings(BaseSettings):
     approval_outbox_enabled: bool = True
     approval_outbox_interval_s: float = 60.0
 
+    # ── Webhook queue -> banks' endpoints (app/core/webhooks.py). Off = events are stored and
+    #    wait; safe with several replicas.
+    webhook_queue_enabled: bool = True
+
     # ── Autobid engine (app/core/autobid_engine.py). Global kill switch; each bank still has
     #    to be licensed (AUTOBID) and switch autobid on with four eyes before anything happens.
     autobid_engine_enabled: bool = True
@@ -198,6 +200,13 @@ class Settings(BaseSettings):
     allowed_origin_regex: str = (
         r"^https://(ficium-portal[a-z0-9.\-]*\.vercel\.app|[a-z0-9.\-]*\.ficium\.net)$"
     )
+
+    # ── The edge ──────────────────────────────────────────────
+    # Believe Cloudflare's CF-Connecting-IP. True only while the Cloudflare Tunnel is the sole
+    # way in (no public domain on the service): see core/client_ip.py.
+    trust_cf_connecting_ip: bool = False
+    # GET /metrics answers only to "Authorization: Bearer <this>". Empty = closed.
+    metrics_token: str = ""
 
     # ── Deployment ────────────────────────────────────────────
     deployment_model: str = "saas"

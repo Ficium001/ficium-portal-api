@@ -370,10 +370,10 @@ def test_improvement_waits_for_the_second_person_and_the_offer_stays(w: World) -
 
 def _key(w: World) -> str:
     return w.q(
-        """INSERT INTO institution.api_key (institution_id, label, key_prefix, key_hash, key_hmac, scopes, active, mc_status, requested_by)
-                  VALUES (%s,'LOS','fic_live_x',%s,repeat('a',64),ARRAY['bids:write'],true,'approved',%s) RETURNING id""",
+        """INSERT INTO institution.api_key (institution_id, label, key_prefix, key_hash, scopes, active, mc_status, requested_by, expires_at)
+                  VALUES (%s,'LOS','fic_live_x',%s,ARRAY['bids:write'],true,'approved',%s,now() + interval '30 days') RETURNING id""",
         w.bank,
-        uuid.uuid4().hex,
+        uuid.uuid4().hex * 2,
         w.uid[w.maker],
     )
 

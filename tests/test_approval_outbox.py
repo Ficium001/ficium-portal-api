@@ -101,6 +101,8 @@ class _Conn:
             return _Result([ENVELOPE])
         if "expire_overdue" in q:
             return _Result(one=2)
+        if "queue_webhook_event" in q:
+            return _Result(one=0)
         return _Result()
 
     def commit(self) -> None:
@@ -176,47 +178,15 @@ async def test_a_failing_step_does_not_stop_the_other(monkeypatch: pytest.Monkey
 
 # ── Webhooks ──────────────────────────────────────────────────────────────────
 
-def test_drain_hands_known_events_to_the_webhooks_after_commit(
+def test_known_events_join_the_webhook_queue_in_the_same_transaction(
         monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _Conn([_row(1, "approval.requested", {"instance_id": "a"}),
                   _row(2, "approval.teleported", {"instance_id": "a"}),
                   _row(3, "approval.stage.completed", {"instance_id": "a", "outcome": "rejected"})])
     _patch(monkeypatch, conn)
-    emitted: list = []
-    ob.drain_once(emitted=emitted)
+    ob.drain_once()
+    queued = [p for q, p in conn.sql if "queue_webhook_event" in q]
     # Silent in the portal (stage.completed) still goes to webhooks; unknown never does.
-    assert [(e[0], e[1]) for e in emitted] == [("inst-1", "approval.requested"),
-                                               ("inst-1", "approval.stage.completed")]
+    assert [(p["i"], p["t"]) for p in queued] == [("inst-1", "approval.requested"),
+                                                  ("inst-1", "approval.stage.completed")]
     assert conn.committed
-
-
-def test_nothing_is_sent_if_the_drain_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Boom(_Conn):
-        def commit(self) -> None:
-            raise RuntimeError("commit failed")
-
-    _patch(monkeypatch, Boom([_row(1, "approval.requested", {"instance_id": "a"})]))
-    emitted: list = []
-    with pytest.raises(RuntimeError):
-        ob.drain_once(emitted=emitted)
-    assert emitted == []
-
-
-async def test_tick_dispatches_each_event_to_webhooks(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
-
-    sent: list = []
-
-    async def dispatch(iid: str, event: str, payload: dict) -> None:
-        sent.append((iid, event, payload))
-
-    def drain(_limit: int, emitted: list) -> dict:
-        emitted.append(("inst-1", "esign.completed", {"envelope_id": "e"}))
-        return {"processed": 1}
-
-    monkeypatch.setattr(ob, "sweep_once", lambda: {"approvals_overdue": 0})
-    monkeypatch.setattr(ob, "drain_once", drain)
-    monkeypatch.setattr(ob, "dispatch_event", dispatch)
-    await ob.tick()
-    await asyncio.gather(*list(ob._sending))
-    assert sent == [("inst-1", "esign.completed", {"envelope_id": "e"})]

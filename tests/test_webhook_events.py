@@ -20,8 +20,8 @@ def test_every_event_the_code_dispatches_can_be_subscribed_to() -> None:
     # request.rejected was dispatched but missing from the list: nobody could receive it.
     sent: set[str] = set()
     for path in APP.rglob("*.py"):
-        sent |= set(re.findall(r'dispatch_event\(\s*[^,]+,\s*"([a-z_.]+)"', path.read_text()))
-    assert sent, "pattern found no dispatch_event calls"
+        sent |= set(re.findall(r'queue_event\(\s*[^,]+,\s*[^,]+,\s*"([a-z_.]+)"', path.read_text()))
+    assert len(sent) > 5, "pattern found hardly any queue_event calls"
     assert sent - WEBHOOK_EVENTS == set()
 
 
@@ -38,7 +38,7 @@ def test_catalog_keys_are_unique_and_described() -> None:
 
 
 def test_subscriptions_are_validated_against_the_catalog() -> None:
-    assert api._VALID_EVENTS is WEBHOOK_EVENTS
+    assert api.WEBHOOK_EVENTS is WEBHOOK_EVENTS
     assert approval_outbox.WEBHOOK_EVENTS is WEBHOOK_EVENTS
 
 
@@ -55,3 +55,14 @@ def test_portal_reads_the_catalog() -> None:
     body = r.json()
     assert [e["key"] for e in body] == [e.key for e in CATALOG]
     assert {"Marketplace", "Deals", "Approvals", "E-signature"} == {e["group"] for e in body}
+
+
+def test_a_failed_connection_is_explained() -> None:
+    from app.core.webhooks import _unreachable
+
+    tls = OSError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has "
+                  "expired (_ssl.c:1035)")
+    assert _unreachable(tls) == "Your certificate is not valid: certificate has expired."
+    assert _unreachable(OSError("All connection attempts failed")) == (
+        "Could not connect: All connection attempts failed")
+    assert _unreachable(ConnectionResetError()) == "Could not connect: ConnectionResetError"

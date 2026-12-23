@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
-from ..deps import api_or_jwt_claims, current_claims
+from ..deps import api_key_claims, current_claims
 from .db import service_session
 
 NOT_LIVE = ("Your institution is not live yet. The marketplace opens once Ficium approves it; "
@@ -37,11 +37,11 @@ def _check(claims: dict[str, Any]) -> None:
         raise HTTPException(status_code=403, detail=NOT_LIVE, headers=NOT_LIVE_HEADERS)
 
 
-async def require_live(claims: dict[str, Any] = Depends(current_claims)) -> None:
+def require_live(claims: dict[str, Any] = Depends(current_claims)) -> None:
     """Portal routes (bank users signed in)."""
     _check(claims)
 
 
-async def require_live_api(claims: dict[str, Any] = Depends(api_or_jwt_claims)) -> None:
-    """/v1 public API (bank API keys or JWT)."""
+def require_live_api(claims: dict[str, Any] = Depends(api_key_claims)) -> None:
+    """The bank API, /v1 (API keys)."""
     _check(claims)

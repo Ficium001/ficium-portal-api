@@ -24,7 +24,7 @@ from app.core.entitlements import (
     invalidate_cache,
     require_module,
 )
-from app.deps import api_or_jwt_claims
+from app.deps import current_claims
 
 NOW = datetime(2026, 7, 6, 12, 0, tzinfo=UTC)
 
@@ -160,7 +160,7 @@ def build_app(claims: dict[str, Any]) -> TestClient:
     def guarded() -> dict[str, bool]:
         return {"ok": True}
 
-    app.dependency_overrides[api_or_jwt_claims] = lambda: claims
+    app.dependency_overrides[current_claims] = lambda: claims
     return TestClient(app)
 
 

@@ -1,43 +1,48 @@
-# =============================================================================
-# ficium-portal-api — Request dependencies
-#
-# Two authentication paths:
-#
-#   1. RS256 JWT (portal users — human operators in the browser)
-#      Header: Authorization: Bearer <jwt>
-#      Resolved via Keycloak JWKS → current_claims() → tenant_conn()
-#
-#   2. API Key (machine-to-machine — institution LOS, middleware, scripts)
-#      Header: Authorization: Bearer fic_live_<hex>
-#      Resolved via institution.api_key (SHA-256 lookup) → api_key_claims()
-#
-#   api_or_jwt_claims() accepts EITHER, returns a unified claims dict.
-#   Use this for any endpoint exposed on the /v1/ public API.
-#
-# Unified claims shape:
-#   JWT path:     Keycloak identity + bank context from the bank DB
-#   API key path: {institution_id, scopes, key_id, auth_method="api_key"}
-# =============================================================================
+"""Who is calling: request dependencies.
+
+Two doors, one per kind of caller:
+
+  people    current_claims   Keycloak token (RS256). The portal's own routes.
+  systems   api_key_claims   API key fic_live_<hex>. The bank API, /v1.
+
+A person's token does not open the bank API and a key does not open the portal, so each route
+has exactly one set of rules: the member's permissions, or the key's scopes.
+
+Both end in a verified caller, who is then counted against the rate limit and named on the
+request's log line (core/ratelimit.py, core/observability.py).
+
+  person    Keycloak identity + bank context from the bank database (core/member_context.py)
+  key       {institution_id, scopes, key_id, auth_method="api_key"}
+"""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
+from contextlib import AbstractContextManager, asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
+from fastapi.concurrency import contextmanager_in_threadpool, run_in_threadpool
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .core.api_keys import ApiKeyError, verify_api_key
+from .core.client_ip import client_ip
 from .core.config import settings
-from .core.db import service_session, tenant_session
+from .core.db import service_session, take_slot, tenant_session
 from .core.member_context import NotAMember, member_claims
+from .core.ratelimit import charge_caller
 from .core.realms import realm_for_origin
 from .core.security import TokenError, verify_token
 
-_API_KEY_PREFIX = "fic_live_"
+
+def _name_caller(request: Request, claims: dict[str, Any], who: str) -> None:
+    """Put the verified caller on the request: for the log line, then for the rate limit."""
+    request.state.log = {k: v for k, v in (("institution_id", claims.get("institution_id")),
+                                           ("member_id", claims.get("member_id")),
+                                           ("api_key_id", claims.get("key_id"))) if v}
+    charge_caller(request, who)
 
 
 async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
@@ -62,95 +67,72 @@ async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(e)) from e
 
 
-async def current_claims(authorization: str = Header(default=""),
+async def current_claims(request: Request, authorization: str = Header(default=""),
                          origin: str = Header(default="")) -> dict[str, Any]:
-    """Extract and verify an RS256 JWT bearer token; return its claims or 401. The portal
+    """A signed-in person: verify the bearer token, return the claims or 401. The portal
     address the request comes from (Origin) names the bank's realm (ADR 0009)."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
-    # (Called directly, e.g. by other dependencies, origin is FastAPI's Header default.)
-    return await _user_claims(authorization[7:].strip(), origin if isinstance(origin, str) else "")
+    claims = await _user_claims(authorization[7:].strip(), origin)
+    _name_caller(request, claims, f"person:{claims.get('sub')}")
+    return claims
 
 
-def tenant_conn(
-    claims: dict[str, Any] = Depends(current_claims),
-) -> Generator[Session]:
-    """
-    Yield a DB session scoped to the caller via RLS.
-    Synchronous generator — FastAPI handles sync dependencies correctly.
-    """
-    with tenant_session(claims) as session:
-        yield session
+@asynccontextmanager
+async def _held(session: AbstractContextManager[Session]) -> AsyncGenerator[Session]:
+    """One session for the whole request. The wait for a free connection happens here, on the
+    event loop, where it occupies no worker thread (core/db.py)."""
+    try:
+        slots = await take_slot()
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail="Ficium is busy. Try again in a few seconds.",
+                            headers={"Retry-After": "5"}) from None
+    try:
+        async with contextmanager_in_threadpool(session) as conn:
+            yield conn
+    finally:
+        slots.release()
+
+
+async def tenant_conn(claims: dict[str, Any] = Depends(current_claims)) -> AsyncGenerator[Session]:
+    """A DB session scoped to the signed-in person by row-level security."""
+    async with _held(tenant_session(claims, held=True)) as conn:
+        yield conn
+
+
+async def service_conn() -> AsyncGenerator[Session]:
+    """Privileged session outside tenant RLS, for routes with no signed-in person: the
+    public signing ceremony, where a one-time link identifies the signer."""
+    async with _held(service_session(held=True)) as conn:
+        yield conn
 
 
 # ---------------------------------------------------------------------------
-# API Key authentication
+# API keys (the bank API, /v1)
 # ---------------------------------------------------------------------------
+
+def _verified_key(raw_key: str, ip: str | None) -> dict[str, Any]:
+    with service_session() as conn:
+        return verify_api_key(conn, raw_key, client_ip=ip)
+
 
 async def api_key_claims(
-    request: Request,
-    authorization: str = Header(default=""),
+    request: Request, authorization: str = Header(default=""),
 ) -> dict[str, Any]:
-    """
-    Verify an institution API key (fic_live_*).
-    Returns a unified claims dict: {institution_id, scopes, key_id, auth_method}.
-    """
+    """A bank's system: verify its API key, return {institution_id, scopes, key_id, ...}."""
     if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing bearer token.")
+        raise HTTPException(status_code=401,
+                            detail="Send your API key: Authorization: Bearer fic_live_...")
     raw_key = authorization[7:].strip()
-    if not raw_key.startswith(_API_KEY_PREFIX):
-        raise HTTPException(status_code=401, detail="Not a Ficium API key.")
-
-    client_ip = request.client.host if request.client else None
-
+    if not raw_key.startswith("fic_"):
+        raise HTTPException(status_code=403, detail=(
+            "This address is for bank systems and takes an API key. "
+            "A portal sign-in does not work here."))
     try:
-        with service_session() as conn:
-            return verify_api_key(conn, raw_key, client_ip=client_ip)
+        claims = await run_in_threadpool(_verified_key, raw_key, client_ip(request))
     except ApiKeyError as e:
-        raise HTTPException(status_code=401, detail=str(e)) from e
-
-
-def api_key_conn(
-    claims: dict[str, Any] = Depends(api_key_claims),
-) -> Generator[Session]:
-    """
-    Yield a privileged service session for API key authenticated requests.
-    Row filtering is done explicitly by institution_id from claims (not RLS).
-    """
-    with service_session() as session:
-        yield session
-
-
-# ---------------------------------------------------------------------------
-# Unified: accepts either JWT (portal) or API key (machine)
-# ---------------------------------------------------------------------------
-
-async def api_or_jwt_claims(
-    request: Request,
-    authorization: str = Header(default=""),
-) -> dict[str, Any]:
-    """
-    Accept EITHER a portal RS256 JWT OR an institution API key.
-    Detects by prefix — fic_live_* → API key; anything else → JWT.
-
-    Returns a unified claims dict always containing institution_id.
-    For JWT callers, institution_id is taken from the `institution_id` claim.
-    """
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing bearer token.")
-    token = authorization[7:].strip()
-
-    if token.startswith(_API_KEY_PREFIX):
-        client_ip = request.client.host if request.client else None
-        try:
-            with service_session() as conn:
-                return verify_api_key(conn, token, client_ip=client_ip)
-        except ApiKeyError as e:
-            raise HTTPException(status_code=401, detail=str(e)) from e
-
-    # JWT path
-    claims = await _user_claims(token, request.headers.get("origin", ""))
-    claims.setdefault("auth_method", "jwt")
+        raise HTTPException(status_code=e.status, detail=str(e)) from e
+    _name_caller(request, claims, f"key:{claims['key_id']}")
     return claims
 
 
@@ -201,20 +183,15 @@ def require_module(module_key: str):
 
 
 def require_scope(scope: str):
-    """
-    Dependency factory — injects after api_key_claims and checks a specific scope.
-    JWT-authenticated users bypass scope checks (they have full portal access).
+    """Dependency factory: the bank API route needs an API key that holds `scope`.
 
     Usage:
         @router.post("/bids", dependencies=[Depends(require_scope("bids:write"))])
     """
-    def _check(claims: dict[str, Any] = Depends(api_or_jwt_claims)) -> dict[str, Any]:
-        if claims.get("auth_method") == "jwt":
-            return claims  # portal users always authorised
+    def _check(claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
         if scope not in claims.get("scopes", []):
-            raise HTTPException(
-                status_code=403,
-                detail=f"API key missing required scope: {scope}",
-            )
+            raise HTTPException(status_code=403, detail=(
+                f"This API key does not have the scope {scope}. Create a key with it in "
+                "Setup > Institution > API keys."))
         return claims
     return _check

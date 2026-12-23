@@ -103,7 +103,7 @@ def _readiness(conn: Session, iid: str, pipeline_id: str) -> dict:
 
 
 @router.get("/{pipeline_id}/offer-readiness")
-async def offer_readiness(
+def offer_readiness(
     pipeline_id: UUID,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(current_claims),
@@ -113,7 +113,7 @@ async def offer_readiness(
 
 
 @router.post("/{pipeline_id}/send-offer")
-async def send_offer(
+def send_offer(
     pipeline_id: UUID,
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
@@ -145,7 +145,7 @@ async def send_offer(
     if expires not in SIGNING_WINDOWS_HOURS:
         raise HTTPException(status_code=422, detail="Signing window must be 1, 2, 3, 7 or 14 days.")
 
-    gen = await generate_document(
+    gen = generate_document(
         UUID(template["id"]),
         GenerateRequest(entity_type="loan_pipeline", entity_id=pipeline_id, output_pdf=True),
         claims,
@@ -158,7 +158,7 @@ async def send_offer(
         )
 
     borrower = state["borrower"]
-    result = await esign.create_envelope(
+    result = esign.create_envelope(
         body={
             "entity_type": template["envelope_type"],
             "entity_id": pid,

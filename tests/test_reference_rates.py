@@ -74,7 +74,7 @@ class S:
             over = params["rate"] > self.max_rate
             msg = f"rate above the maximum of {self.max_rate * 100:g} %"
             return _R(scalar=msg if over else None)
-        if "submit_for_approval" in q:
+        if "submit_for_approval" in q or "FROM governance.action" in q:
             return _R([{"id": "act-1", "status": "pending", "control": "four_eyes"}])
         return _R()
 

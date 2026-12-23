@@ -125,7 +125,7 @@ def _no_direct_writes(t: Recorder) -> None:
 
 def test_deactivate_queues_four_eyes_and_writes_nothing() -> None:
     t = Recorder(script=[("FROM institution.member WHERE id", _member_row()),
-                         ("FROM governance.action", _queued())])
+                         ("submit_for_approval", _queued()), ("FROM governance.action", _queued())])
     r = _install(t).post(f"/members/{MEMBER}/deactivate")
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "pending_approval"
@@ -136,7 +136,7 @@ def test_deactivate_queues_four_eyes_and_writes_nothing() -> None:
 
 def test_reactivate_queues_four_eyes_and_writes_nothing() -> None:
     t = Recorder(script=[("FROM institution.member WHERE id", _member_row()),
-                         ("FROM governance.action", _queued())])
+                         ("submit_for_approval", _queued()), ("FROM governance.action", _queued())])
     r = _install(t).post(f"/members/{MEMBER}/reactivate")
     assert r.status_code == 200, r.text
     _no_direct_writes(t)
@@ -145,7 +145,7 @@ def test_reactivate_queues_four_eyes_and_writes_nothing() -> None:
 
 def test_edit_queues_one_action_per_field_and_lowercases_email() -> None:
     t = Recorder(script=[("FROM institution.member WHERE id", _member_row()),
-                         ("FROM governance.action", _queued())])
+                         ("submit_for_approval", _queued()), ("FROM governance.action", _queued())])
     r = _install(t).patch(
         f"/members/{MEMBER}",
         json={"email": "  New.Person@Example.com ", "member_role": "checker"},
@@ -153,7 +153,7 @@ def test_edit_queues_one_action_per_field_and_lowercases_email() -> None:
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "pending_approval"
     _no_direct_writes(t)
-    payloads = [c[1]["payload"] for c in t.calls if "submit_for_approval" in c[0]]
+    payloads = [c[1]["p"] for c in t.calls if "submit_for_approval" in c[0]]
     assert len(payloads) == 2
     assert '"new.person@example.com"' in payloads[0]
 
@@ -325,6 +325,7 @@ def test_reset_password_only_queues_four_eyes() -> None:
     t = Recorder(script=[
         ("FROM institution.member WHERE id",
          SimpleNamespace(id=MEMBER, is_primary_admin=False, auth_user_id=AUTH_UID)),
+        ("submit_for_approval", SimpleNamespace(id=ACTION)),
         ("FROM governance.action",
          SimpleNamespace(id=ACTION, status="pending", control="four_eyes")),
     ])

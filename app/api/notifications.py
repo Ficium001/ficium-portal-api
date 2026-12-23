@@ -67,7 +67,7 @@ def _write_notification(
 # GET /notifications — latest for the caller's institution
 # ---------------------------------------------------------------------------
 @router.get("")
-async def list_notifications(
+def list_notifications(
     limit: int = Query(default=50, ge=1, le=200),
     claims: dict = Depends(current_claims),
 ) -> list[dict]:
@@ -90,7 +90,7 @@ async def list_notifications(
 # GET /notifications/unread-count — summary count for shell badge
 # ---------------------------------------------------------------------------
 @router.get("/unread-count")
-async def unread_count(claims: dict = Depends(current_claims)) -> dict:
+def unread_count(claims: dict = Depends(current_claims)) -> dict:
     institution_id = claims.get("institution_id")
     if not institution_id:
         raise HTTPException(status_code=403, detail="Not associated with an institution.")
@@ -108,7 +108,7 @@ async def unread_count(claims: dict = Depends(current_claims)) -> dict:
 # POST /notifications/mark-read — mark one notification read
 # ---------------------------------------------------------------------------
 @router.post("/{notification_id}/mark-read")
-async def mark_read(
+def mark_read(
     notification_id: str,
     claims: dict = Depends(current_claims),
 ) -> dict:
@@ -130,7 +130,7 @@ async def mark_read(
 # POST /notifications/mark-all-read
 # ---------------------------------------------------------------------------
 @router.post("/mark-all-read")
-async def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
+def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
     institution_id = claims.get("institution_id")
     if not institution_id:
         raise HTTPException(status_code=403, detail="Not associated with an institution.")

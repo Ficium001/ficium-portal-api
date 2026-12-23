@@ -12,6 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.core.observability import (
     DEFAULT_BUCKETS,
     MetricsRegistry,
@@ -75,8 +76,12 @@ def test_render_includes_help_and_type() -> None:
 # Middleware behaviour
 # ---------------------------------------------------------------------------
 
+SCRAPER = {"Authorization": "Bearer scrape-me"}
+
+
 @pytest.fixture()
-def client() -> TestClient:
+def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setattr(settings, "metrics_token", "scrape-me")
     app = FastAPI()
     app.add_middleware(RequestObservabilityMiddleware)
     app.add_route("/metrics", metrics_endpoint, methods=["GET"], include_in_schema=False)
@@ -108,7 +113,7 @@ def test_metrics_use_route_template_not_raw_path(client: TestClient) -> None:
     client.get("/items/1")
     client.get("/items/2")
     client.get("/items/3")
-    body = client.get("/metrics").text
+    body = client.get("/metrics", headers=SCRAPER).text
     # One bounded label series, not one per item id
     assert 'route="/items/{item_id}"' in body
     assert 'route="/items/1"' not in body
@@ -117,16 +122,39 @@ def test_metrics_use_route_template_not_raw_path(client: TestClient) -> None:
     )
 
 
+def test_paths_that_do_not_exist_share_one_label(client: TestClient) -> None:
+    # One label per made-up path would be kept in memory for ever.
+    for i in range(50):
+        assert client.get(f"/nothing/{i}").status_code == 404
+    body = client.get("/metrics", headers=SCRAPER).text
+    assert 'fic_http_requests_total{method="GET",route="(no route)",status="404"} 50' in body
+    assert "/nothing/" not in body
+
+
+def test_metrics_are_closed_without_the_token(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert client.get("/metrics").status_code == 404
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 404
+    monkeypatch.setattr(settings, "metrics_token", "")
+    assert client.get("/metrics", headers={"Authorization": "Bearer "}).status_code == 404
+
+
+def test_only_a_plain_request_id_is_taken_over(client: TestClient) -> None:
+    for bad in ("x" * 65, "a b", 'a"} evil{', "a/b"):
+        assert client.get("/items/1", headers={"x-request-id": bad}).headers["x-request-id"] != bad
+
+
 def test_unhandled_exception_counted_as_500(client: TestClient) -> None:
     r = client.get("/boom")
     assert r.status_code == 500
-    body = client.get("/metrics").text
+    body = client.get("/metrics", headers=SCRAPER).text
     assert 'route="/boom",status="500"} 1' in body
 
 
 def test_in_flight_gauge_returns_to_zero(client: TestClient) -> None:
     client.get("/items/1")
-    body = client.get("/metrics").text
+    body = client.get("/metrics", headers=SCRAPER).text
     # The /metrics request itself is in flight while rendering → gauge shows 1
     assert "fic_http_requests_in_flight 1" in body
 
@@ -199,3 +227,38 @@ def test_warning_reason_and_detail_fields_are_shown() -> None:
         "db_tls_unverified: no root cert"
     assert _msg("error", event="x", error="e", reason="r")["message"] == "x: e"   # error wins
     assert _msg("info", event="x", reason="r")["message"] == "x"
+
+
+# ── Secrets and rows never reach the log ─────────────────────────────────────
+
+def test_secrets_are_cut_out_wherever_they_appear(capsys) -> None:
+    import structlog
+
+    from app.core.observability import configure_logging
+    webhook, engine = "whsec_" + "A1b2" * 10 + "abc=", "abs_" + "0f" * 32
+    key = "fic_live_" + "9c" * 32
+    configure_logging(env="production")
+    structlog.get_logger().error("boom", error=f"Failing row contains ({webhook}, {engine})",
+                                 detail={"keys": [key]})
+    line = capsys.readouterr().out
+    configure_logging(env="test")
+    assert webhook not in line and engine not in line and key not in line
+    assert "whsec_***" in line and "abs_***" in line
+    assert "fic_live_9c9c9c9c***" in line       # enough to say which key
+
+
+def test_a_database_error_is_named_without_its_row() -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.core.observability import describe_error
+
+    class Pg(Exception):
+        diag = SimpleNamespace(
+            message_primary='null value in column "x" violates not-null constraint',
+            message_detail="Failing row contains (Asha, 57001234).",
+            table_name="member", column_name="x", constraint_name=None)
+
+    said = describe_error(IntegrityError("INSERT ...", {"name": "Asha"}, Pg("... Asha ...")))
+    assert said == 'null value in column "x" violates not-null constraint (table member, column x)'

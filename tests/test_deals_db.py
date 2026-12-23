@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from app import deps
-from app.api import deal_documents, pipeline, pipeline_templates
+from app.api import approval_engine, deal_documents, pipeline, pipeline_templates
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 def d(f: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:  # noqa: F811
     from app.api import bids
 
-    for m in (pipeline, pipeline_templates, deal_documents, deps):
+    for m in (approval_engine, pipeline, pipeline_templates, deal_documents, deps):
         monkeypatch.setattr(m, "service_session", bids.service_session)
     monkeypatch.setattr(deps, "_modules_cache", {})
     # The World seeds with triggers off; switch the product off and on, as staff would.
@@ -86,9 +86,24 @@ def test_licence_dates_are_respected(d: Flow) -> None:
     assert "pipeline" in w.q("SELECT institution.licensed_modules(%s)", w.bank)
 
 
-def test_a_won_home_loan_runs_to_payout(d: Flow) -> None:
+def _credit_approval_in_the_portal(w: Any) -> None:
+    """Credit is decided by one checker in Ficium, not in the bank's own system."""
+    w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
+    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
+    chain = w.q("INSERT INTO institution.approval_template (institution_id, name, entity_type, status, created_by) "
+                "VALUES (%s, 'Credit', 'facility', 'active', %s) RETURNING id", w.bank, w.uid[w.maker])
+    w.q("INSERT INTO institution.approval_stage_def (template_id, seq, name, stage_type, approver_role, on_sla_breach) "
+        "VALUES (%s, 1, 'Credit approval', 'single', 'checker', 'notify')", chain)
+    w.q("INSERT INTO institution.doa_rule (institution_id, entity_type, priority, conditions, template_id, created_by) "
+        "VALUES (%s, 'facility', 9999, '{}', %s, %s)", w.bank, chain, w.uid[w.maker])
+
+
+@pytest.mark.parametrize("credit", ["in the bank's system", "in the portal"])
+def test_a_won_home_loan_runs_to_payout(d: Flow, credit: str) -> None:
     w = d.w
     _license(d)
+    if credit == "in the portal":
+        _credit_approval_in_the_portal(w)
     for m, mods in ((w.maker, ["inst:pipeline", "inst:marketplace", "inst:bids", "inst:approvals"]),
                     (w.checker, ["inst:pipeline", "inst:bid_approval"])):
         w.q('UPDATE institution."group" g SET module_permissions = %s FROM institution.member m '
@@ -100,6 +115,8 @@ def test_a_won_home_loan_runs_to_payout(d: Flow) -> None:
         assert r.status_code == 200, r.text
         return r.json()
 
+    w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "
+        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"pipeline.stage_changed\", \"deal.credit_decided\"]', 'whsec_x', 'approved', true)", w.bank)
     first = deal()
     due = [s["sla_due_at"] for s in first["stages"]]
     assert due == sorted(due) and len(set(due)) == 6, "each stage is planned after the one before"
@@ -118,6 +135,14 @@ def test_a_won_home_loan_runs_to_payout(d: Flow) -> None:
             w.q("UPDATE marketplace.deal_document dd SET status = 'verified' FROM institution.doc_requirement r "
                 "WHERE r.id = dd.requirement_id AND r.stage_def_id = "
                 "(SELECT stage_def_id FROM marketplace.pipeline_stage_instance WHERE id = %s)", s["id"])
+        if s["approval_route"] and credit == "in the portal":
+            sent = d.as_(w.maker).http.post(go, json={})
+            assert sent.status_code == 200 and sent.json()["status"] == "awaiting_approval", sent.text
+            [vote] = d.as_(w.checker).http.get("/approval-engine/inbox").json()
+            r = d.http.post(f"/approval-engine/instances/{vote['instance_id']}/actions",
+                            json={"stage_instance_id": vote["stage_instance_id"], "action": "approve"})
+            assert r.status_code == 200, r.text
+            continue
         if s["approval_route"]:
             r = d.as_(w.maker).http.post(f"/pipelines/{pid}/credit-decision",
                                          json={"outcome": "approved", "external_reference": "CR-2026-1"})
@@ -131,6 +156,34 @@ def test_a_won_home_loan_runs_to_payout(d: Flow) -> None:
             r = d.as_(w.checker).http.post(go.replace("advance", "approve"), json={})
             assert r.status_code == 200, r.text
     assert deal()["status"] == "completed"
+    # The bank's systems hear of every move made in the portal, not only of their own.
+    heard = w.q("SELECT jsonb_object_agg(k, n) FROM (SELECT coalesce(payload ->> 'new_status', event_type) k, count(*) n "
+                "FROM institution.webhook_delivery GROUP BY 1) x")
+    two_person = sum(1 for s in first["stages"] if s["requires_maker_checker"] and not s["approval_route"])
+    assert heard == ({"completed": 6, "awaiting_approval": two_person + 1} if credit == "in the portal"
+                     else {"completed": 5, "awaiting_approval": two_person, "deal.credit_decided": 1})
+
+
+def test_the_first_event_lets_a_banks_system_work_the_deal(d: Flow) -> None:
+    from app.core.acceptance_effects import after_acceptance
+
+    w = d.w
+    _license(d)
+    w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "
+        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"bid.accepted\"]', 'whsec_x', 'approved', true)", w.bank)
+    w.q("DELETE FROM institution.doc_requirement")
+    bid = str(w.place())
+    result = w.accept(bid)
+    with d.role("portal_service", None) as s:
+        after_acceptance(s, result, w.request, bid)
+        s.commit()
+    event = w.q("SELECT payload FROM institution.webhook_delivery")
+    assert event["bid_id"] == bid and event["deal_rate"] == result["rate"]
+    d.http.app.dependency_overrides[deps.api_key_claims] = lambda: {  # type: ignore[attr-defined]
+        "institution_id": w.bank, "scopes": ["pipeline:write"], "key_id": "k"}
+    moved = d.http.put(f"/v1/pipeline/{event['loan_id']}/stages/{event['stage_id']}/advance", json={"note": "Checked"})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["status"] in ("completed", "awaiting_approval")
 
 
 def test_an_admin_can_edit_the_workflow(d: Flow) -> None:

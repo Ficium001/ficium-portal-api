@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -20,6 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core import four_eyes
 from ..core.realms import FLOOR, LIMITS, SecurityPolicy, policy_problems, portal_url
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -59,7 +59,7 @@ def _lines(p: SecurityPolicy) -> list[str]:
 
 
 @router.get("")
-async def get_security(
+def get_security(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict[str, Any]:
@@ -91,7 +91,7 @@ async def get_security(
 
 
 @router.put("")
-async def request_security_change(
+def request_security_change(
     body: PolicyInput = Body(...),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -118,13 +118,7 @@ async def request_security_change(
         **{f"rule_{i + 1}": f"{new} (was {old})" if new != old else new
            for i, (new, old) in enumerate(zip(_lines(policy), _lines(before), strict=True))},
     }
-    row = conn.execute(text("""
-        SELECT a.id, a.status, a.control
-          FROM governance.action a
-         WHERE a.id = institution.submit_for_approval(
-                 'security.policy_update', 'institution', CAST(:iid AS uuid), CAST(:p AS jsonb))
-    """), {"iid": claims.get("institution_id"), "p": json.dumps(payload)}).fetchone()
+    asked = four_eyes.submit(conn, "security.policy_update", "institution",
+                             claims.get("institution_id"), payload)
     conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Submission returned no action.")
-    return {"pending": True, "status": "pending_approval", "action_id": str(row.id)}
+    return {"pending": True, "status": "pending_approval", "action_id": asked.action_id}

@@ -19,10 +19,15 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from .ratelimit import rate_headers
+
 
 class DefaultResponseHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
         response = await call_next(request)
+
+        # What is left of the caller's budget (core/ratelimit.py).
+        response.headers.update(rate_headers(request))
 
         # Cache-Control: default to no-store for anything that didn't set
         # its own directive. Never use must-revalidate on its own (Chrome

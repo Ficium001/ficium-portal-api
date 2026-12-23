@@ -63,14 +63,14 @@ def _requirements(conn: Any, iid: str) -> list[dict[str, Any]]:
 
 
 @router.get("/requirements")
-async def requirements(claims: dict = Depends(current_claims)) -> list[dict[str, Any]]:
+def requirements(claims: dict = Depends(current_claims)) -> list[dict[str, Any]]:
     iid, _ = _caller(claims)
     with service_session() as conn:
         return _requirements(conn, iid)
 
 
 @router.post("/submit")
-async def submit(body: OnboardingPrefs, claims: dict = Depends(current_claims)) -> dict[str, Any]:
+def submit(body: OnboardingPrefs, claims: dict = Depends(current_claims)) -> dict[str, Any]:
     iid, sub = _caller(claims)
     with service_session() as conn:
         inst = conn.execute(

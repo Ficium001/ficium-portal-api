@@ -6,9 +6,11 @@
 # legitimate public HTTPS endpoints.
 # =============================================================================
 
+import socket
+
 import pytest
 
-from app.core.ssrf import WebhookUrlError, validate_webhook_url
+from app.core.ssrf import WebhookUrlError, public_target, validate_webhook_url
 
 
 class TestBlockedTargets:
@@ -58,3 +60,40 @@ class TestAllowedTargets:
 
     def test_public_http_allowed_when_https_not_required(self):
         validate_webhook_url("http://example.com/hook", require_https=False)
+
+
+class TestSendTarget:
+    """A send connects to the address that was checked, never to the name again."""
+
+    @staticmethod
+    def _dns(monkeypatch, *addresses):
+        monkeypatch.setattr(socket, "getaddrinfo",
+                            lambda *_: [(0, 0, 0, "", (a, 0)) for a in addresses])
+
+    def test_the_name_becomes_the_checked_address(self, monkeypatch):
+        self._dns(monkeypatch, "2606:4700::1111", "1.1.1.1")
+        t = public_target("https://hooks.bank.test:8443/in?x=1")
+        assert t.url == "https://1.1.1.1:8443/in?x=1"
+        assert t.host == "hooks.bank.test:8443" and t.hostname == "hooks.bank.test"
+
+    def test_ipv6_only(self, monkeypatch):
+        self._dns(monkeypatch, "2606:4700::1111")
+        assert public_target("https://hooks.bank.test/in").url == "https://[2606:4700::1111]/in"
+
+    def test_one_private_address_among_public_ones_is_refused(self, monkeypatch):
+        self._dns(monkeypatch, "1.1.1.1", "10.0.0.7")
+        with pytest.raises(WebhookUrlError, match="not public"):
+            public_target("https://hooks.bank.test/in")
+
+    def test_no_credentials_in_the_address_and_no_plain_http(self):
+        for url in ("https://user:pass@1.1.1.1/in", "http://1.1.1.1/in", "https://1.1.1.1:99999/"):
+            with pytest.raises(WebhookUrlError):
+                public_target(url)
+
+    def test_a_name_that_does_not_exist_is_said_plainly(self, monkeypatch):
+        def missing(*_):
+            raise socket.gaierror(-2, "Name or service not known")
+
+        monkeypatch.setattr(socket, "getaddrinfo", missing)
+        with pytest.raises(WebhookUrlError, match="does not resolve"):
+            validate_webhook_url("https://nowhere.bank.test/in")

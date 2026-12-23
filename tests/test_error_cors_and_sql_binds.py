@@ -40,7 +40,8 @@ def test_500_from_allowed_origin_is_readable_by_the_browser() -> None:
     r = _get(allowed)
     assert r.status_code == 500
     assert r.headers.get("access-control-allow-origin") == allowed
-    assert r.json() == {"detail": "Internal server error."}
+    # The id a person quotes is on screen, in the header, and in the log line of the error.
+    assert r.json()["request_id"] == r.headers["x-request-id"] and "support" in r.json()["detail"]
 
 
 def test_500_to_unknown_origin_gets_no_cors() -> None:

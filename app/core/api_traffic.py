@@ -62,7 +62,7 @@ CHANNELS: dict[str, Channel] = {
 }
 
 # Calls that are not business traffic: probes, metrics, docs, CORS preflight.
-_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
+_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/openapi.json", "/v1/docs", "/v1/openapi.json"})
 
 OK, CLIENT, SERVER, NETWORK, BLOCKED = (
     "ok",
@@ -91,6 +91,11 @@ WINDOW_HOURS = 24
 RETRY_AFTER_S = "30"
 
 
+# Two screens of the portal live under /v1 too. They are staff at work, not the bank API:
+# pausing the bank API must not close them.
+_PORTAL_UNDER_V1 = ("/v1/autobid", "/v1/entitlements")
+
+
 def inbound_channel(path: str, method: str = "GET") -> str | None:
     """Which channel an inbound request belongs to, or None for probes, docs and CORS preflight."""
     if method == "OPTIONS" or path in _EXEMPT_PATHS:
@@ -99,7 +104,7 @@ def inbound_channel(path: str, method: str = "GET") -> str | None:
         return "admin.channel"
     if path.startswith("/integration/v1"):
         return "integration.contract_in"
-    if path == "/v1" or path.startswith("/v1/"):
+    if (path == "/v1" or path.startswith("/v1/")) and not path.startswith(_PORTAL_UNDER_V1):
         return "public.v1_in"
     return "portal.web_in"
 

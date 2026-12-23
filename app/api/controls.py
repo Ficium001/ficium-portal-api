@@ -54,7 +54,7 @@ def _db_error(e: DBAPIError) -> HTTPException:
 
 
 @router.get("/four-eyes")
-async def list_four_eyes(conn: Session = Depends(tenant_conn)) -> list[dict[str, Any]]:
+def list_four_eyes(conn: Session = Depends(tenant_conn)) -> list[dict[str, Any]]:
     rows = conn.execute(text("""
         SELECT c.category, c.label, c.screen, c.sort_order,
                governance.four_eyes_locked(ctx.institution_id, c.category) AS locked,
@@ -91,7 +91,7 @@ async def list_four_eyes(conn: Session = Depends(tenant_conn)) -> list[dict[str,
 
 
 @router.post("/four-eyes/{category}/enable")
-async def enable_four_eyes(
+def enable_four_eyes(
     category: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -107,7 +107,7 @@ async def enable_four_eyes(
 
 
 @router.post("/four-eyes/{category}/disable")
-async def request_disable_four_eyes(
+def request_disable_four_eyes(
     category: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -137,7 +137,7 @@ class DisableMany(BaseModel):
 
 
 @router.post("/four-eyes/enable-all")
-async def enable_all_four_eyes(
+def enable_all_four_eyes(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict[str, Any]:
@@ -163,7 +163,7 @@ async def enable_all_four_eyes(
 
 
 @router.post("/four-eyes/disable")
-async def request_disable_many(
+def request_disable_many(
     body: DisableMany = Body(...),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),

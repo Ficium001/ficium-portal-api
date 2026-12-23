@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from ..core.bidding import refusal
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
+from ..core.observability import describe_error
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -33,20 +34,22 @@ def _row_to_dict(row) -> dict:
 
 
 # ── Category → module permission mapping ──────────────────────────────────────
-# Determines which module_permissions a caller needs to see/approve an action.
-# The prefix is split_part(category, '.', 1).
-CATEGORY_MODULE: dict[str, str] = {
+# Which module_permissions a caller needs to see or decide an action. The prefix is
+# split_part(category, '.', 1). None: administrators only. A category that is not listed here is
+# refused to everyone but administrators, so forgetting to add one never opens it.
+CATEGORY_MODULE: dict[str, str | None] = {
     "bid":      "inst:bid_approval",
     "benefit":  "inst:benefits",
     "product":  "inst:products",
     "user":     "inst:team",
     "group":    "inst:team",
-    "api_key":  "inst:settings",
+    "api_key":  None,      # db/116
+    "webhook":  None,      # db/116
     "sla":      "inst:settings",
-    "webhook":  "inst:webhooks",
     "document": "inst:documents",
+    "security": "inst:settings",
     # Switching four-eyes off: only admins see and approve it (db/044).
-    "four_eyes": "inst:settings",
+    "four_eyes": None,
 }
 
 
@@ -55,10 +58,8 @@ def _caller_permitted(category: str, claims: dict) -> bool:
     is_super = claims.get("user_role", "") in INSTITUTION_ADMIN_ROLES
     if is_super:
         return True
-    prefix  = category.split(".")[0]
-    module  = CATEGORY_MODULE.get(prefix)
-    perms   = claims.get("module_permissions", [])
-    return module is None or module in perms
+    module  = CATEGORY_MODULE.get(category.split(".")[0])
+    return module is not None and module in claims.get("module_permissions", [])
 
 
 def _check_action_permission(
@@ -81,21 +82,6 @@ def _check_action_permission(
         )
 
 
-# Visibility map for the queue screens: action-category prefix -> module key.
-# (Deliberately not CATEGORY_MODULE above: that one also guards approve/reject
-# and carries four_eyes; the list screens have always used this narrower set.)
-_QUEUE_CATEGORY_MODULE: dict[str, str] = {
-    "bid":      "inst:bid_approval",
-    "benefit":  "inst:benefits",
-    "user":     "inst:team",
-    "group":    "inst:team",
-    "api_key":  "inst:settings",
-    "webhook":  "inst:webhooks",
-    "document": "inst:documents",
-    "product":  "inst:products",
-    "sla":      "inst:settings",
-}
-
 # An approval is expired when it is still 'pending' past expires_at. The sweep
 # (db/054, pg_cron every 5 min) writes that down, but reads never wait for it:
 # this expression is the single definition of the state the screens show.
@@ -112,7 +98,7 @@ def _queue_visibility(claims: dict, scope: str | None) -> tuple[bool, list[str]]
         raise HTTPException(status_code=422, detail="scope must be 'bids' or 'internal'.")
     perms: list[str] = claims.get("module_permissions", [])
     is_super = claims.get("user_role", "") in INSTITUTION_ADMIN_ROLES
-    prefixes = [p for p, m in _QUEUE_CATEGORY_MODULE.items() if is_super or m in perms]
+    prefixes = [p for p, m in CATEGORY_MODULE.items() if is_super or m in perms]
     return is_super, prefixes
 
 
@@ -167,7 +153,7 @@ def _serialise_action(row, me: str | None) -> dict:
 
 
 @router.get("/pending")
-async def list_pending_actions(
+def list_pending_actions(
     scope:  str | None = None,
     conn:   Session = Depends(tenant_conn),
     claims: dict    = Depends(get_claims),
@@ -209,7 +195,7 @@ async def list_pending_actions(
 
 
 @router.get("/queue")
-async def list_queue(
+def list_queue(
     state:  str,
     scope:  str | None = None,
     limit:  int = Query(default=50, ge=1, le=200),
@@ -255,7 +241,7 @@ async def list_queue(
 
 
 @router.get("/queue/counts")
-async def queue_counts(
+def queue_counts(
     scope:  str | None = None,
     conn:   Session = Depends(tenant_conn),
     claims: dict    = Depends(get_claims),
@@ -286,7 +272,7 @@ async def queue_counts(
 
 
 @router.post("/submit")
-async def submit_for_approval(
+def submit_for_approval(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -306,6 +292,8 @@ async def submit_for_approval(
 
     resource_id  = body.get("resource_id")
     action_category = body["action_category"]
+    if action_category.split(".")[0] in ("api_key", "webhook"):
+        raise HTTPException(status_code=422, detail="Use /api-keys or /webhooks for this.")
 
     # ── Resource lock: block if another pending action exists for this resource ──
     if resource_id:
@@ -366,7 +354,7 @@ async def submit_for_approval(
 
 
 @router.post("/{action_id}/approve")
-async def approve_action(
+def approve_action(
     action_id: str,
     body:   dict    = Body(default={}),
     conn:   Session = Depends(tenant_conn),
@@ -395,12 +383,14 @@ async def approve_action(
         if "BID_REFUSED: " in msg:
             # db/111: it stopped being an offer the bank can make while it waited.
             raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        if "INTEGRATION_REFUSED: " in msg:
+            raise HTTPException(status_code=409, detail=msg.split("INTEGRATION_REFUSED: ", 1)[1].split("\n")[0]) from e
+        raise HTTPException(status_code=400, detail=describe_error(e)) from e
     return {"result": result.res if result else None}
 
 
 @router.post("/{action_id}/reject")
-async def reject_action(
+def reject_action(
     action_id: str,
     body:   dict    = Body(...),
     conn:   Session = Depends(tenant_conn),
@@ -417,12 +407,12 @@ async def reject_action(
             {"aid": action_id, "note": note},
         ).fetchone()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=400, detail=describe_error(e)) from e
     return {"result": result.res if result else None}
 
 
 @router.post("/{action_id}/execute-update")
-async def execute_user_update(
+def execute_user_update(
     action_id: str,
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -446,7 +436,7 @@ async def execute_user_update(
 
 
 @router.post("/{action_id}/provision-user")
-async def provision_user_from_action(
+def provision_user_from_action(
     action_id: str,
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -584,7 +574,7 @@ def _claim_credential(svc: Session, action_id: str, category: str, me: str):
 
 
 @router.post("/{action_id}/release-password")
-async def release_reset_password(
+def release_reset_password(
     action_id: str,
     claims: dict = Depends(get_claims),
     conn: Session = Depends(tenant_conn),

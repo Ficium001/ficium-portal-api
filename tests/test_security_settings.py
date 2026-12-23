@@ -71,6 +71,10 @@ def client(role: str = "institution_admin", realm: str | None = "bank-absa"):
         app.dependency_overrides.clear()
 
 
+def p_of(conn: Conn) -> dict[str, Any]:
+    return next(p for q, p in zip(conn.sql, conn.params, strict=True) if "submit_for_approval" in q)
+
+
 def test_get_shows_policy_floor_and_address() -> None:
     with client() as (c, _):
         r = c.get("/institution/security")
@@ -86,12 +90,11 @@ def test_change_goes_to_locked_four_eyes_with_readable_lines() -> None:
         r = c.put("/institution/security", json=GOOD)
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "pending_approval" and conn.committed
-    p = json.loads(next(p for q, p in zip(conn.sql, conn.params, strict=True)
-                        if "submit_for_approval" in q)["p"])
+    p = json.loads(p_of(conn)["p"])
     assert p["policy"]["password_min_length"] == 14
     assert p["rule_1"] == ("at least 14 characters, with a special character "
                            "(was at least 12 characters)")
-    assert "security.policy_update" in next(q for q in conn.sql if "submit_for_approval" in q)
+    assert p_of(conn)["cat"] == "security.policy_update"
 
 
 def test_weaker_than_the_floor_is_refused() -> None:

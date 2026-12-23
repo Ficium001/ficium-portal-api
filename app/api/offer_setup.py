@@ -119,14 +119,14 @@ def setup_status(conn: Session, iid: str) -> dict:
 
 
 @router.get("/status")
-async def get_status(
+def get_status(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(current_claims),
 ) -> dict:
     return setup_status(conn, _iid(claims))
 
 
 @router.post("/install")
-async def install_defaults(
+def install_defaults(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(current_claims),
 ) -> dict:
     """Idempotent: installs only what is missing; never touches existing setup."""
@@ -182,7 +182,7 @@ async def install_defaults(
             }))
             if template is None:
                 raise HTTPException(status_code=500, detail="Could not create the template.")
-            await store_version(
+            store_version(
                 s, claims=claims, institution_id=iid, template=template, creator_id=creator,
                 file_name=starter.STARTER_FILE, data=starter.build_starter_docx(),
                 change_note="Starter template. Legal review of the terms section required.",
