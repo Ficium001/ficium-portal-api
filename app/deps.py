@@ -32,17 +32,17 @@ from .core.client_ip import client_ip
 from .core.config import settings
 from .core.db import service_session, take_slot, tenant_session
 from .core.member_context import NotAMember, member_claims
+from .core.problems import Problem
 from .core.ratelimit import charge_caller
 from .core.realms import realm_for_origin
 from .core.security import TokenError, verify_token
 
 
-def _name_caller(request: Request, claims: dict[str, Any], who: str) -> None:
-    """Put the verified caller on the request: for the log line, then for the rate limit."""
+def _name_caller(request: Request, claims: dict[str, Any]) -> None:
+    """Put the caller on the request: for the log line and the bank's call log."""
     request.state.log = {k: v for k, v in (("institution_id", claims.get("institution_id")),
                                            ("member_id", claims.get("member_id")),
                                            ("api_key_id", claims.get("key_id"))) if v}
-    charge_caller(request, who)
 
 
 async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
@@ -74,7 +74,8 @@ async def current_claims(request: Request, authorization: str = Header(default="
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
     claims = await _user_claims(authorization[7:].strip(), origin)
-    _name_caller(request, claims, f"person:{claims.get('sub')}")
+    _name_caller(request, claims)
+    charge_caller(request, f"person:{claims.get('sub')}")
     return claims
 
 
@@ -121,18 +122,21 @@ async def api_key_claims(
 ) -> dict[str, Any]:
     """A bank's system: verify its API key, return {institution_id, scopes, key_id, ...}."""
     if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401,
-                            detail="Send your API key: Authorization: Bearer fic_live_...")
+        raise Problem(401, "missing_api_key",
+                      "Send your API key: Authorization: Bearer fic_live_...")
     raw_key = authorization[7:].strip()
     if not raw_key.startswith("fic_"):
-        raise HTTPException(status_code=403, detail=(
-            "This address is for bank systems and takes an API key. "
-            "A portal sign-in does not work here."))
+        raise Problem(403, "not_an_api_key",
+                      "This address is for bank systems and takes an API key. "
+                      "A portal sign-in does not work here.")
     try:
         claims = await run_in_threadpool(_verified_key, raw_key, client_ip(request))
     except ApiKeyError as e:
-        raise HTTPException(status_code=e.status, detail=str(e)) from e
-    _name_caller(request, claims, f"key:{claims['key_id']}")
+        if e.key_id:
+            _name_caller(request, {"institution_id": e.institution_id, "key_id": e.key_id})
+        raise Problem(e.status, e.code, str(e)) from e
+    _name_caller(request, claims)
+    charge_caller(request, f"key:{claims['key_id']}")
     return claims
 
 
@@ -190,8 +194,7 @@ def require_scope(scope: str):
     """
     def _check(claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
         if scope not in claims.get("scopes", []):
-            raise HTTPException(status_code=403, detail=(
-                f"This API key does not have the scope {scope}. Create a key with it in "
-                "Setup > Institution > API keys."))
+            raise Problem(403, "missing_scope", f"This API key does not have the scope {scope}. "
+                                                "Create a key with it in Setup > API keys.")
         return claims
     return _check

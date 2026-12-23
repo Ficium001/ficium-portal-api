@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (SQL and message text)
 """API keys: how a bank's system signs in to the bank API.
 
     fic_live_<64 hex characters>      256 random bits
@@ -22,6 +23,9 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from .bank_alerts import Alert, raise_alert
+from .db import service_session
+
 log = structlog.get_logger()
 
 PREFIX = "fic_live_"
@@ -29,9 +33,12 @@ _SHOWN = len(PREFIX) + 8
 
 
 class ApiKeyError(Exception):
-    def __init__(self, message: str, status: int = 401) -> None:
+    """`code` is for programs (core/problems.py). `key_id` and `institution_id` are set when we know
+    the key: the refusal is then in the bank's own call log."""
+    def __init__(self, message: str, status: int = 401, code: str = "invalid_api_key",
+                 key_id: str | None = None, institution_id: str | None = None) -> None:
         super().__init__(message)
-        self.status = status
+        self.status, self.code, self.key_id, self.institution_id = status, code, key_id, institution_id
 
 
 def generate_api_key() -> tuple[str, str, str]:
@@ -45,21 +52,21 @@ def hash_key(raw_key: str) -> str:
 
 
 def _problem(row: Any) -> tuple[str, str, int] | None:
-    """(reason for the log, sentence for the caller, status) or None when the key works."""
+    """(code, sentence for the caller, status) or None when the key works."""
     if row is None:
-        return "unknown", "Invalid API key.", 401
+        return "invalid_api_key", "Invalid API key.", 401
     if row.revoked_at is not None:
-        return "revoked", "This API key was revoked.", 401
+        return "api_key_revoked", "This API key was revoked.", 401
     if row.mc_status == "rejected":
-        return "rejected", "This API key was not approved.", 401
+        return "api_key_rejected", "This API key was not approved.", 401
     if row.mc_status != "approved" or not row.active:
-        return ("not_approved", "This API key is waiting for a second administrator to approve it "
-                "in the portal's Inbox.", 401)
+        return ("api_key_not_approved", "This API key is waiting for a second administrator to approve it "
+                "in the portal, under Approvals.", 401)
     if row.expires_at <= datetime.now(UTC):
         ended = f"{row.expires_at:%d %B %Y}"
-        return "expired", f"This API key expired on {ended}. Create a new one.", 401
+        return "api_key_expired", f"This API key expired on {ended}. Create a new one.", 401
     if row.suspended_at is not None:
-        return "bank_suspended", "Your institution is suspended on Ficium. Contact Ficium.", 403
+        return "institution_suspended", "Your institution is suspended on Ficium. Contact Ficium.", 403
     return None
 
 
@@ -77,7 +84,8 @@ def verify_api_key(conn: Session, raw_key: str, client_ip: str | None = None) ->
         log.warning("api_key_refused", reason=reason, key_prefix=raw_key[:_SHOWN],
                     client_ip=client_ip, api_key_id=str(row.id) if row else None,
                     institution_id=str(row.institution_id) if row else None)
-        raise ApiKeyError(message, status)
+        raise ApiKeyError(message, status, reason, str(row.id) if row else None,
+                          str(row.institution_id) if row else None)
     assert row is not None
     # When and from where, for the bank. At most once a minute: a write on every call would make
     # calls with one key wait for each other.
@@ -88,3 +96,26 @@ def verify_api_key(conn: Session, raw_key: str, client_ip: str | None = None) ->
     """), {"id": row.id, "ip": client_ip})
     return {"institution_id": str(row.institution_id), "scopes": list(row.scopes or []),
             "key_id": str(row.id), "auth_method": "api_key"}
+
+
+def warn_expiring() -> list[Alert]:
+    """Tell a bank 30 days and again 7 days before a key that is in use ends, unless its
+    replacement already works. Safe on several replicas: each notice is taken once."""
+    with service_session() as conn:
+        due = conn.execute(text("""
+            UPDATE institution.api_key k SET expiry_notice = d.days
+              FROM (SELECT x.id, CASE WHEN x.expires_at <= now() + interval '7 days' THEN 7 ELSE 30 END AS days
+                      FROM institution.api_key x
+                     WHERE x.active AND x.revoked_at IS NULL AND x.expires_at > now()
+                       AND x.expires_at <= now() + interval '30 days'
+                       AND x.created_at < x.expires_at - interval '30 days'
+                       AND NOT EXISTS (SELECT 1 FROM institution.api_key n
+                                        WHERE n.replaces = x.id AND n.active AND n.revoked_at IS NULL)) d
+             WHERE k.id = d.id AND (k.expiry_notice IS NULL OR k.expiry_notice > d.days)
+            RETURNING k.id::text, k.institution_id::text, k.label, k.key_prefix, k.expires_at
+        """)).all()
+        return [raise_alert(
+            conn, k.institution_id, f"API key ends soon: {k.label}",
+            f"The key {k.key_prefix}... stops working on {k.expires_at:%d %B %Y}. Replace it under "
+            "Setup > API keys: both keys work while you switch over.",
+            "/setup?section=institution&tab=api-keys", {"api_key_id": k.id}) for k in due]

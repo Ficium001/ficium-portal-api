@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app.core import webhooks
+from app.core import bank_alerts, sealed, webhooks
 from app.core.db import service_session
 from app.core.ssrf import Target
 from tests.bank_cell import Receiver
@@ -34,7 +34,7 @@ def there(bank: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[Receiver]:
     async def mail(to: str, subject: str, html: str) -> None:
         mails.append((to, subject))
 
-    monkeypatch.setattr(webhooks, "send_email", mail)
+    monkeypatch.setattr(bank_alerts, "send_email", mail)
     r.mails = mails                                                  # type: ignore[attr-defined]
     bank.q("DELETE FROM institution.webhook")
     bank.q("DELETE FROM public.portal_notifications")
@@ -52,7 +52,7 @@ def _add(api: Any, path: str, events: list[str] | None = None, maker: str = "ann
 def _add_for_b(bank: Any, path: str) -> str:
     """Bank B has one administrator here, so its endpoint is put in place directly."""
     return bank.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) VALUES (%s,%s,%s,'[\"bid.accepted\"]',%s,'approved',true) RETURNING id::text",
-                  bank.b, path, URL + path, webhooks.new_secret())
+                  bank.b, path, URL + path, sealed.seal(webhooks.new_secret(), sealed.webhook_owner(bank.b)))
 
 
 def _event(institution_id: str, event: str = "bid.accepted", **data: Any) -> int:
@@ -360,3 +360,98 @@ def test_a_new_request_reaches_the_banks_that_can_bid_on_it(bank: Any, api: Any,
     bank.q("UPDATE institution.institution SET suspended_at = now() WHERE id = %s", bank.b)
     assert published("MU") == ["/a"], "suspended"
     bank.q("UPDATE institution.institution SET suspended_at = NULL WHERE id = %s", bank.b)
+
+
+# ── db/121: secrets, and sending again ───────────────────────────────────────
+
+def test_a_secret_is_replaced_without_a_lost_message(bank: Any, api: Any, there: Receiver) -> None:
+    hook = _add(api, "/in")
+    old = hook["signing_secret"]
+    r = api("ann").post(f"/webhooks/{hook['id']}/secret", json={"keep_old_days": 7})
+    assert r.status_code == 200, r.text
+    new = r.json()["signing_secret"]
+    assert new != old and r.json()["old_secret_until"]
+    _event(bank.a)
+    _send_due()
+    _, head, body = there.got[-1]
+    assert _genuine(old, head, body) and _genuine(new, head, body)      # the bank switches when it likes
+
+    bank.q("UPDATE institution.webhook SET previous_secret_until = now() - interval '1 second' WHERE id = %s", hook["id"])
+    _event(bank.a)
+    _send_due()
+    _, head, body = there.got[-1]
+    assert _genuine(new, head, body) and not _genuine(old, head, body)
+    webhooks.tidy()
+    assert bank.q("SELECT previous_secret IS NULL FROM institution.webhook WHERE id = %s", hook["id"])
+    assert bank.audit("webhook.secret_replaced") == 1
+
+
+def test_a_leaked_secret_stops_at_once(bank: Any, api: Any, there: Receiver) -> None:
+    hook = _add(api, "/in")
+    new = api("bob").post(f"/webhooks/{hook['id']}/secret", json={"keep_old_days": 0}).json()
+    assert new["old_secret_until"] is None
+    newer = api("ann").post(f"/webhooks/{hook['id']}/secret", json={}).json()
+    assert api("ann").post(f"/webhooks/{hook['id']}/secret/end-old").json()["old_secret_until"] is None
+    assert api("ann").post(f"/webhooks/{hook['id']}/secret/end-old").status_code == 409
+    _event(bank.a)
+    _send_due()
+    _, head, body = there.got[-1]
+    assert _genuine(newer["signing_secret"], head, body)
+    assert not _genuine(hook["signing_secret"], head, body) and not _genuine(new["signing_secret"], head, body)
+
+
+def test_no_secret_is_readable_in_the_database(bank: Any, api: Any, there: Receiver) -> None:
+    hook = _add(api, "/in")
+    stored = bank.q("SELECT signing_secret FROM institution.webhook WHERE id = %s", hook["id"])
+    assert stored.startswith("enc:v1:") and hook["signing_secret"].removeprefix("whsec_")[:12] not in stored
+    with pytest.raises(sealed.SealError):                                # another bank's row does not open it
+        sealed.unseal(stored, sealed.webhook_owner(bank.b))
+    with pytest.raises(Exception, match="webhook_signing_secret_sealed"):
+        bank.q("UPDATE institution.webhook SET signing_secret = %s WHERE id = %s", hook["signing_secret"], hook["id"])
+
+
+def test_changing_the_encryption_key_loses_nothing(bank: Any, api: Any, there: Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
+    hook = _add(api, "/in")
+    old, new = sealed.settings.secrets_key, base64.b64encode(b"n" * 32).decode()
+    monkeypatch.setattr(sealed.settings, "secrets_key", f"{new},{old}")
+    assert sealed.reseal() == 1 and sealed.reseal() == 0
+    monkeypatch.setattr(sealed.settings, "secrets_key", new)
+    _event(bank.a)
+    _send_due()
+    assert _genuine(hook["signing_secret"], *there.got[-1][1:])
+
+
+def test_without_an_encryption_key_nothing_is_stored_in_the_clear(api: Any, there: Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sealed.settings, "secrets_key", "")
+    r = api("ann").post("/webhooks", json={"label": "x", "endpoint_url": URL + "/x", "event_types": ["bid.accepted"]})
+    assert r.status_code == 503 and r.json()["error"] == "unavailable" and "signing_secret" not in r.text
+
+
+def test_what_was_not_delivered_can_be_sent_again(bank: Any, api: Any, there: Receiver) -> None:
+    hook = _add(api, "/in")
+    for n in ("1", "2", "3"):
+        _event(bank.a, bid_id=n)
+    bank.q("UPDATE institution.webhook_delivery SET status = 'failed', attempts = 10, response_status = 500, next_retry_at = NULL WHERE payload ->> 'bid_id' <> '3'")
+    assert _send_due() == 1
+    assert api("ann").get("/webhooks").json()[0]["not_delivered"] == 2
+    log = api("ann").get(f"/webhooks/{hook['id']}/deliveries").json()["deliveries"]
+    done = next(d for d in log if d["status"] == "delivered")
+
+    assert api("ann").post(f"/webhooks/{hook['id']}/resend", json={}).json() == {"events": 2}
+    assert _send_due() == 2
+    assert api("ann").post(f"/webhooks/{hook['id']}/resend", json={}).status_code == 409      # nothing left
+    # One that did arrive, on request: the same event id, so the bank can tell.
+    assert api("bob").post(f"/webhooks/{hook['id']}/resend", json={"delivery_id": done["id"]}).status_code == 202
+    assert _send_due() == 1
+    ids = [h["webhook-id"] for _, h, _ in there.got]
+    assert len(ids) == 4 and ids.count(done["event_id"]) == 2
+    assert bank.audit("webhook.events_resent") == 2
+    api("ann").post(f"/webhooks/{hook['id']}/pause")
+    assert "Resume" in api("ann").post(f"/webhooks/{hook['id']}/resend", json={}).json()["detail"]
+
+
+def test_only_the_banks_administrators_touch_secrets_and_events(bank: Any, api: Any, there: Receiver) -> None:
+    hook = _add(api, "/in")
+    for path in ("secret", "secret/end-old", "resend"):
+        assert api("sam").post(f"/webhooks/{hook['id']}/{path}", json={}).status_code == 403
+        assert api("zoe").post(f"/webhooks/{hook['id']}/{path}", json={}).status_code == 409

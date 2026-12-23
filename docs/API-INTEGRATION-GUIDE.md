@@ -17,11 +17,11 @@ generator: `<base URL>/v1/openapi.json`. Both are open, no key needed.
 
 ## 1. Get a key
 
-1. In the portal, an administrator opens **Setup > Institution > API keys**, names the key after the
+1. In the portal, an administrator opens **API keys**, names the key after the
    system that will use it and picks what it may do.
 2. The key (`fic_live_...`) is shown **once**. Put it in your vault. Ficium keeps only a fingerprint
    of it and cannot show it again.
-3. A **second administrator** approves it in **Inbox**. Until then it answers `401` and says so.
+3. A **second administrator** approves it in **Approvals**. Until then it answers `401` and says so.
 
 | Scope | What the key can do |
 |---|---|
@@ -34,8 +34,10 @@ generator: `<base URL>/v1/openapi.json`. Both are open, no key needed.
 Use one key per system, with only the scopes it needs. A key works for a year at most; choose less
 if your policy asks for it.
 
-**Replace a key** before it ends: create a new one, have it approved, switch your system over, then
-revoke the old one. Both work in between, so nothing stops.
+**Replace a key** before it ends: press **Replace** next to it. The new one may do the same, is shown
+once and is approved like any other. From then **both work** for as long as you chose (1, 7 or 30
+days), so you can switch over without a gap. Your administrators are told 30 days and again 7 days
+before a key ends.
 
 **Revoke a key** (one administrator is enough) and it stops at the next call.
 
@@ -55,22 +57,47 @@ ignore the ones you don't know. Anything that would break you goes to `/v2`.
 
 ### Errors
 
+Every error, on every route, has the same shape:
+
 ```json
-{"detail": "This API key does not have the scope bids:write. Create a key with it in Setup > Institution > API keys."}
+{"error": "missing_scope",
+ "detail": "This API key does not have the scope bids:write. Create a key with it in Setup > API keys.",
+ "request_id": "6f1f0f7e2c0d4b7c9a5e8b3d1c2a4f60"}
 ```
 
-| Status | Meaning | What to do |
-|---|---|---|
-| `401` | No key, or it is wrong, waiting for approval, expired or revoked. `detail` says which | Fix the key |
-| `403` | The key lacks the scope, or your bank is suspended | Don't retry |
-| `404` | Not found, or not yours | Don't retry |
-| `409` | Refused by a rule: window closed, one offer per request, stage not active | Read `detail` |
-| `422` | A field is missing or wrong | Fix the request |
-| `429` | Too many calls | Wait `Retry-After` seconds |
-| `500` | Our fault | Retry later. The body has a `request_id` |
-| `503` | Busy or being updated | Retry after `Retry-After` seconds, or 5 |
+Let your code act on `error`: a code never changes its meaning. `detail` is for people and may be
+reworded. New codes may be added, so treat one you don't know by its status.
 
-Every answer carries an **`X-Request-Id`**. Quote it to Ficium and we find that exact call. You may
+| `error` | Status | What it means |
+|---|---|---|
+| `missing_api_key` | 401 | Send `Authorization: Bearer fic_live_...`. |
+| `invalid_api_key` | 401 | We do not know this key. Check that all of it was copied. |
+| `api_key_not_approved` | 401 | A second administrator has not approved the key yet. |
+| `api_key_rejected` | 401 | The key was not approved. Create a new one. |
+| `api_key_expired` | 401 | Create a new key, or replace a key before it ends. |
+| `api_key_revoked` | 401 | An administrator stopped this key. |
+| `not_an_api_key` | 403 | A portal sign-in does not work here. |
+| `institution_suspended` | 403 | Contact Ficium. |
+| `institution_not_live` | 403 | Your institution is not live on Ficium yet. |
+| `missing_scope` | 403 | The key may not do this. Create one that may. |
+| `forbidden` | 403 | Not allowed for your institution. |
+| `not_found` | 404 | It does not exist, or is not yours. |
+| `method_not_allowed` | 405 | This address does not take this method. |
+| `conflict` | 409 | Not possible in the current state; `detail` says why. |
+| `invalid_input` | 422 | `fields` names what to correct. |
+| `rate_limited` | 429 | Wait for the seconds in `Retry-After`. |
+| `internal_error` | 500 | Our fault. Try again later; quote `request_id` if it stays. |
+| `unavailable` | 503 | Try again after `Retry-After`. |
+| `channel_paused` | 503 | Ficium paused the bank API. Try again after `Retry-After`. |
+
+With `invalid_input` you also get `fields`: `[{"field": "rate", "message": "..."}]`.
+
+### Find a call
+
+Every answer carries an **`X-Request-Id`**, the same as `request_id` in an error. Your administrators
+find that call in the portal under **API calls**: time, address, answer and reason, for 90
+days, including calls with a key that no longer works. Request bodies and query values are not kept.
+Quote the id to Ficium and we find the call too. You may
 send your own in the request (up to 64 letters, digits, `.`, `_` or `-`) and it is kept.
 
 ### Limits
@@ -132,7 +159,7 @@ Idempotency-Key: los-2027-000123
 | Answer | Meaning |
 |---|---|
 | `201 {"status": "submitted", "id": "..."}` | The client has your offer |
-| `202 {"status": "pending_approval", "id": null}` | Your bank asks for a second person on offers. Somebody other than the person who asked for the key approves it in **Inbox**; then it is in `GET /v1/bids` |
+| `202 {"status": "pending_approval", "id": null}` | Your bank asks for a second person on offers. Somebody other than the person who asked for the key approves it in **Approvals**; then it is in `GET /v1/bids` |
 | `409` or `422` | Refused; `detail` says why |
 
 - **`Idempotency-Key`** (8 to 100 characters, your own reference) makes a retry safe: the same key
@@ -186,10 +213,10 @@ Your totals: `GET /v1/analytics/summary?days=30`.
 
 ### Set up
 
-1. An administrator opens **Setup > Institution > Webhooks**, enters your address and picks events.
+1. An administrator opens **Webhooks**, enters your address and picks events.
    It must be `https://` with a valid certificate and reachable from the internet.
 2. The signing secret (`whsec_...`) is shown **once**. Put it in your vault.
-3. A second administrator approves it in **Inbox**. Changing the address or the events is approved
+3. A second administrator approves it in **Approvals**. Changing the address or the events is approved
    the same way; the old ones stay in use until then.
 4. Press **Send test**. The portal shows what your server answered.
 
@@ -239,6 +266,10 @@ function fromFicium(secret, headers, body) {            // body: the raw Buffer,
 
 The signature header can hold several, separated by spaces: accept the message if one matches.
 
+**Replace the secret**: press **New secret** on the endpoint. It is shown once. For the time you
+choose, every message is signed with both, so nothing is lost while you switch. If the old one
+leaked, choose "Stop it now". One administrator is enough.
+
 ### Answer
 
 - Answer any **2xx within 15 seconds**. Store the event first and work on it afterwards.
@@ -255,8 +286,9 @@ The signature header can hold several, separated by spaces: accept the message i
 | When it answers again | everything that waited is sent at once |
 | While it is switched off or paused | events wait up to 7 days |
 
-Every attempt is in the portal under **Setup > Institution > Webhooks > Log**, with your server's
-answer, for 90 days.
+Every event is in the portal under **Webhooks > Log**, with your server's last answer, for 90 days.
+**Send again** there repeats one event, or all that were never delivered. The `webhook-id` stays the
+same.
 
 ### Events
 
@@ -295,7 +327,8 @@ Ficium never puts a client's name, contact details or documents in an event. `no
 - [ ] A repeated `webhook-id` changes nothing
 - [ ] Bids carry an `Idempotency-Key`
 - [ ] `429` and `503` wait for `Retry-After`
-- [ ] The end date of each key is in your calendar
+- [ ] Your code acts on `error`, not on `detail`
+- [ ] You have replaced a key and a webhook secret once, in UAT
 - [ ] Your logs keep `X-Request-Id`
 
 Questions: **kishan.jeebun@ficium.net**, with the `X-Request-Id` of the call.

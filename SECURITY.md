@@ -105,8 +105,9 @@ No secrets in the repo — all read from environment. `.env.example` documents
 required vars. Service-role keys and signing material live in Railway/Supabase
 config, never committed.
 
-Webhook and decision-engine signing secrets are in the database, readable by the
-service only, because Ficium signs with them (`docs/platform/SECURITY_MODEL.md` §8).
+Webhook and decision-engine signing secrets are in the database because Ficium signs
+with them. They are encrypted with `SECRETS_KEY`, which is not (`core/sealed.py`,
+`docs/platform/SECURITY_MODEL.md` §8).
 The log never holds a secret: `core/observability.py` cuts them out, SQL is logged
 without its values, and database errors without their row.
 

@@ -8,10 +8,13 @@
   POST   /webhooks/{id}/pause        stop sending, at once; events wait
   POST   /webhooks/{id}/resume       send again, starting with what waited
   POST   /webhooks/{id}/test         send one test event now and say what came back
+  POST   /webhooks/{id}/secret       new signing secret, shown once; the old one also signs for a while
+  POST   /webhooks/{id}/secret/end-old  stop signing with the old one now
+  POST   /webhooks/{id}/resend       send again: one event, or all that were not delivered
   GET    /webhooks/{id}/deliveries   every event: state, attempts, last answer, next attempt
   DELETE /webhooks/{id}              remove it and its log, at once
 
-Sending: core/webhooks.py. Rules and audit: db/116.
+Sending: core/webhooks.py. Rules and audit: db/116, db/121.
 """
 from __future__ import annotations
 
@@ -25,9 +28,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core import api_traffic, webhooks
+from ..core import api_traffic, sealed, webhooks
 from ..core.aio import run_async
 from ..core.integration_access import integration_admin, refusal
+from ..core.problems import Problem
 from ..core.ratelimit import limiter
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..core.webhook_events import CATALOG, WEBHOOK_EVENTS
@@ -37,6 +41,10 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"], dependencies=[Depends(
 
 _HOOKS = """
     SELECT w.id, w.label, w.endpoint_url, w.event_types, w.created_at, w.rejection_note,
+           w.secret_set_at,
+           CASE WHEN w.previous_secret_until > now() THEN w.previous_secret_until END AS old_secret_until,
+           (SELECT count(*) FROM institution.webhook_delivery d
+             WHERE d.webhook_id = w.id AND d.status IN ('failed', 'abandoned') AND d.event_type <> 'ping') AS not_delivered,
            w.last_fired_at, w.last_status, w.failure_count, w.failing_since, w.paused_at, w.paused_reason,
            CASE WHEN w.mc_status = 'pending_approval' THEN 'pending'
                 WHEN w.mc_status = 'rejected' THEN 'rejected'
@@ -62,6 +70,22 @@ class WebhookChange(BaseModel):
     label: str | None = Field(default=None, min_length=1, max_length=120)
     endpoint_url: HttpUrl | None = None
     event_types: list[str] | None = Field(default=None, min_length=1)
+
+
+class SecretChange(BaseModel):
+    keep_old_days: int = Field(default=7, ge=0, le=30, description="0: the old secret stops now")
+
+
+class ResendRequest(BaseModel):
+    delivery_id: uuid.UUID | None = Field(default=None, description="None: all that were not delivered")
+
+
+def _new_secret(claims: dict[str, Any]) -> tuple[str, str]:
+    """(the secret, shown once; what is stored)"""
+    if not sealed.ready():
+        raise Problem(503, "unavailable", "Ficium cannot store signing secrets right now. Contact Ficium support.")
+    secret = webhooks.new_secret()
+    return secret, sealed.seal(secret, sealed.webhook_owner(str(claims["institution_id"])))
 
 
 def _events(names: list[str]) -> list[str]:
@@ -114,10 +138,11 @@ def list_webhooks(conn: Session = Depends(tenant_conn)) -> list[dict[str, Any]]:
 
 
 @router.post("", status_code=201)
-def create_webhook(body: Annotated[WebhookRequest, Body()], conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
-    secret = webhooks.new_secret()
+def create_webhook(body: Annotated[WebhookRequest, Body()], conn: Session = Depends(tenant_conn),
+                   claims: dict[str, Any] = Depends(integration_admin)) -> dict[str, Any]:
+    secret, stored = _new_secret(claims)
     made = _call(conn, "SELECT institution.request_webhook(:l, :u, CAST(:e AS jsonb), :s)", {
-        "l": body.label, "u": _address(body.endpoint_url), "e": json.dumps(_events(body.event_types)), "s": secret})
+        "l": body.label, "u": _address(body.endpoint_url), "e": json.dumps(_events(body.event_types)), "s": stored})
     return {**_saved(conn, made["id"]), "action_id": made["action_id"], "signing_secret": secret}
 
 
@@ -148,6 +173,29 @@ def resume_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) 
     return _saved(conn, webhook_id)
 
 
+@router.post("/{webhook_id}/secret")
+def replace_secret(webhook_id: uuid.UUID, body: Annotated[SecretChange, Body()], conn: Session = Depends(tenant_conn),
+                   claims: dict[str, Any] = Depends(integration_admin)) -> dict[str, Any]:
+    secret, stored = _new_secret(claims)
+    _call(conn, "SELECT institution.replace_webhook_secret(:w, :s, :d)",
+          {"w": webhook_id, "s": stored, "d": body.keep_old_days})
+    return {**_saved(conn, webhook_id), "signing_secret": secret}
+
+
+@router.post("/{webhook_id}/secret/end-old")
+def end_old_secret(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    _call(conn, "SELECT institution.end_previous_webhook_secret(:w)", {"w": webhook_id})
+    return _saved(conn, webhook_id)
+
+
+@router.post("/{webhook_id}/resend", status_code=202)
+def resend_events(webhook_id: uuid.UUID, body: Annotated[ResendRequest, Body()],
+                  conn: Session = Depends(tenant_conn)) -> dict[str, int]:
+    n = _call(conn, "SELECT institution.resend_webhook_events(:w, :d)", {"w": webhook_id, "d": body.delivery_id})
+    conn.commit()
+    return {"events": n}
+
+
 @router.delete("/{webhook_id}", status_code=204, response_model=None)
 def delete_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> None:
     _call(conn, "SELECT institution.delete_webhook(:w)", {"w": webhook_id})
@@ -156,7 +204,7 @@ def delete_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) 
 
 async def _send_test(delivery: webhooks.Delivery) -> webhooks.Answer:
     async with webhooks.new_client() as client:
-        return await webhooks.post_event(client, delivery.endpoint_url, delivery.signing_secret, delivery.event_id,
+        return await webhooks.post_event(client, delivery.endpoint_url, delivery.secrets(), delivery.event_id,
                                          webhooks.encode(delivery.event_id, delivery.event_type,
                                                          delivery.occurred_at, delivery.payload))
 
@@ -169,6 +217,8 @@ def test_webhook(request: Request, webhook_id: uuid.UUID,
     service: a bank session cannot see it (db/102)."""
     if api_traffic.paused(webhooks.CHANNEL):
         raise HTTPException(status_code=409, detail="Ficium has paused webhook sending. Try again later.")
+    if not sealed.ready():
+        raise Problem(503, "unavailable", "Ficium cannot sign messages right now. Contact Ficium support.")
     delivery = webhooks.start_test(str(claims["institution_id"]), str(webhook_id))
     if delivery is None:
         raise HTTPException(status_code=409, detail="This endpoint is not approved yet, so nothing can be sent to it.")
@@ -184,7 +234,7 @@ def list_deliveries(webhook_id: uuid.UUID, limit: int = Query(default=25, ge=1, 
     _one(conn, webhook_id)
     rows = conn.execute(text("""
         SELECT id, event_id, event_type, status, attempts, created_at, last_attempt_at, next_retry_at,
-               delivered_at, response_status, response_body
+               delivered_at, resent_at, response_status, response_body
           FROM institution.webhook_delivery WHERE webhook_id = :w
          ORDER BY created_at DESC, id LIMIT :lim OFFSET :off
     """), {"w": webhook_id, "lim": limit, "off": offset}).mappings()

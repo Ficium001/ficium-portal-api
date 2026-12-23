@@ -17,6 +17,7 @@ import pytest
 # queue would start with every TestClient and fail against it. Their own tests call them.
 os.environ.setdefault("APPROVAL_OUTBOX_ENABLED", "false")
 os.environ.setdefault("WEBHOOK_QUEUE_ENABLED", "false")
+os.environ.setdefault("SECRETS_KEY", "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=")
 
 
 def pytest_configure(config: pytest.Config) -> None:

@@ -116,7 +116,7 @@ def test_a_won_home_loan_runs_to_payout(d: Flow, credit: str) -> None:
         return r.json()
 
     w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "
-        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"pipeline.stage_changed\", \"deal.credit_decided\"]', 'whsec_x', 'approved', true)", w.bank)
+        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"pipeline.stage_changed\", \"deal.credit_decided\"]', 'enc:v1:test', 'approved', true)", w.bank)
     first = deal()
     due = [s["sla_due_at"] for s in first["stages"]]
     assert due == sorted(due) and len(set(due)) == 6, "each stage is planned after the one before"
@@ -170,7 +170,7 @@ def test_the_first_event_lets_a_banks_system_work_the_deal(d: Flow) -> None:
     w = d.w
     _license(d)
     w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "
-        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"bid.accepted\"]', 'whsec_x', 'approved', true)", w.bank)
+        "VALUES (%s, 'LOS', 'https://los.test/x', '[\"bid.accepted\"]', 'enc:v1:test', 'approved', true)", w.bank)
     w.q("DELETE FROM institution.doc_requirement")
     bid = str(w.place())
     result = w.accept(bid)

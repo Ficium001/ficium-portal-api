@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..core import autobid_decision, four_eyes
+from ..core import autobid_decision, four_eyes, sealed
 from ..core.autobid_engine import reference_rates
 from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
@@ -63,6 +63,7 @@ from ..core.autobid_rules import (
 from ..core.autobid_templates import TemplateError, starter_rule
 from ..core.db import service_session
 from ..core.entitlements import require_module
+from ..core.problems import Problem
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..deps import current_claims, tenant_conn
 
@@ -1009,7 +1010,8 @@ def approve_config(
             )
         secret = live["engine_signing_secret"] if live else None
         if p.get("engine_url") and (not secret or (live and live["engine_url"] != p["engine_url"])):
-            secret = new_secret = "abs_" + secrets.token_hex(32)
+            new_secret = _new_engine_secret()
+            secret = sealed.seal(new_secret, sealed.engine_owner(m.institution_id))
         svc.execute(
             text("""
             INSERT INTO autobid.institution_config
@@ -1174,6 +1176,12 @@ def pause_bank(
     return {"enabled": False}
 
 
+def _new_engine_secret() -> str:
+    if not sealed.ready():
+        raise Problem(503, "unavailable", "Ficium cannot store signing secrets right now. Contact Ficium support.")
+    return "abs_" + secrets.token_hex(32)
+
+
 @router.post("/config/engine/secret")
 def rotate_engine_secret(
     conn: Session = Depends(tenant_conn), claims: dict[str, Any] = Depends(current_claims)
@@ -1182,7 +1190,7 @@ def rotate_engine_secret(
     m = _member(conn, claims)
     if not m.is_admin:
         raise HTTPException(status_code=403, detail="Only an admin can replace the signing secret.")
-    new_secret = "abs_" + secrets.token_hex(32)
+    new_secret = _new_engine_secret()
     with service_session() as svc:
         res = svc.execute(
             text("""
@@ -1190,7 +1198,7 @@ def rotate_engine_secret(
                SET engine_signing_secret = :s, engine_secret_set_at = now(), updated_at = now()
              WHERE institution_id = CAST(:iid AS uuid) AND engine_url IS NOT NULL
         """),
-            {"s": new_secret, "iid": m.institution_id},
+            {"s": sealed.seal(new_secret, sealed.engine_owner(m.institution_id)), "iid": m.institution_id},
         )
         n = getattr(res, "rowcount", 0)
     if not n:

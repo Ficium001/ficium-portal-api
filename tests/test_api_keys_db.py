@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from app.core import api_keys, call_log
+
 NEW = {"label": "Loan system", "scopes": ["bids:read", "marketplace:read"]}
 
 
@@ -173,3 +175,130 @@ def test_one_key_gets_600_calls_a_minute(api: Any) -> None:
     # Nobody else pays for it, and an answer says what is left.
     ok = api(key=other["raw_key"]).get("/v1/bids")
     assert ok.status_code == 200 and ok.headers["x-ratelimit-limit"] == "600" and int(ok.headers["x-ratelimit-remaining"]) == 599
+
+
+# ── db/121: replacing a key ──────────────────────────────────────────────────
+
+def test_a_key_is_replaced_without_a_gap(bank: Any, api: Any) -> None:
+    old = _live_key(api)
+    r = api("ann").post(f"/api-keys/{old['id']}/replace", json={"overlap_days": 7})
+    assert r.status_code == 201, r.text
+    new = r.json()
+    assert new["scopes"] == old["scopes"] and new["label"] == old["label"] and new["replaces"] == old["key_prefix"]
+    # Asked, not yet approved: the old key is untouched.
+    assert bank.q("SELECT expires_at > now() + interval '300 days' FROM institution.api_key WHERE id = %s", old["id"])
+    assert api("ann").post(f"/api-keys/{old['id']}/replace", json={}).status_code == 409
+    [request] = [a for a in _pending(api, "bob") if a["id"] == new["action_id"]]
+    assert {x["field"]: x["after"] for x in request["change"]["rows"]}["Replaces"] == \
+        f"{old['key_prefix']}..., which stops 7 days after approval"
+
+    assert api("bob").post(f"/approvals/{new['action_id']}/approve", json={}).status_code == 200
+    for k in (old, new):
+        assert api(key=k["raw_key"]).get("/v1/bids").status_code == 200
+    rows = {k["id"]: k for k in api("ann").get("/api-keys").json()}
+    assert rows[old["id"]]["replaced_by"] == new["key_prefix"]
+    assert bank.q("SELECT expires_at BETWEEN now() + interval '6 days' AND now() + interval '8 days' FROM institution.api_key WHERE id = %s", old["id"])
+
+
+def test_a_refused_replacement_leaves_the_old_key_alone(bank: Any, api: Any) -> None:
+    old = _live_key(api)
+    new = api("ann").post(f"/api-keys/{old['id']}/replace", json={}).json()
+    api("bob").post(f"/approvals/{new['action_id']}/reject", json={"note": "Not now"})
+    assert bank.q("SELECT expires_at > now() + interval '300 days' FROM institution.api_key WHERE id = %s", old["id"])
+    assert api("ann").post(f"/api-keys/{old['id']}/replace", json={}).status_code == 201       # it can be asked again
+    assert api("zoe").post(f"/api-keys/{old['id']}/replace", json={}).status_code == 409
+    assert api("sam").post(f"/api-keys/{old['id']}/replace", json={}).status_code == 403
+
+
+def test_the_bank_is_told_before_a_key_ends(bank: Any, api: Any) -> None:
+    bank.q("DELETE FROM public.portal_notifications")
+    key = _live_key(api, label="Core banking")
+    mine = lambda: [a for a in api_keys.warn_expiring() if "Core banking" in a.title]  # noqa: E731
+    assert mine() == []
+    bank.q("UPDATE institution.api_key SET created_at = now() - interval '340 days', expires_at = now() + interval '25 days' WHERE id = %s", key["id"])
+    [alert] = mine()
+    assert sorted(alert.emails) == ["ann@bank.test", "bob@bank.test"] and key["key_prefix"] in alert.body
+    assert mine() == []
+    bank.q("UPDATE institution.api_key SET expires_at = now() + interval '5 days' WHERE id = %s", key["id"])
+    assert len(mine()) == 1 and mine() == []
+    assert bank.q("SELECT count(*) FROM public.portal_notifications WHERE title LIKE '%%Core banking'") == 2
+
+
+# ── db/121: the call log ─────────────────────────────────────────────────────
+
+def _calls(api: Any, who: str = "ann", **params: Any) -> list[dict[str, Any]]:
+    call_log.flush()
+    r = api(who).get("/api-keys/calls", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()["calls"]
+
+
+def test_the_bank_sees_every_call_and_why_one_failed(bank: Any, api: Any) -> None:
+    key = _live_key(api)
+    ok = api(key=key["raw_key"]).get("/v1/bids?status=submitted")
+    no = api(key=key["raw_key"]).get("/v1/analytics/summary")
+    api("ann").post(f"/api-keys/{key['id']}/revoke")
+    api(key=key["raw_key"]).get("/v1/bids")
+    api(key="fic_live_" + "0" * 64).get("/v1/bids")             # nobody's key: nobody's log
+    rows = _calls(api, key_id=key["id"])
+    assert [(c["path"], c["status"], c["error"]) for c in rows] == [
+        ("/v1/bids", 401, "api_key_revoked"), ("/v1/analytics/summary", 403, "missing_scope"), ("/v1/bids", 200, None)]
+    assert "analytics:read" in rows[1]["message"] and rows[0]["key_prefix"] == key["key_prefix"]
+    # The id in the answer finds the call.
+    assert [c["id"] for c in _calls(api, q=no.headers["x-request-id"])] == [rows[1]["id"]]
+    assert no.json()["request_id"] == no.headers["x-request-id"] and ok.headers["x-request-id"] == rows[2]["request_id"]
+    assert len(_calls(api, key_id=key["id"], result="failed")) == 2
+    assert len(_calls(api, key_id=key["id"], q="/v1/ana")) == 1
+
+
+def test_a_wrong_address_or_method_is_in_the_log_too(bank: Any, api: Any) -> None:
+    key = _live_key(api)
+    system = api(key=key["raw_key"])
+    typo, method = system.get("/v1/bidz"), system.delete("/v1/bids")
+    assert (typo.status_code, typo.json()["error"]) == (404, "not_found") and "/v1/docs" in typo.json()["detail"]
+    assert (method.status_code, method.json()["error"]) == (405, "method_not_allowed") and method.headers["allow"] == "GET, POST"
+    assert [(c["method"], c["path"], c["status"]) for c in _calls(api, key_id=key["id"])] == [
+        ("DELETE", "/v1/bids", 405), ("GET", "/v1/bidz", 404)]
+    assert api().get("/v1/bidz").status_code == 403                # a portal sign-in, not a key: nothing told
+    assert "/v1/{path}" not in api().get("/v1/openapi.json").json()["paths"]
+
+
+def test_the_log_pages_without_repeats_and_is_the_banks_own(bank: Any, api: Any) -> None:
+    key = _live_key(api)
+    for _ in range(7):
+        api(key=key["raw_key"]).get("/v1/bids")
+    _calls(api)
+    bank.q("UPDATE institution.api_call SET at = now() WHERE api_key_id = %s", key["id"])        # all at one instant
+    seen: list[int] = []
+    params: dict[str, Any] = {"key_id": key["id"], "limit": 3}
+    while True:
+        page = api("ann").get("/api-keys/calls", params=params).json()
+        seen += [c["id"] for c in page["calls"]]
+        if page["next"] is None:
+            break
+        params |= page["next"]
+    assert len(seen) == len(set(seen)) == 7
+    assert _calls(api, "zoe") == []
+    assert api("sam").get("/api-keys/calls").status_code == 403
+
+
+def test_the_log_survives_a_database_that_is_away_and_forgets_after_90_days(bank: Any, api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = _live_key(api)
+    api(key=key["raw_key"]).get("/v1/bids")
+    from sqlalchemy.exc import OperationalError
+    with monkeypatch.context() as m:
+        def away() -> Any:
+            raise OperationalError("x", {}, Exception("away"))
+        m.setattr(call_log, "service_session", away)
+        assert call_log.flush() == 0
+    assert len(_calls(api, key_id=key["id"])) == 1
+    bank.q("UPDATE institution.api_call SET at = now() - interval '91 days' WHERE api_key_id = %s", key["id"])
+    assert call_log.prune() >= 1 and _calls(api, key_id=key["id"]) == []
+
+
+def test_the_audit_trail_starts_when_something_is_asked(bank: Any, api: Any) -> None:
+    before = bank.audit("api_key.create.requested")
+    key = api("ann").post("/api-keys", json=NEW).json()
+    assert bank.audit("api_key.create.requested") == before + 1
+    row = bank.q("SELECT actor_id::text, actor_type, resource_label, outcome FROM audit.event WHERE governance_action_id = %s", key["action_id"])
+    assert list(row) == [bank.uid["ann"], "member", "Loan system", "logged"]

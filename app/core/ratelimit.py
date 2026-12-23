@@ -27,6 +27,7 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 
 from .client_ip import client_ip, is_public
+from .problems import problem_response
 
 CALLER_LIMIT = parse("600/minute")
 FLOOD_LIMIT = parse("3000/minute")
@@ -64,24 +65,22 @@ def rate_headers(request: Request) -> dict[str, str]:
             "X-RateLimit-Reset": str(math.ceil(reset_at))}
 
 
-def refusal(limit: str, reset_at: float | None) -> JSONResponse:
+def _refusal(request: Request, limit: str, reset_at: float | None) -> JSONResponse:
     wait = max(1, math.ceil((reset_at or time.time() + 60) - time.time()))
-    return JSONResponse(
-        status_code=429,
-        content={"error": "rate_limited",
-                 "detail": f"Too many requests: the limit is {limit}. "
-                           f"Try again in {wait} seconds."},
-        headers={"Retry-After": str(wait)})
+    return problem_response(
+        request, 429, "rate_limited",
+        f"Too many requests: the limit is {limit}. Try again in {wait} seconds.",
+        {"Retry-After": str(wait)})
 
 
 async def too_many_requests(request: Request, exc: Exception) -> JSONResponse:
     """The one 429 answer, for every limit above."""
     if isinstance(exc, TooManyRequests):
-        return refusal(str(exc.limit), exc.reset_at)
+        return _refusal(request, str(exc.limit), exc.reset_at)
     assert isinstance(exc, RateLimitExceeded)
     item = getattr(request.state, "view_rate_limit", None)      # (limit, keys), set by slowapi
     reset_at = limiter.limiter.get_window_stats(item[0], *item[1])[0] if item else None
-    return refusal(str(exc.detail), reset_at)
+    return _refusal(request, str(exc.detail), reset_at)
 
 
 def _route_key(request: Request) -> str:

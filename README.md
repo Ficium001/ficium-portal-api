@@ -201,6 +201,7 @@ CI runs ruff + mypy + pytest on every push.
 | `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them |
 | `TRUST_CF_CONNECTING_IP` | In production | `true` only where Cloudflare is the one way in. Without it signing evidence and per-address limits see the tunnel, not the caller |
 | `METRICS_TOKEN` | No | Bearer token for `GET /metrics`. Empty: closed |
+| `SECRETS_KEY` | **Yes** | Encrypts webhook and decision-engine signing secrets (`core/sealed.py`). `openssl rand -base64 32`. Missing: none can be added and nothing signed is sent |
 | `WEBHOOK_QUEUE_ENABLED` | No | `false` stops this process from sending webhooks; events wait (default `true`) |
 
 **Connection rules:**
@@ -216,8 +217,8 @@ CI runs ruff + mypy + pytest on every push.
 ```
 app/
   api/
-    api_keys.py         A bank's API keys: list, request, revoke
-    webhooks.py         A bank's webhooks: list, request, change, pause, test, log
+    api_keys.py         A bank's API keys: list, request, replace, revoke, call log
+    webhooks.py         A bank's webhooks: list, request, change, pause, test, new secret, log, send again
     v1/
       marketplace.py    The bank API, /v1 (requests, bids, deals, analytics)
       docs.py           Its reference: /v1/docs, /v1/openapi.json

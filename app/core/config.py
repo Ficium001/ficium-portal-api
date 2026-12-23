@@ -178,6 +178,10 @@ class Settings(BaseSettings):
     #    wait; safe with several replicas.
     webhook_queue_enabled: bool = True
 
+    # ── Encrypts the signing secrets kept in the database (app/core/sealed.py). Base64 of 32
+    #    random bytes; comma separated while changing it, the new one first. Doppler.
+    secrets_key: str = Field(default="", description="SECRETS_KEY")
+
     # ── Autobid engine (app/core/autobid_engine.py). Global kill switch; each bank still has
     #    to be licensed (AUTOBID) and switch autobid on with four eyes before anything happens.
     autobid_engine_enabled: bool = True

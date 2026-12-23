@@ -51,8 +51,9 @@ from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
 from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
+from .api.v1.unknown import router as v1_unknown_router
 from .api.webhooks import router as webhooks_router
-from .core import api_traffic, approval_outbox, webhooks
+from .core import api_traffic, approval_outbox, call_log, problems, sealed, webhooks
 from .core.config import settings
 from .core.db import close_pool, init_pool
 from .core.observability import (
@@ -78,6 +79,10 @@ async def lifespan(app: FastAPI):
     if settings.integration_outbound_enabled:
         dispatcher = asyncio.create_task(integration_dispatcher.run_forever(stop))
     traffic_task = asyncio.create_task(api_traffic.run_forever(stop))
+    call_log_task = asyncio.create_task(call_log.run_forever(stop))
+    if not sealed.ready():
+        log.error("secrets_key_missing", reason="SECRETS_KEY is not set or not valid: webhooks and "
+                  "decision engines cannot be added, and nothing signed is sent")
     maintenance_task: asyncio.Task[None] | None = None
     if settings.maintenance_close_expired_enabled:
         maintenance_task = asyncio.create_task(maintenance.run_forever(stop))
@@ -117,6 +122,7 @@ async def lifespan(app: FastAPI):
     if webhook_task is not None:
         await webhook_task
     await traffic_task
+    await call_log_task
     close_pool()
     log.info("portal_api_stopped")
 
@@ -135,6 +141,7 @@ app = FastAPI(
 
 # Rate limits: core/ratelimit.py. One 429 answer for all of them.
 app.state.limiter = limiter
+problems.install(app)
 app.add_exception_handler(RateLimitExceeded, too_many_requests)
 app.add_exception_handler(TooManyRequests, too_many_requests)
 
@@ -178,11 +185,10 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         **getattr(request.state, "log", {}),
     )
     # The id is in the body too: it is what a person copies into a support request.
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "Something went wrong on our side. Quote the request id to Ficium "
-                           "support.", "request_id": request_id},
-        headers=_cors_headers(request) | ({"X-Request-Id": request_id} if request_id else {}))
+    return problems.problem_response(
+        request, 500, "internal_error",
+        "Something went wrong on our side. Quote the request id to Ficium support.",
+        _cors_headers(request) | ({"X-Request-Id": request_id} if request_id else {}))
 
 
 app.add_middleware(DefaultResponseHeadersMiddleware)
@@ -243,6 +249,7 @@ app.include_router(deal_document_uploads_router)  # contract 1.5 borrower upload
 app.include_router(controls_router)        # four-eyes switches (Setup > Controls)
 app.include_router(internal_admin_router)  # admin site channel: signed + staff MFA token, API only
 app.include_router(access_requests_router)  # institution applications (public, record only)
+app.include_router(v1_unknown_router)      # LAST: any other /v1 address
 # Open self-registration (/auth/register, /auth/provision-member) was removed on 2026-11-14:
 # institutions apply via /access-requests and are provisioned by two admins.
 app.include_router(offer_flow_router)       # one-step send offer from a deal

@@ -12,6 +12,7 @@ library in most languages; docs/API-INTEGRATION-GUIDE.md has the text for banks)
     webhook-id:         the event's id, the same on every retry. Ignore one you already have.
     webhook-timestamp:  unix seconds of this attempt
     webhook-signature:  v1,<base64 HMAC-SHA256(secret, "<id>.<timestamp>.<body>")>
+                        two of them, a space between, while a replaced secret is still in use
     {"event_id", "event_type", "occurred_at", ...}
 
 The time is part of what is signed, so an old message cannot be passed off as new.
@@ -31,7 +32,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import html
 import json
 import random
 import secrets
@@ -47,9 +47,9 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import api_traffic
+from . import api_traffic, bank_alerts, sealed
+from .bank_alerts import Alert
 from .db import service_session
-from .mail import EmailNotSent, send_email
 from .ssrf import WebhookUrlError, public_target
 
 log = structlog.get_logger()
@@ -87,16 +87,27 @@ def queue_event(conn: Session, institution_id: str, event_type: str, data: dict[
 class Delivery:
     id: str
     webhook_id: str
+    institution_id: str
     event_id: str
     event_type: str
     occurred_at: datetime
     payload: dict[str, Any]
     attempts: int
     endpoint_url: str
-    signing_secret: str
+    signing_secret: str                 # encrypted, as stored (core/sealed.py)
+    previous_secret: str | None
+
+    def secrets(self) -> list[str]:
+        """What to sign with: the secret, and the one it replaced while that is still in use."""
+        owner = sealed.webhook_owner(self.institution_id)
+        return [sealed.unseal(s, owner) for s in (self.signing_secret, self.previous_secret) if s]
 
 
-_CLAIM = text("""
+# The secret that was replaced, until its time is up.
+_PREVIOUS = "CASE WHEN w.previous_secret_until > now() THEN w.previous_secret END AS previous_secret"
+
+# nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL)
+_CLAIM = text(f"""
     WITH due AS (
       SELECT q.id
         FROM institution.webhook w
@@ -118,8 +129,8 @@ _CLAIM = text("""
        SET claimed_until = now() + make_interval(secs => :lease), attempts = d.attempts + 1, last_attempt_at = now()
       FROM due, institution.webhook w
      WHERE d.id = due.id AND w.id = d.webhook_id
-    RETURNING d.id::text, d.webhook_id::text, d.event_id::text, d.event_type, d.created_at AS occurred_at,
-              d.payload, d.attempts, w.endpoint_url, w.signing_secret
+    RETURNING d.id::text, d.webhook_id::text, d.institution_id::text, d.event_id::text, d.event_type,
+              d.created_at AS occurred_at, d.payload, d.attempts, w.endpoint_url, w.signing_secret, {_PREVIOUS}
 """)
 
 
@@ -169,13 +180,13 @@ def _unreachable(e: Exception) -> str:
     return f"Could not connect: {why}"[:300]
 
 
-async def post_event(client: httpx.AsyncClient, url: str, secret: str, event_id: str, body: bytes) -> Answer:
+async def post_event(client: httpx.AsyncClient, url: str, keys: list[str], event_id: str, body: bytes) -> Answer:
     """One attempt. Never raises: a failure is an Answer that says what went wrong."""
     timestamp = int(time.time())
     headers = {
         "Content-Type": "application/json", "User-Agent": "Ficium-Webhooks/1", "Accept-Encoding": "identity",
         "webhook-id": event_id, "webhook-timestamp": str(timestamp),
-        "webhook-signature": sign(secret, event_id, timestamp, body),
+        "webhook-signature": " ".join(sign(k, event_id, timestamp, body) for k in keys),
     }
     started = time.perf_counter()
     status, answer = None, b""
@@ -208,14 +219,6 @@ async def post_event(client: httpx.AsyncClient, url: str, secret: str, event_id:
 # ---------------------------------------------------------------------------
 # What came of it
 # ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class Alert:
-    institution_id: str
-    title: str
-    body: str
-    emails: list[str]
-
 
 _WEBHOOK_WORKED = text("""
     UPDATE institution.webhook w
@@ -278,7 +281,7 @@ def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> 
     if hook["switched_off"]:
         title = f"Webhook switched off: {hook['label']}"
         body = (f"It has not worked for {SWITCH_OFF_AFTER}. Last answer: {said}. New events are kept for "
-                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Setup > Institution > Webhooks.")
+                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Setup > Webhooks.")
         conn.execute(text("""
             INSERT INTO audit.event (actor_type, institution_id, action, resource_type, resource_id, resource_label,
                                      outcome, metadata)
@@ -289,38 +292,20 @@ def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> 
         title = f"Webhook not working: {hook['label']}"
         body = (f"Your endpoint has not accepted an event for {WARN_AFTER}. Last answer: {said}. "
                 f"Ficium keeps trying and switches it off after {SWITCH_OFF_AFTER}.")
-    conn.execute(text("""
-        INSERT INTO public.portal_notifications (institution_id, kind, title, body, link, metadata)
-        VALUES (CAST(:i AS uuid), 'system', :t, :b, :l, CAST(:m AS jsonb))
-    """), {"i": hook["institution_id"], "t": title, "b": body, "l": _SETUP_LINK,
-           "m": json.dumps({"webhook_id": d.webhook_id})})
-    emails = conn.execute(text("""
-        SELECT m.email FROM institution.member m LEFT JOIN institution.system_group g ON g.id = m.group_id
-         WHERE m.institution_id = CAST(:i AS uuid) AND m.active AND m.email IS NOT NULL
-           AND (m.is_primary_admin OR g.slug = 'institution_admin')
-    """), {"i": hook["institution_id"]}).scalars().all()
     log.warning("webhook_switched_off" if hook["switched_off"] else "webhook_not_working",
                 institution_id=hook["institution_id"], webhook_id=d.webhook_id, reason=said[:200])
-    return Alert(hook["institution_id"], title, body, list(emails))
-
-
-async def _tell(alert: Alert) -> None:
-    """Email the bank's administrators. Best effort: the portal already shows it."""
-    for to in alert.emails:
-        try:
-            await send_email(to, alert.title, f"<p>{html.escape(alert.body)}</p>")
-        except EmailNotSent:
-            log.warning("webhook_alert_email_failed", institution_id=alert.institution_id)
+    return bank_alerts.raise_alert(conn, hook["institution_id"], title, body, _SETUP_LINK,
+                                   {"webhook_id": d.webhook_id})
 
 
 async def deliver(client: httpx.AsyncClient, d: Delivery) -> Answer:
-    answer = await post_event(client, d.endpoint_url, d.signing_secret, d.event_id,
+    answer = await post_event(client, d.endpoint_url, d.secrets(), d.event_id,
                               encode(d.event_id, d.event_type, d.occurred_at, d.payload))
     alert = await asyncio.to_thread(finish, d, answer)
     log.info("webhook_sent", webhook_id=d.webhook_id, event_id=d.event_id, event_type=d.event_type,
              ok=answer.ok, http_status=answer.status, attempt=d.attempts, ms=answer.ms)
     if alert is not None:
-        await _tell(alert)
+        await bank_alerts.tell(alert)
     return answer
 
 
@@ -331,18 +316,20 @@ async def deliver(client: httpx.AsyncClient, d: Delivery) -> Answer:
 def start_test(institution_id: str, webhook_id: str) -> Delivery | None:
     """One 'ping' event, held by the caller from the start so the worker leaves it alone."""
     with service_session() as conn:
-        row = conn.execute(text("""
+        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL)
+        row = conn.execute(text(f"""
             WITH hook AS (
-              SELECT id, institution_id, endpoint_url, signing_secret FROM institution.webhook
-               WHERE id = CAST(:w AS uuid) AND institution_id = CAST(:i AS uuid) AND mc_status = 'approved'),
+              SELECT w.id, w.institution_id, w.endpoint_url, w.signing_secret, {_PREVIOUS} FROM institution.webhook w
+               WHERE w.id = CAST(:w AS uuid) AND w.institution_id = CAST(:i AS uuid) AND w.mc_status = 'approved'),
             made AS (
               INSERT INTO institution.webhook_delivery (webhook_id, institution_id, event_type, event_id, payload,
                                                         attempts, last_attempt_at, claimed_until)
               SELECT id, institution_id, 'ping', CAST(:e AS uuid), CAST(:p AS jsonb), 1, now(),
                      now() + make_interval(secs => :lease) FROM hook
               RETURNING *)
-            SELECT made.id::text, made.webhook_id::text, made.event_id::text, made.event_type,
-                   made.created_at AS occurred_at, made.payload, made.attempts, hook.endpoint_url, hook.signing_secret
+            SELECT made.id::text, made.webhook_id::text, made.institution_id::text, made.event_id::text, made.event_type,
+                   made.created_at AS occurred_at, made.payload, made.attempts, hook.endpoint_url, hook.signing_secret,
+                   hook.previous_secret
               FROM made, hook
         """), {"w": webhook_id, "i": institution_id, "e": str(uuid.uuid4()), "lease": LEASE_S,
                "p": json.dumps({"message": "Test from Ficium. Nothing happened in your bank's data."})}).mappings().first()
@@ -366,6 +353,10 @@ def finish_test(d: Delivery, answer: Answer) -> None:
 
 def tidy() -> dict[str, int]:
     with service_session() as conn:
+        conn.execute(text("""
+            UPDATE institution.webhook SET previous_secret = NULL, previous_secret_until = NULL
+             WHERE previous_secret_until < now()
+        """))
         given_up = conn.execute(text("""
             UPDATE institution.webhook_delivery d
                SET status = 'abandoned', claimed_until = NULL, next_retry_at = NULL,
@@ -392,8 +383,9 @@ async def run_forever(stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
                 free = AT_ONCE - len(sending)
-                # Paused by Ficium: take nothing. Events wait and no attempt is used up.
-                if free > 0 and not api_traffic.paused(CHANNEL):
+                # Paused by Ficium, or no key to sign with: take nothing. Events wait and no attempt
+                # is used up.
+                if free > 0 and not api_traffic.paused(CHANNEL) and sealed.ready():
                     for d in await asyncio.to_thread(claim, free):
                         sending.add(asyncio.create_task(deliver(client, d)))
                 if time.monotonic() >= next_tidy:
@@ -408,7 +400,7 @@ async def run_forever(stop: asyncio.Event) -> None:
             for task in done - {stopping}:
                 sending.discard(task)
                 if task.exception() is not None:   # not recorded: the lease ends and it is sent again
-                    log.error("webhook_send_error", error=type(task.exception()).__name__)
+                    log.error("webhook_send_error", error=f"{type(task.exception()).__name__}: {task.exception()}")
         if sending:
             await asyncio.wait(sending, timeout=TIMEOUT_S)
     log.info("webhook_queue_stopped")

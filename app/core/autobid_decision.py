@@ -42,7 +42,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import api_traffic
+from . import api_traffic, sealed
 from .ssrf import WebhookUrlError, validate_webhook_url
 
 log = structlog.get_logger(__name__)
@@ -146,7 +146,7 @@ def build_body(
 
 def ask(
     url: str,
-    secret: str,
+    sealed_secret: str,
     timeout_ms: int,
     institution_id: str,
     request_obj: dict[str, Any],
@@ -165,6 +165,12 @@ def ask(
     except WebhookUrlError as e:
         api_traffic.record(CHANNEL, api_traffic.CLIENT)
         return EngineAnswer("unavailable", reason=f"address refused: {e}")
+
+    try:
+        secret = sealed.unseal(sealed_secret, sealed.engine_owner(institution_id))
+    except sealed.SealError as e:
+        log.error("engine_secret_unreadable", institution_id=institution_id, reason=str(e))
+        return EngineAnswer("unavailable", reason="Ficium cannot sign the call")
 
     body = build_body(decision_id, institution_id, request_obj, rule, timeout_ms)
     ts = int(time.time())
