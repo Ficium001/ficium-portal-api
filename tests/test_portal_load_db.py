@@ -16,7 +16,7 @@ SCREENS = ("/portal/badges", "/approvals/queue/counts", "/webhooks", "/session",
 
 
 def test_one_banks_slow_query_holds_up_nobody_else(bank: Any, api: Any) -> None:
-    other = psycopg2.connect(bank.conn.dsn)
+    other = psycopg2.connect(bank.admin_dsn)
     other.cursor().execute("LOCK TABLE public.portal_notifications IN ACCESS EXCLUSIVE MODE")
     answers: list[int] = []
     stuck = threading.Thread(target=lambda: answers.append(

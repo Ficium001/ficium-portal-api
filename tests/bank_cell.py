@@ -33,6 +33,7 @@ class Cell:
 
     def __init__(self, admin_dsn: str, app_dsn: str) -> None:
         self.app_dsn = app_dsn
+        self.admin_dsn = admin_dsn      # conn.dsn would do, but psycopg2 blanks the password there
         self.conn = psycopg2.connect(admin_dsn)
         self.conn.autocommit = True
         self.a, self.b = str(uuid.uuid4()), str(uuid.uuid4())

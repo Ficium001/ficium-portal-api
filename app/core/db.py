@@ -178,9 +178,11 @@ _CLEAN = ("set_config('row_security', 'on', true), "
           "CASE WHEN current_setting('restrict_nonsystem_relation_kind', true) IS NOT NULL "
           "THEN set_config('restrict_nonsystem_relation_kind', '', true) END")
 # set_config('role', ..., true) is SET LOCAL ROLE. One statement each: every API call pays each
-# round trip to the database.
+# round trip to the database. Constant SQL; the claims are a bound value.
+# nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
 _AS_TENANT = text("SELECT set_config('request.jwt.claims', :c, true), "
                   f"set_config('role', 'authenticated', true), {_CLEAN}")
+# nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
 _AS_SERVICE = text(f"SELECT set_config('role', 'portal_service', true), {_CLEAN}")
 
 
