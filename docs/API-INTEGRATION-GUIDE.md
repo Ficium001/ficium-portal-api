@@ -162,6 +162,8 @@ Idempotency-Key: los-2027-000123
 | `202 {"status": "pending_approval", "id": null}` | Your bank asks for a second person on offers. Somebody other than the person who asked for the key approves it in **Approvals**; then it is in `GET /v1/bids` |
 | `409` or `422` | Refused; `detail` says why |
 
+- **Counter-offer**: when the client doesn't qualify for the amount they asked, send a lower
+  `amount_offered`, and say why in `counter_reason` (up to 300 characters). The client reads both.
 - **`Idempotency-Key`** (8 to 100 characters, your own reference) makes a retry safe: the same key
   never places a second bid. Always send one.
 - **State every fee.** Ficium works out the instalment, total cost and APR from what you send and
