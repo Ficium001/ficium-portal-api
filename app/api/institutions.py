@@ -56,7 +56,7 @@ async def get_my_institution(
                       WHERE r.code = institution.regulator) AS regulator_name,
                     website,
                     deployment_model,
-                    modules,
+                    institution.licensed_modules(id) AS modules,
                     onboarding_stage,
                     compliance_status,
                     compliance_notes,

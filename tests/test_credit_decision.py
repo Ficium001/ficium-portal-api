@@ -90,7 +90,7 @@ class FakeSession:
             if self.fn_error:
                 raise self.fn_error
             return _Result(scalar=self.fn_result)
-        if "FROM institution.institution" in q:
+        if "institution.licensed_modules" in q:
             return _Result(first=_Row(modules=["pipeline"]))
         if "FROM marketplace.loan_pipeline" in q:
             return _Result(first=_Row(id=DEAL, status="active", current_stage_id=STAGE))
