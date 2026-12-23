@@ -41,7 +41,7 @@ from ...core.db import service_session as _svc
 from ...core.live import require_live_api
 from ...core.ratelimit import limiter
 from ...deps import api_key_claims, require_scope
-from ..bids import FeeStructure, ImproveBody
+from ..bids import FeeStructure, ImproveBody, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
 
 router = APIRouter(prefix="/v1", tags=["Bank API"])
@@ -184,6 +184,9 @@ class BidSubmitRequest(BaseModel):
     term_months: int = Field(..., gt=0, le=600)
     rate_valid_days: int = Field(default=30, ge=1, le=365)
     conditions: str | None = Field(default=None, max_length=2000)
+    counter_reason: str | None = Field(
+        default=None, max_length=300,
+        description="For a counter-offer (amount_offered below the amount requested): why it is lower. The client reads it.")
     # {"fees": [{"label", "type": fixed|percent, "value", "when": upfront|monthly}],
     #  "reference": {"code", "margin_pct"}, "late_charges": "..."}. Ficium adds "quote".
     fee_structure: FeeStructure | None = None
@@ -238,9 +241,10 @@ def submit_bid(
     No webhook here: 'bid.accepted' means the BORROWER accepted, and the caller already has
     the result in this response.
     """
-    p = body.model_dump(mode="json", exclude_none=True)
-    if body.conditions:
-        p["conditions"] = {"text": body.conditions}
+    p = body.model_dump(mode="json", exclude_none=True, exclude={"conditions", "counter_reason"})
+    words = stored_conditions(text=body.conditions, counter_reason=body.counter_reason)
+    if words:
+        p["conditions"] = words
     return _send(claims, "bid.submit", p, idempotency_key)
 
 

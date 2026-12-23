@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import asdict
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -25,6 +26,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core.bidding import refusal
+from ..core.counter_offer import eligible
 from ..core.db import service_session
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
@@ -66,6 +68,11 @@ class Split(BaseModel):
     term_months: int | None = Field(default=None, gt=0, le=600)
 
 
+def stored_conditions(**given: str | None) -> dict[str, str]:
+    """What bid.conditions keeps: the words given, and nothing for the ones left empty."""
+    return {k: v.strip() for k, v in given.items() if v and v.strip()}
+
+
 class Terms(BaseModel):
     """Rates are fractions: 0.0875 is 8.75 % a year."""
 
@@ -76,12 +83,15 @@ class Terms(BaseModel):
     rate_valid_days: int | None = Field(default=None, ge=1, le=365)
     fee_structure: FeeStructure | None = None
     conditions: str | None = Field(default=None, max_length=2000)
+    # Why the amount is lower than the client asked. The client reads it (db/123).
+    counter_reason: str | None = Field(default=None, max_length=300)
     allocations: list[Split] | None = Field(default=None, max_length=20)
 
     def payload(self) -> dict[str, Any]:
-        out = self.model_dump(exclude_none=True, exclude={"conditions"})
-        if self.conditions and self.conditions.strip():
-            out["conditions"] = {"notes": self.conditions.strip()}
+        out = self.model_dump(exclude_none=True, exclude={"conditions", "counter_reason"})
+        words = stored_conditions(notes=self.conditions, counter_reason=self.counter_reason)
+        if words:
+            out["conditions"] = words
         return out
 
 
@@ -144,7 +154,9 @@ def conditions_text(v: Any) -> str | None:
 
 
 def _bid(r: dict[str, Any]) -> dict[str, Any]:
-    r["conditions_text"] = conditions_text(r.get("conditions"))
+    words = r.get("conditions")
+    r["conditions_text"] = conditions_text(words)
+    r["counter_reason"] = words.get("counter_reason") if isinstance(words, dict) else None
     if r["status"] in ("rejected", "expired", "withdrawn") and not r.get("closed_reason"):
         r["closed_reason"] = {"rejected": "another_offer", "withdrawn": "withdrawn"}.get(
             r["status"], "no_decision"
@@ -512,7 +524,8 @@ def quote(
     req = (
         conn.execute(
             text("""
-        SELECT r.id, r.bid_window_closes_at, r.params ->> 'max_rate' AS max_rate, r.amount
+        SELECT r.id, r.bid_window_closes_at, r.params ->> 'max_rate' AS max_rate, r.amount,
+               r.product_id, r.metadata
           FROM marketplace.request r
          WHERE r.id = coalesce(CAST(:rid AS uuid),
                                (SELECT b.request_id FROM marketplace.bid b WHERE b.id = CAST(:bid AS uuid)))"""),
@@ -531,7 +544,19 @@ def quote(
     if not body.bid_id:
         payload.pop("bid_id", None)
     terms = None
+    limits = None
     with service_session() as svc:
+        if kind == "submit":
+            limits = (
+                svc.execute(
+                    text("""
+                SELECT pc.min_amount, pc.max_amount, pc.max_repayment_share FROM institution.product_config pc
+                 WHERE pc.institution_id = CAST(:i AS uuid) AND pc.product_id = :p AND pc.enabled"""),
+                    {"i": iid, "p": req["product_id"]},
+                )
+                .mappings()
+                .first()
+            )
         problem = svc.execute(
             text("SELECT marketplace.bid_problem(CAST(:i AS uuid), :k, CAST(:p AS jsonb))"),
             {"i": iid, "k": kind, "p": json.dumps(payload, default=str)},
@@ -577,14 +602,40 @@ def quote(
             top = max_rate / 100 if max_rate > 1 else max_rate
             if body.rate > top + 1e-9:
                 warnings.append(f"The client asked for at most {top * 100:g} %.")
-        if body.amount_offered < float(req["amount"]):
-            warnings.append("You are offering less than the client asked for.")
+        if body.amount_offered < float(req["amount"]) and not (body.counter_reason or "").strip():
+            warnings.append(
+                "This is a counter-offer: less than the client asked for. Tell them why."
+            )
     return {
         "problem": problem,
         "warnings": warnings,
         "terms": terms,
         "accept_by": min(dates["ends"], dates["last"]) if terms is not None else None,
+        "eligible": _eligible(body, req, limits, terms),
     }
+
+
+def _eligible(body: QuoteBody, req: Any, limits: Any, terms: Any) -> dict[str, Any] | None:
+    """The most this client qualifies for at these terms, when that is less than they asked."""
+    if limits is None:
+        return None
+    q = (terms or {}).get("quote") or {}
+
+    def num(v: Any) -> float | None:
+        return float(v) if v is not None else None
+
+    found = eligible(
+        asked=float(req["amount"]),
+        rate=body.rate,
+        term=body.term_months,
+        monthly_fees=float(q.get("monthly_fees") or 0),
+        facts=req["metadata"] or {},
+        min_amount=num(limits["min_amount"]),
+        max_amount=num(limits["max_amount"]),
+        max_share=num(limits["max_repayment_share"]),
+        instalments=q.get("pricing") == "instalment_loan",
+    )
+    return asdict(found) if found else None
 
 
 @router.post("/bids", dependencies=[Depends(require_live)])

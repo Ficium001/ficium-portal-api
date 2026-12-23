@@ -2,7 +2,7 @@
 # ficium-portal-api — Product limits (Products page)
 #
 #   GET /institution/product-limits               limits for every licensed product
-#   PUT /institution/product-limits/{product_id}  ask for new rate / amount / term limits
+#   PUT /institution/product-limits/{product_id}  ask for new rate / amount / term / repayment limits
 #                                                 (admin; four-eyes, db/104; they bind
 #                                                 every bid, db/103)
 #
@@ -44,6 +44,8 @@ class ProductLimitsInput(BaseModel):
     max_amount:      Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=2)
     min_term_months: int | None = Field(default=None, ge=1, le=600)
     max_term_months: int | None = Field(default=None, ge=1, le=600)
+    # Share of a client's income all repayments may take (db/123). Suggests a counter-offer.
+    max_repayment_share: Decimal | None = Field(default=None, gt=0, le=1, decimal_places=4)
 
     @model_validator(mode="after")
     def _ordered(self) -> ProductLimitsInput:
@@ -57,7 +59,7 @@ class ProductLimitsInput(BaseModel):
 
 
 _COLS = ("product_id, enabled, min_rate, max_rate, min_amount, max_amount, "
-         "min_term_months, max_term_months, updated_at")
+         "min_term_months, max_term_months, max_repayment_share, updated_at")
 
 
 def _iid(claims: dict[str, Any]) -> str:
@@ -93,6 +95,10 @@ def _mur(v: Any) -> str:
     return f"MUR {float(v):,.0f}"
 
 
+def _share(v: Decimal | None) -> str:
+    return f"at most {float(v) * 100:g} % of income" if v is not None else "no limit"
+
+
 def _months(v: Any) -> str:
     return f"{int(v)} months"
 
@@ -114,7 +120,7 @@ def set_limits(
         cap = svc.execute(text("""
             SELECT pc.id, pc.enabled, p.label, p.min_amount AS cap_min, p.max_amount AS cap_max,
                    pc.min_rate, pc.max_rate, pc.min_amount, pc.max_amount,
-                   pc.min_term_months, pc.max_term_months
+                   pc.min_term_months, pc.max_term_months, pc.max_repayment_share
               FROM institution.product_config pc
               JOIN catalog.product p ON p.id = pc.product_id
              WHERE pc.institution_id = CAST(:iid AS uuid) AND pc.product_id = CAST(:pid AS uuid)
@@ -133,6 +139,8 @@ def set_limits(
                 detail=f"Amounts can't be above the platform maximum of {cap['cap_max']:,.0f}.")
 
     limits = {"product_id": product_id, **body.model_dump()}
+    if "max_repayment_share" not in body.model_fields_set:   # a portal build that doesn't know it yet
+        del limits["max_repayment_share"]
     # Top-level text is what the approval screen lists; the values to apply are under "limits".
     payload = {
         "limits": limits,
@@ -144,6 +152,8 @@ def set_limits(
         "term": f"{_range(body.min_term_months, body.max_term_months, _months)} "
                 f"(was {_range(cap['min_term_months'], cap['max_term_months'], _months)})",
     }
+    if "max_repayment_share" in limits:
+        payload["repayments"] = f"{_share(body.max_repayment_share)} (was {_share(cap['max_repayment_share'])})"
     asked = four_eyes.submit(conn, "product.limits_update", "product", product_id, payload)
     conn.commit()
     return {"pending": not asked.executed, "status": asked.status, "action_id": asked.action_id}

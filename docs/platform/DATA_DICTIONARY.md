@@ -1682,6 +1682,7 @@ Every call made with a bank's key, refused ones included. Written in batches by
 | `max_amount` | numeric | yes |  |  |
 | `min_term_months` | integer | yes |  |  |
 | `max_term_months` | integer | yes |  |  |
+| `max_repayment_share` | numeric | yes |  | Most of a client's income repayments may take, 0 to 1; suggests a counter-offer (db/123) |
 | `bid_window_minutes` | integer | yes |  |  |
 | `auto_withdraw_minutes` | integer | yes |  |  |
 | `conditions` | jsonb | no | `'{}'` |  |
