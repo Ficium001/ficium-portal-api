@@ -15,16 +15,10 @@ an authenticated end user, so these tests exercise the real RLS policies.
 ------------------------------------------------------------------------------
 RUNNING
 ------------------------------------------------------------------------------
-Set two connection strings (the *session pooler / direct* DSNs, port 5432 — NOT
-the transaction pooler, because these tests use SET ROLE inside a transaction):
+On two throwaway databases on this machine, never on live (tests/throwaway.py refuses).
+tests/INTEGRATION_SETUP.md builds both:
 
-    export PORTAL_DB_DSN="postgresql://postgres.<ref>:<pw>@<host>:5432/postgres"
-    export APP_DB_DSN="postgresql://postgres.<ref>:<pw>@<host>:5432/postgres"
-
-Then:
-
-    pip install pytest psycopg2-binary
-    pytest test_integration.py -v
+    PORTAL_DB_DSN=... APP_DB_DSN=... pytest tests/test_integration.py -v
 
 If a DSN is not set, the tests that need it are skipped (so the suite still
 runs in environments wired to only one database).
@@ -33,15 +27,16 @@ runs in environments wired to only one database).
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from contextlib import contextmanager
 
 import psycopg2
 import pytest
 
-PORTAL_DSN = os.environ.get("PORTAL_DB_DSN")
-APP_DSN    = os.environ.get("APP_DB_DSN")
+from tests.throwaway import throwaway_dsn
+
+PORTAL_DSN = throwaway_dsn("PORTAL_DB_DSN")
+APP_DSN    = throwaway_dsn("APP_DB_DSN")
 
 # Test tenant, SEEDED INSIDE EVERY rolled-back transaction (see rolled_back_tx).
 # Until 2026-10-21 these pointed at live rows that no longer existed, so every
@@ -677,11 +672,15 @@ class TestNotifications:
 class TestAppConsumerIsolation:
 
     def _two_client_ids(self, cur):
-        cur.execute("SELECT id FROM public.clients LIMIT 2")
-        rows = cur.fetchall()
-        if len(rows) < 1:
-            pytest.skip("no client rows to test isolation")
-        return [str(r[0]) for r in rows]
+        """Two borrowers, signed up the real way: a login first, whose trigger makes the client."""
+        ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        for i in ids:
+            cur.execute("""INSERT INTO auth.users (id, email, aud, role)
+                           VALUES (%s, %s, 'authenticated', 'authenticated')""",
+                        (i, f"zz-{i[:8]}@example.com"))
+        cur.execute("SELECT count(*) FROM public.clients WHERE id = ANY (%s::uuid[])", (ids,))
+        assert cur.fetchone()[0] == 2, "signing up did not create the clients"
+        return ids
 
     def test_client_sees_only_own_rows(self):
         with rolled_back_tx(APP_DSN) as cur:
@@ -691,7 +690,7 @@ class TestAppConsumerIsolation:
                                  app_metadata={"role": "client"})
             cur.execute("SELECT DISTINCT id FROM public.clients")
             seen = {str(r[0]) for r in cur.fetchall()}
-            assert seen <= {client_a}, f"client isolation leak: {seen}"
+            assert seen == {client_a}, f"client isolation leak: {seen}"
 
     def test_kyc_settings_locked_to_admin(self):
         """A regular client must not read or write the fraud-check config."""
@@ -716,6 +715,8 @@ class TestAppConsumerIsolation:
             me, other = ids[0], (ids[1] if len(ids) > 1 else str(uuid.uuid4()))
             become_authenticated(cur, sub=me, user_role="client",
                                  app_metadata={"role": "client"})
+            # Signed in for real: with nobody signed in, the refusal below would prove nothing.
+            assert str(scalar(cur, "SELECT auth.uid()")) == me
             with pytest.raises(psycopg2.Error):
                 cur.execute("""
                     INSERT INTO public.requests (id, client_id, product_type, amount, status)
@@ -980,3 +981,23 @@ def test_no_definer_function_executable_by_anon() -> None:
                                  'cron','supabase_functions','pgbouncer')""")
         leaked = [r[0] for r in cur.fetchall()]
     assert not leaked, f"REVOKE EXECUTE ... FROM public, anon on: {leaked}"
+
+
+@requires_portal
+def test_no_bank_is_signed_in_on_a_reused_connection():
+    """After a member's transaction the claims setting is '' on that connection, not unset.
+    Service work on the same connection must read "no bank", not fail (db/120)."""
+    conn = psycopg2.connect(PORTAL_DSN)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT set_config('request.jwt.claims', %s, true)",
+                    (json.dumps({"institution_id": MCB_INSTITUTION_ID}),))
+        cur.execute("SELECT institution.current_institution_id()")
+        assert cur.fetchone()[0] == MCB_INSTITUTION_ID
+        conn.commit()
+        cur.execute("SELECT current_setting('request.jwt.claims', true), "
+                    "institution.current_institution_id()")
+        assert cur.fetchone() == ("", None)
+    finally:
+        conn.rollback()
+        conn.close()
