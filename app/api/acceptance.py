@@ -52,6 +52,8 @@ def _contract_response(body: dict[str, Any], res: dict[str, Any]) -> dict[str, A
             "legal_name": res.get("legal_name"),
             "contact_person": res.get("contact_person"),
             "logo_url": res.get("logo_url"),
+            # contract 1.14.0: the bank's own promise (db/117); null promises no time
+            "contact_within_business_days": res.get("contact_within_business_days"),
         },
         "deal": {
             "amount": res["amount_offered"],

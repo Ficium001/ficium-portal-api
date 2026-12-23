@@ -117,6 +117,7 @@ def get_my_institution(
         "primary_contact_name":  r["primary_contact_name"],
         "primary_contact_email": r["primary_contact_email"],
         "primary_contact_phone": r["primary_contact_phone"],
+        "bid_disclosure":        r["bid_disclosure"],
         "created_at":            r["created_at"].isoformat(),
         "updated_at":            r["updated_at"].isoformat(),
     }
