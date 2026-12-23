@@ -6,11 +6,14 @@ visible every day without blocking unrelated pull requests.
 """
 from __future__ import annotations
 
+import os
+
 import psycopg2
+import pytest
 
-from tests.test_integration import PORTAL_DSN, requires_portal
-
-pytestmark = requires_portal
+# The live database, on purpose, with the read-only login (db/119): this file only looks.
+PORTAL_DSN = os.environ.get("PORTAL_DB_DSN")
+pytestmark = pytest.mark.skipif(not PORTAL_DSN, reason="PORTAL_DB_DSN not set")
 
 
 def test_every_live_bank_can_bid_today() -> None:
