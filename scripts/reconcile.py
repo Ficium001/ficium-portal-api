@@ -2,8 +2,8 @@
 Nightly reconciliation: do the borrower app (App DB) and the bank portal (portal DB)
 agree about every request, bid and deal?
 
-Read-only on both databases (on the portal: ops.check_*, db/119). Flags only drift that
-misleads someone:
+Read-only on both databases, through narrow views (portal ops.check_*, App admin.check_*).
+Flags only drift that misleads someone:
 
   R1  request exists on one side only
   R2  accepted on one side, not the other
@@ -125,9 +125,9 @@ def main() -> int:
         return 2
     app = {
         "requests": _rows(
-            app_dsn, "SELECT id::text, status::text, accepted_bid_id::text FROM public.requests"
+            app_dsn, "SELECT id::text, status, accepted_bid_id::text FROM admin.check_request"
         ),
-        "deal_progress": _rows(app_dsn, "SELECT request_id::text FROM integration.deal_progress"),
+        "deal_progress": _rows(app_dsn, "SELECT request_id::text FROM admin.check_deal_progress"),
     }
     portal = {
         "requests": _rows(portal_dsn, "SELECT id::text, status FROM ops.check_request"),
