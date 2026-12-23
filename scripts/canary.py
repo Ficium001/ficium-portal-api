@@ -188,11 +188,11 @@ def outbox_backlog() -> tuple[str, str]:
                                       AND created_at < now() - interval '15 minutes'),
                    count(*) FILTER (WHERE delivered_at IS NULL AND attempts >= 3),
                    max(last_error) FILTER (WHERE delivered_at IS NULL)
-              FROM integration.outbox
+              FROM admin.check_outbox
         """)
         stuck, failing, err = cur.fetchone()
         cur.execute(
-            "SELECT count(*) FROM integration.emit_error WHERE at > now() - interval '24 hours'"
+            "SELECT count(*) FROM admin.check_emit_error WHERE at > now() - interval '24 hours'"
         )
         (emit_errors,) = cur.fetchone()
     if stuck or failing:
@@ -244,10 +244,10 @@ def traffic(env: str, table: str) -> Callable[[], tuple[str, str]]:
 def cron_failures() -> tuple[str, str]:
     with _connect("APP_DB_DSN") as conn, conn.cursor() as cur:
         cur.execute("""
-            SELECT j.jobname, count(*), max(left(d.return_message, 120))
-              FROM cron.job_run_details d JOIN cron.job j ON j.jobid = d.jobid
-             WHERE d.status = 'failed' AND d.start_time > now() - interval '24 hours' AND j.active
-             GROUP BY j.jobname ORDER BY 1
+            SELECT jobname, count(*), max(left(return_message, 120))
+              FROM admin.check_cron_run
+             WHERE status = 'failed' AND start_time > now() - interval '24 hours' AND active
+             GROUP BY jobname ORDER BY 1
         """)
         rows = cur.fetchall()
     if rows:
