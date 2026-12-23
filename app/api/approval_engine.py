@@ -18,20 +18,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import Row, text
 from sqlalchemy.orm import Session
 
 from ..core import doa, four_eyes
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
+from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
+from ..core.webhooks import queue_event
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
+from .pipeline import queue_stage_changed
 
 
 def _row_or_500(row: Row[Any] | None) -> Row[Any]:
@@ -40,6 +43,7 @@ def _row_or_500(row: Row[Any] | None) -> Row[Any]:
         raise HTTPException(status_code=500, detail="Internal error.")
     return row
 
+log = structlog.get_logger()
 router = APIRouter(prefix="/approval-engine", tags=["approval-engine"])
 
 MODULE_KEY = "inst:approvals"
@@ -134,7 +138,7 @@ def _row(r) -> dict:
 # ── Committees ────────────────────────────────────────────────────────────────
 
 @router.get("/committees")
-async def list_committees(
+def list_committees(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     _require_module(claims)
@@ -152,7 +156,7 @@ async def list_committees(
 
 
 @router.post("/committees")
-async def create_committee(
+def create_committee(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -176,7 +180,7 @@ async def create_committee(
 
 
 @router.post("/committees/{committee_id}/members")
-async def add_committee_member(
+def add_committee_member(
     committee_id: str,
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
@@ -204,7 +208,7 @@ async def add_committee_member(
 
 
 @router.delete("/committees/{committee_id}/members/{member_row_id}")
-async def end_committee_membership(
+def end_committee_membership(
     committee_id: str,
     member_row_id: str,
     conn: Session = Depends(tenant_conn),
@@ -226,7 +230,7 @@ async def end_committee_membership(
 # whenever a vote is cast on someone else's behalf.
 
 @router.get("/delegations")
-async def list_delegations(
+def list_delegations(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     _require_module(claims)
@@ -240,7 +244,7 @@ async def list_delegations(
 
 
 @router.post("/delegations")
-async def create_delegation(
+def create_delegation(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -288,7 +292,7 @@ async def create_delegation(
 
 
 @router.delete("/delegations/{delegation_id}")
-async def revoke_delegation(
+def revoke_delegation(
     delegation_id: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -307,7 +311,7 @@ async def revoke_delegation(
 # ── Templates ─────────────────────────────────────────────────────────────────
 
 @router.get("/templates")
-async def list_templates(
+def list_templates(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     _require_module(claims)
@@ -325,7 +329,7 @@ async def list_templates(
 
 
 @router.post("/templates")
-async def create_template(
+def create_template(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -367,7 +371,7 @@ async def create_template(
 
 
 @router.post("/templates/{template_id}/activate")
-async def activate_template(
+def activate_template(
     template_id: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -441,7 +445,7 @@ def _params_from(body: dict) -> doa.EntityParams:
 
 
 @router.get("/doa-rules")
-async def list_doa_rules(
+def list_doa_rules(
     entity_type: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -458,7 +462,7 @@ async def list_doa_rules(
 
 
 @router.post("/doa-rules")
-async def create_doa_rule(
+def create_doa_rule(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -484,7 +488,7 @@ async def create_doa_rule(
 
 
 @router.post("/doa-rules/simulate")
-async def simulate_routing(
+def simulate_routing(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -516,7 +520,7 @@ async def simulate_routing(
 # ── Runtime: route / inbox / cast / withdraw / timeline / analytics ───────────
 
 @router.post("/route")
-async def route_entity(
+def route_entity(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -547,7 +551,7 @@ async def route_entity(
 
 
 @router.get("/inbox")
-async def my_inbox(
+def my_inbox(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     # No module gate: the list is filtered to stages the caller is eligible for
@@ -583,7 +587,7 @@ async def my_inbox(
 
 
 @router.post("/instances/{instance_id}/actions")
-async def cast_action(
+def cast_action(
     instance_id: str,
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
@@ -607,44 +611,44 @@ async def cast_action(
         "acting_as": body.get("acting_as"),
     }).fetchone()
     conn.commit()
-    _after_facility_decision(conn, instance_id)
+    _after_facility_decision(str(claims["institution_id"]), body["stage_instance_id"])
     return {"stage_status": row.status}
 
 
-def _after_facility_decision(conn: Session, instance_id: str) -> None:
-    """A facility's credit decision moves its deal in the DB (db/026 trigger).
-    Here: the side effects the DB can't do — tell the borrower and the bank's
-    systems. Best-effort; the decision is already committed."""
+def _after_facility_decision(institution_id: str, stage_instance_id: str) -> None:
+    """A facility's credit decision moves its deal in the DB (db/026 trigger). Here: tell the
+    bank's systems. In a session of the service, because a bank session may not queue events."""
     try:
-        r = conn.execute(text("""
-            SELECT ai.status, ai.entity_id, ai.institution_id, lp.status AS deal_status,
-                   lp.closed_reason, psi.id AS stage_id
-            FROM institution.approval_instance ai
-            JOIN marketplace.loan_pipeline lp ON lp.id = ai.entity_id
-            LEFT JOIN marketplace.pipeline_stage_instance psi ON psi.approval_instance_id = ai.id
-            WHERE ai.id = :iid AND ai.entity_type = 'facility'
-        """), {"iid": instance_id}).fetchone()
-    except Exception:  # noqa: BLE001
-        return
-    if r is None or r.status not in ("approved", "rejected"):
-        return
-    from ..core.webhooks import dispatch_event
+        _announce_facility_decision(institution_id, stage_instance_id)
+    except Exception:  # noqa: BLE001 - the vote counts whatever happens here
+        log.exception("facility_decision_not_announced", stage_instance_id=stage_instance_id)
 
-    pid, iid = str(r.entity_id), str(r.institution_id)
-    if r.status == "approved":
-        asyncio.create_task(dispatch_event(iid, "pipeline.stage_changed", {
-            "loan_id": pid, "stage_id": str(r.stage_id), "new_status": "completed",
-            "pipeline_completed": r.deal_status == "completed", "source": "credit_approval",
-        }))
-    else:
-        asyncio.create_task(dispatch_event(iid, "deal.closed", {
-            "loan_id": pid, "outcome": "declined", "reason": r.closed_reason,
-            "source": "credit_approval",
-        }))
+
+def _announce_facility_decision(institution_id: str, stage_instance_id: str) -> None:
+    with service_session() as svc:
+        r = svc.execute(text("""
+            SELECT ai.status, ai.entity_id::text AS deal_id, lp.status AS deal_status, lp.closed_reason,
+                   psi.id::text AS stage_id
+              FROM institution.approval_stage_instance asi
+              JOIN institution.approval_instance ai ON ai.id = asi.instance_id
+              JOIN marketplace.loan_pipeline lp ON lp.id = ai.entity_id
+              LEFT JOIN marketplace.pipeline_stage_instance psi ON psi.approval_instance_id = ai.id
+             WHERE asi.id = CAST(:sid AS uuid) AND ai.institution_id = CAST(:iid AS uuid)
+               AND ai.entity_type = 'facility' AND ai.status IN ('approved', 'rejected')
+        """), {"sid": stage_instance_id, "iid": institution_id}).fetchone()
+        if r is None:
+            return
+        if r.status == "approved" and r.stage_id:
+            queue_stage_changed(svc, institution_id, r.deal_id, r.stage_id, "completed",
+                                pipeline_completed=r.deal_status == "completed")
+        elif r.status == "rejected":
+            queue_event(svc, institution_id, "deal.closed", {
+                "loan_id": r.deal_id, "outcome": "declined", "reason": r.closed_reason,
+                "source": "credit_approval"})
 
 
 @router.post("/instances/{instance_id}/withdraw")
-async def withdraw_instance(
+def withdraw_instance(
     instance_id: str,
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
@@ -661,7 +665,7 @@ async def withdraw_instance(
 
 
 @router.get("/instances/{instance_id}")
-async def instance_timeline(
+def instance_timeline(
     instance_id: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -695,7 +699,7 @@ async def instance_timeline(
 
 
 @router.get("/analytics")
-async def approval_analytics(
+def approval_analytics(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> dict:
     _require_module(claims)

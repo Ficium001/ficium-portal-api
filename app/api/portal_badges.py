@@ -16,7 +16,7 @@
 # =============================================================================
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import structlog
@@ -31,15 +31,15 @@ log = structlog.get_logger()
 router = APIRouter(prefix="/portal", tags=["portal"])
 
 
-async def _count(
+def _count(
     conn: Session, name: str,
-    fn: Callable[[], Awaitable[list[dict]]], keep: Callable[[dict], bool],
+    fn: Callable[[], list[dict]], keep: Callable[[dict], bool],
 ) -> int | None:
     # Savepoint per count: a DB error in one queue would otherwise abort the
     # shared transaction and take every later count down with it.
     sp = conn.begin_nested()
     try:
-        rows = await fn()
+        rows = fn()
         sp.commit()
     except HTTPException:
         sp.rollback()
@@ -52,7 +52,7 @@ async def _count(
 
 
 @router.get("/badges")
-async def badges(
+def badges(
     claims: dict[str, Any] = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict[str, int | None]:
@@ -61,10 +61,10 @@ async def badges(
         raise HTTPException(status_code=403, detail="Not associated with an institution.")
     has_pipeline = "pipeline" in _institution_modules(str(iid))
 
-    async def deals(status: str) -> list[dict]:
+    def deals(status: str) -> list[dict]:
         if not has_pipeline:
             raise HTTPException(status_code=403)
-        return await pipeline.list_pipelines(status=status, claims=claims, conn=conn)
+        return pipeline.list_pipelines(status=status, claims=claims, conn=conn)
 
     def submitted(r: dict) -> bool:
         return r.get("status") == "submitted"
@@ -75,34 +75,34 @@ async def badges(
         return r.get("action_status") == "pending" and not r.get("is_mine")
 
     return {
-        "open_requests": await _count(
+        "open_requests": _count(
             conn, "open_requests",
             lambda: marketplace.list_requests(product_type=None, conn=conn),
             lambda r: True),  # the list already keeps open, in-window requests
-        "client_messages": await _count(
+        "client_messages": _count(
             conn, "client_messages",
             lambda: request_chat.list_threads(waiting=True, claims=claims, conn=conn),
             lambda r: True),  # threads where the client waits for an answer
-        "live_bids": await _count(
+        "live_bids": _count(
             conn, "live_bids",
             lambda: marketplace.list_my_bids(status=None, claims=claims, conn=conn),
             submitted),
-        "active_deals": await _count(conn, "active_deals", lambda: deals("active"), lambda r: True),
-        "awaiting_booking": await _count(
+        "active_deals": _count(conn, "active_deals", lambda: deals("active"), lambda r: True),
+        "awaiting_booking": _count(
             conn, "awaiting_booking", lambda: deals("completed"), lambda r: not r.get("booked")),
-        "awaiting_signature": await _count(
+        "awaiting_signature": _count(
             conn, "awaiting_signature",
             lambda: esign.list_envelopes(conn=conn, claims=claims),
             lambda r: r.get("status") in ("sent", "partially_signed")),
-        "pending_bid_actions": await _count(
+        "pending_bid_actions": _count(
             conn, "pending_bid_actions",
             lambda: approvals.list_pending_actions(scope="bids", conn=conn, claims=claims),
             pending),
-        "pending_internal": await _count(
+        "pending_internal": _count(
             conn, "pending_internal",
             lambda: approvals.list_pending_actions(scope="internal", conn=conn, claims=claims),
             pending),
-        "awaiting_my_vote": await _count(
+        "awaiting_my_vote": _count(
             conn, "awaiting_my_vote",
             lambda: approval_engine.my_inbox(conn=conn, claims=claims),
             lambda r: not r.get("my_vote")),

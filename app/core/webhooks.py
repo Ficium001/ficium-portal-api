@@ -1,33 +1,45 @@
-# =============================================================================
-# ficium-portal-api — Webhook dispatcher
-#
-# Fires signed HTTP POST events to institution-registered endpoints.
-# Called from any router that emits a business event.
-#
-# Delivery contract:
-#  - Payload signed with HMAC-SHA256 using institution.webhook.signing_secret
-#  - Signature sent as X-Ficium-Signature-256: sha256=<hex>
-#  - Timestamp sent as X-Ficium-Timestamp: <unix epoch seconds>
-#  - Retry up to webhook.retry_max times with exponential backoff (5s, 25s, 125s)
-#  - Delivery record written to institution.webhook_delivery on every attempt
-#  - Failed webhook.failure_count incremented; auto-disabled at >= 10 consecutive
-#
-# Calling pattern:
-#   from app.core.webhooks import dispatch_event
-#   # inside any router after a successful DB write:
-#   asyncio.create_task(dispatch_event(institution_id, "bid.accepted", payload))
-#
-# Event types: app/core/webhook_events.py (the catalog banks subscribe from).
-# =============================================================================
+# ruff: noqa: E501  (SQL and message text)
+"""Webhooks: Ficium tells a bank's system what happened.
 
+An event is first a row in institution.webhook_delivery, written by queue_event() in the same
+transaction as the change it reports. So it cannot be lost by a crash or a deploy, and nothing is
+sent for a change that was rolled back. run_forever() then sends it, on every replica.
+
+What a bank receives (the Standard Webhooks format, standardwebhooks.com, so there is a ready
+library in most languages; docs/API-INTEGRATION-GUIDE.md has the text for banks):
+
+    POST <endpoint>
+    webhook-id:         the event's id, the same on every retry. Ignore one you already have.
+    webhook-timestamp:  unix seconds of this attempt
+    webhook-signature:  v1,<base64 HMAC-SHA256(secret, "<id>.<timestamp>.<body>")>
+    {"event_id", "event_type", "occurred_at", ...}
+
+The time is part of what is signed, so an old message cannot be passed off as new.
+
+Any 2xx within TIMEOUT_S is delivered. Otherwise it is tried again, ATTEMPTS times over about
+three days. An endpoint that has failed for WARN_AFTER gets its bank told; after SWITCH_OFF_AFTER
+without one success it is paused, and the bank is told again. While an endpoint is paused its
+events wait, up to KEEP_WAITING, and go out when it is switched on. As soon as an endpoint that
+was down answers, everything waiting for it is sent: nobody waits out the last long interval.
+
+One bank's dead endpoint cannot hold up another's: sends run side by side, a few at a time per
+endpoint, and one at a time while it is failing.
+"""
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
+import html
 import json
+import random
+import secrets
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -37,244 +49,366 @@ from sqlalchemy.orm import Session
 
 from . import api_traffic
 from .db import service_session
+from .mail import EmailNotSent, send_email
+from .ssrf import WebhookUrlError, public_target
 
 log = structlog.get_logger()
 
-# Seconds between retry attempts: 5, 25, 125
-_BACKOFF = [5, 25, 125]
-_MAX_FAILURES_BEFORE_DISABLE = 10
+CHANNEL = "webhooks.out"
+_MIN, _HOUR = 60, 3600
+RETRY_AFTER_S = (5, 5 * _MIN, 30 * _MIN, 2 * _HOUR, 5 * _HOUR, 10 * _HOUR, 14 * _HOUR, 20 * _HOUR, 24 * _HOUR)
+ATTEMPTS = len(RETRY_AFTER_S) + 1
+TIMEOUT_S = 15.0
+WARN_AFTER, SWITCH_OFF_AFTER = "30 minutes", "3 days"
+OUTAGE = "5 minutes"    # failing this long is an outage, not one event the bank cannot read
+KEEP_WAITING, KEEP_LOG = "7 days", "90 days"
+AT_ONCE, AT_ONCE_PER_ENDPOINT = 40, 5
+LEASE_S = 60          # longer than one attempt: after it, a sender that died is replaced
+POLL_S = 2.0
+_ANSWER_BYTES = 1000  # how much of the bank's answer the log keeps
+_SETUP_LINK = "/setup?section=institution&tab=webhooks"
+# Name lookups can hang for half a minute. Their own threads, so they only ever delay webhooks.
+_dns = ThreadPoolExecutor(8, thread_name_prefix="webhook-dns")
 
 
-def _sign(payload_bytes: bytes, secret: str) -> str:
-    """Return HMAC-SHA256 hex signature of the payload."""
-    mac = hmac.new(secret.encode(), payload_bytes, hashlib.sha256)
-    return mac.hexdigest()
+# ---------------------------------------------------------------------------
+# Queue
+# ---------------------------------------------------------------------------
+
+def queue_event(conn: Session, institution_id: str, event_type: str, data: dict[str, Any]) -> int:
+    """Store one event for the bank, in the caller's transaction (a service session). Returns how
+    many endpoints will get it. Event types: core/webhook_events.py."""
+    return int(conn.execute(
+        text("SELECT institution.queue_webhook_event(CAST(:i AS uuid), :t, CAST(:d AS jsonb))"),
+        {"i": str(institution_id), "t": event_type, "d": json.dumps(data, default=str)}).scalar_one())
 
 
-def _get_webhooks_for_event(conn: Session, institution_id: str, event_type: str) -> list[dict]:
-    rows = conn.execute(
-        text("""
-            SELECT id, endpoint_url, signing_secret, retry_max, timeout_ms
-            FROM institution.webhook
-            WHERE institution_id = :iid
-              AND active = true
-              AND event_types @> CAST(:et AS jsonb)
-              AND failure_count < :max_fail
-        """),
-        {
-            "iid": institution_id,
-            "et": json.dumps([event_type]),
-            "max_fail": _MAX_FAILURES_BEFORE_DISABLE,
-        },
-    ).fetchall()
-    return [dict(r._mapping) for r in rows]
+@dataclass(frozen=True)
+class Delivery:
+    id: str
+    webhook_id: str
+    event_id: str
+    event_type: str
+    occurred_at: datetime
+    payload: dict[str, Any]
+    attempts: int
+    endpoint_url: str
+    signing_secret: str
 
 
-async def _fire_single(
-    webhook: dict,
-    event_id: str,
-    event_type: str,
-    institution_id: str,
-    payload: dict,
-) -> None:
-    """Fire one webhook with retries, writing a delivery record per attempt."""
-    payload_bytes = json.dumps(
-        {"event_id": event_id, "event_type": event_type, **payload},
-        separators=(",", ":"),
-    ).encode()
+_CLAIM = text("""
+    WITH due AS (
+      SELECT q.id
+        FROM institution.webhook w
+        JOIN institution.institution i ON i.id = w.institution_id AND i.suspended_at IS NULL
+       CROSS JOIN LATERAL (
+          SELECT d.id, d.next_retry_at
+            FROM institution.webhook_delivery d
+           WHERE d.webhook_id = w.id AND d.status IN ('pending', 'retrying') AND d.next_retry_at <= now()
+             AND (d.claimed_until IS NULL OR d.claimed_until < now())
+           ORDER BY d.next_retry_at
+           LIMIT greatest(0, CASE WHEN w.failing_since IS NULL THEN :each ELSE 1 END
+                 - (SELECT count(*) FROM institution.webhook_delivery b
+                     WHERE b.webhook_id = w.id AND b.status IN ('pending', 'retrying') AND b.claimed_until >= now()))
+             FOR UPDATE SKIP LOCKED) q
+       WHERE w.active
+       ORDER BY w.failing_since IS NOT NULL, q.next_retry_at
+       LIMIT :n)
+    UPDATE institution.webhook_delivery d
+       SET claimed_until = now() + make_interval(secs => :lease), attempts = d.attempts + 1, last_attempt_at = now()
+      FROM due, institution.webhook w
+     WHERE d.id = due.id AND w.id = d.webhook_id
+    RETURNING d.id::text, d.webhook_id::text, d.event_id::text, d.event_type, d.created_at AS occurred_at,
+              d.payload, d.attempts, w.endpoint_url, w.signing_secret
+""")
 
+
+def claim(limit: int = AT_ONCE) -> list[Delivery]:
+    """Take up to `limit` due events. Healthy endpoints first; nobody else gets the same ones."""
+    with service_session() as conn:
+        rows = conn.execute(_CLAIM, {"n": limit, "each": AT_ONCE_PER_ENDPOINT, "lease": LEASE_S}).mappings().all()
+    return [Delivery(**r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# One send
+# ---------------------------------------------------------------------------
+
+def new_secret() -> str:
+    return "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+
+
+def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    mac = hmac.new(key, f"{message_id}.{timestamp}.".encode() + body, hashlib.sha256)
+    return "v1," + base64.b64encode(mac.digest()).decode()
+
+
+def encode(event_id: str, event_type: str, occurred_at: datetime, payload: dict[str, Any]) -> bytes:
+    return json.dumps({"event_id": event_id, "event_type": event_type, "occurred_at": occurred_at.isoformat(),
+                       **payload}, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+@dataclass(frozen=True)
+class Answer:
+    ok: bool
+    status: int | None      # None: no HTTP answer
+    text: str
+    ms: int
+
+
+def new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=TIMEOUT_S)
+
+
+def _unreachable(e: Exception) -> str:
+    """A failed connection, in words the bank's engineer can act on."""
+    why = str(e) or type(e).__name__
+    if "CERTIFICATE_VERIFY_FAILED" in why:
+        return f"Your certificate is not valid: {why.split('verify failed: ')[-1].split(' (_ssl')[0]}."
+    return f"Could not connect: {why}"[:300]
+
+
+async def post_event(client: httpx.AsyncClient, url: str, secret: str, event_id: str, body: bytes) -> Answer:
+    """One attempt. Never raises: a failure is an Answer that says what went wrong."""
     timestamp = int(time.time())
-    sig = _sign(payload_bytes, webhook["signing_secret"])
     headers = {
-        "Content-Type": "application/json",
-        "X-Ficium-Event": event_type,
-        "X-Ficium-Delivery": event_id,
-        "X-Ficium-Timestamp": str(timestamp),
-        "X-Ficium-Signature-256": f"sha256={sig}",
+        "Content-Type": "application/json", "User-Agent": "Ficium-Webhooks/1", "Accept-Encoding": "identity",
+        "webhook-id": event_id, "webhook-timestamp": str(timestamp),
+        "webhook-signature": sign(secret, event_id, timestamp, body),
     }
+    started = time.perf_counter()
+    status, answer = None, b""
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            target = await asyncio.get_running_loop().run_in_executor(_dns, public_target, url)
+            async with client.stream("POST", target.url, content=body, headers={**headers, "Host": target.host},
+                                     extensions={"sni_hostname": target.hostname}) as resp:
+                status = resp.status_code
+                async for chunk in resp.aiter_raw():
+                    answer += chunk
+                    if len(answer) >= _ANSWER_BYTES:
+                        break
+        said = answer[:_ANSWER_BYTES].decode("utf-8", "replace").replace("\x00", "")
+        api_traffic.record(CHANNEL, api_traffic.outcome_for_status(status), started,
+                           f"HTTP {status}" if status >= 500 else None)
+    except WebhookUrlError as e:
+        said = f"Not sent: {e}"
+        api_traffic.record(CHANNEL, api_traffic.CLIENT, started)
+    except (TimeoutError, httpx.TimeoutException):
+        said = f"No answer within {TIMEOUT_S:.0f} seconds."
+        api_traffic.record(CHANNEL, api_traffic.NETWORK, started, "timeout")
+    except (httpx.HTTPError, OSError) as e:
+        said = _unreachable(e)
+        api_traffic.record(CHANNEL, api_traffic.NETWORK, started, type(e).__name__)
+    ok = status is not None and 200 <= status < 300
+    return Answer(ok, status, said, int((time.perf_counter() - started) * 1000))
 
-    delivery_id = str(uuid.uuid4())
-    if api_traffic.paused("webhooks.out"):
-        # Held by Ficium: recorded in the bank's delivery log, but the webhook's failure counter is
-        # left alone so a pause can never auto-disable a bank's endpoint.
-        api_traffic.record("webhooks.out", api_traffic.BLOCKED)
-        try:
-            with service_session() as conn:
-                conn.execute(
-                    text("""
-                        INSERT INTO institution.webhook_delivery
-                            (id, webhook_id, institution_id, event_type, event_id, payload,
-                             status, attempts, last_attempt_at, response_status, response_body)
-                        VALUES (:id, :wid, :iid, :et, CAST(:eid AS uuid), CAST(:payload AS jsonb),
-                                'failed', 0, now(), NULL, :rb)
-                        ON CONFLICT (id) DO NOTHING
-                    """),
-                    {"id": delivery_id, "wid": str(webhook["id"]), "iid": institution_id,
-                     "et": event_type, "eid": event_id, "payload": json.dumps(payload),
-                     "rb": "held: webhook delivery is paused by Ficium"},
-                )
-        except Exception:  # noqa: BLE001
-            log.exception("webhook_hold_record_failed", webhook_id=str(webhook["id"]))
-        return
-    timeout_s = (webhook["timeout_ms"] or 30_000) / 1000
-    retry_max = webhook["retry_max"] or 3
-    attempts = 0
-    status_code = None
-    response_body = None
-    delivered = False
 
-    for attempt in range(retry_max + 1):
-        attempts += 1
+# ---------------------------------------------------------------------------
+# What came of it
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Alert:
+    institution_id: str
+    title: str
+    body: str
+    emails: list[str]
+
+
+_WEBHOOK_WORKED = text("""
+    UPDATE institution.webhook w
+       SET last_fired_at = now(), last_status = 'success', failure_count = 0, failing_since = NULL, warned_at = NULL
+      FROM (SELECT x.id, coalesce(x.failing_since <= now() - CAST(:outage AS interval), false) AS back
+              FROM institution.webhook x WHERE x.id = CAST(:w AS uuid) FOR UPDATE) old
+     WHERE w.id = old.id
+    RETURNING old.back
+""")
+_WEBHOOK_FAILED = text("""
+    UPDATE institution.webhook w
+       SET last_fired_at = now(), last_status = 'failed', failure_count = w.failure_count + 1,
+           failing_since = coalesce(w.failing_since, now()),
+           warned_at     = CASE WHEN w.warned_at IS NULL AND w.failing_since <= now() - CAST(:warn AS interval)
+                                THEN now() ELSE w.warned_at END,
+           active        = w.active AND NOT off.due,
+           paused_at     = CASE WHEN w.active AND off.due THEN now() ELSE w.paused_at END,
+           paused_reason = CASE WHEN w.active AND off.due THEN 'failing' ELSE w.paused_reason END
+      FROM (SELECT x.id, coalesce(x.failing_since <= now() - CAST(:off AS interval), false) AS due
+              FROM institution.webhook x WHERE x.id = CAST(:w AS uuid) FOR UPDATE) off
+     WHERE w.id = off.id
+    RETURNING w.institution_id::text, w.label, coalesce(w.warned_at = now(), false) AS warn,
+              coalesce(w.paused_at = now(), false) AS switched_off
+""")
+
+
+def finish(d: Delivery, answer: Answer) -> Alert | None:
+    """Record the attempt and, when it failed, what that means for the endpoint."""
+    last = d.attempts >= ATTEMPTS
+    status = "delivered" if answer.ok else "failed" if last else "retrying"
+    wait = 0.0 if answer.ok or last else RETRY_AFTER_S[d.attempts - 1] * random.uniform(0.9, 1.1)
+    with service_session() as conn:
+        ours = conn.execute(text("""
+            UPDATE institution.webhook_delivery
+               SET status = :s, claimed_until = NULL, response_status = :code, response_body = :said,
+                   delivered_at  = CASE WHEN :s = 'delivered' THEN now() END,
+                   next_retry_at = CASE WHEN :s = 'retrying' THEN now() + make_interval(secs => :wait) END
+             WHERE id = CAST(:id AS uuid) AND attempts = :n AND status IN ('pending', 'retrying')
+            RETURNING 1
+        """), {"s": status, "code": answer.status, "said": answer.text, "wait": wait, "id": d.id,
+               "n": d.attempts}).first()
+        if ours is None:
+            return None     # this attempt outlived its lease and somebody else has the event now
+        if answer.ok:
+            if conn.execute(_WEBHOOK_WORKED, {"w": d.webhook_id, "outage": OUTAGE}).scalar():
+                conn.execute(text("""
+                    UPDATE institution.webhook_delivery SET next_retry_at = now()
+                     WHERE webhook_id = CAST(:w AS uuid) AND status IN ('pending', 'retrying') AND next_retry_at > now()
+                """), {"w": d.webhook_id})
+            return None
+        hook = conn.execute(_WEBHOOK_FAILED, {"w": d.webhook_id, "warn": WARN_AFTER, "off": SWITCH_OFF_AFTER}
+                            ).mappings().first()
+        if hook is None or not (hook["warn"] or hook["switched_off"]):
+            return None
+        return _alert(conn, d, dict(hook), answer)
+
+
+def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> Alert:
+    said = f"HTTP {answer.status}" if answer.status else answer.text
+    if hook["switched_off"]:
+        title = f"Webhook switched off: {hook['label']}"
+        body = (f"It has not worked for {SWITCH_OFF_AFTER}. Last answer: {said}. New events are kept for "
+                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Setup > Institution > Webhooks.")
+        conn.execute(text("""
+            INSERT INTO audit.event (actor_type, institution_id, action, resource_type, resource_id, resource_label,
+                                     outcome, metadata)
+            VALUES ('system', CAST(:i AS uuid), 'webhook.switched_off', 'webhook', CAST(:w AS uuid), :l, 'success',
+                    CAST(:m AS jsonb))
+        """), {"i": hook["institution_id"], "w": d.webhook_id, "l": hook["label"], "m": json.dumps({"last_answer": said})})
+    else:
+        title = f"Webhook not working: {hook['label']}"
+        body = (f"Your endpoint has not accepted an event for {WARN_AFTER}. Last answer: {said}. "
+                f"Ficium keeps trying and switches it off after {SWITCH_OFF_AFTER}.")
+    conn.execute(text("""
+        INSERT INTO public.portal_notifications (institution_id, kind, title, body, link, metadata)
+        VALUES (CAST(:i AS uuid), 'system', :t, :b, :l, CAST(:m AS jsonb))
+    """), {"i": hook["institution_id"], "t": title, "b": body, "l": _SETUP_LINK,
+           "m": json.dumps({"webhook_id": d.webhook_id})})
+    emails = conn.execute(text("""
+        SELECT m.email FROM institution.member m LEFT JOIN institution.system_group g ON g.id = m.group_id
+         WHERE m.institution_id = CAST(:i AS uuid) AND m.active AND m.email IS NOT NULL
+           AND (m.is_primary_admin OR g.slug = 'institution_admin')
+    """), {"i": hook["institution_id"]}).scalars().all()
+    log.warning("webhook_switched_off" if hook["switched_off"] else "webhook_not_working",
+                institution_id=hook["institution_id"], webhook_id=d.webhook_id, reason=said[:200])
+    return Alert(hook["institution_id"], title, body, list(emails))
+
+
+async def _tell(alert: Alert) -> None:
+    """Email the bank's administrators. Best effort: the portal already shows it."""
+    for to in alert.emails:
         try:
-            # Defence-in-depth: re-validate at send time. A hostname that was
-            # public at registration could later resolve to a private IP
-            # (DNS rebinding). Block that before making the request.
-            from .ssrf import WebhookUrlError, validate_webhook_url
+            await send_email(to, alert.title, f"<p>{html.escape(alert.body)}</p>")
+        except EmailNotSent:
+            log.warning("webhook_alert_email_failed", institution_id=alert.institution_id)
+
+
+async def deliver(client: httpx.AsyncClient, d: Delivery) -> Answer:
+    answer = await post_event(client, d.endpoint_url, d.signing_secret, d.event_id,
+                              encode(d.event_id, d.event_type, d.occurred_at, d.payload))
+    alert = await asyncio.to_thread(finish, d, answer)
+    log.info("webhook_sent", webhook_id=d.webhook_id, event_id=d.event_id, event_type=d.event_type,
+             ok=answer.ok, http_status=answer.status, attempt=d.attempts, ms=answer.ms)
+    if alert is not None:
+        await _tell(alert)
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# Test ping
+# ---------------------------------------------------------------------------
+
+def start_test(institution_id: str, webhook_id: str) -> Delivery | None:
+    """One 'ping' event, held by the caller from the start so the worker leaves it alone."""
+    with service_session() as conn:
+        row = conn.execute(text("""
+            WITH hook AS (
+              SELECT id, institution_id, endpoint_url, signing_secret FROM institution.webhook
+               WHERE id = CAST(:w AS uuid) AND institution_id = CAST(:i AS uuid) AND mc_status = 'approved'),
+            made AS (
+              INSERT INTO institution.webhook_delivery (webhook_id, institution_id, event_type, event_id, payload,
+                                                        attempts, last_attempt_at, claimed_until)
+              SELECT id, institution_id, 'ping', CAST(:e AS uuid), CAST(:p AS jsonb), 1, now(),
+                     now() + make_interval(secs => :lease) FROM hook
+              RETURNING *)
+            SELECT made.id::text, made.webhook_id::text, made.event_id::text, made.event_type,
+                   made.created_at AS occurred_at, made.payload, made.attempts, hook.endpoint_url, hook.signing_secret
+              FROM made, hook
+        """), {"w": webhook_id, "i": institution_id, "e": str(uuid.uuid4()), "lease": LEASE_S,
+               "p": json.dumps({"message": "Test from Ficium. Nothing happened in your bank's data."})}).mappings().first()
+    return Delivery(**row) if row else None
+
+
+def finish_test(d: Delivery, answer: Answer) -> None:
+    """In the log like any other, but never retried and no mark against the endpoint."""
+    with service_session() as conn:
+        conn.execute(text("""
+            UPDATE institution.webhook_delivery
+               SET status = :s, claimed_until = NULL, response_status = :code, response_body = :said,
+                   delivered_at = CASE WHEN :s = 'delivered' THEN now() END
+             WHERE id = CAST(:id AS uuid)
+        """), {"s": "delivered" if answer.ok else "failed", "code": answer.status, "said": answer.text, "id": d.id})
+
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+
+def tidy() -> dict[str, int]:
+    with service_session() as conn:
+        given_up = conn.execute(text("""
+            UPDATE institution.webhook_delivery d
+               SET status = 'abandoned', claimed_until = NULL, next_retry_at = NULL,
+                   response_body = 'Not sent: the endpoint was paused for ' || :keep || '.'
+              FROM institution.webhook w
+             WHERE w.id = d.webhook_id AND NOT w.active AND d.status IN ('pending', 'retrying')
+               AND d.created_at < now() - CAST(:keep AS interval) RETURNING 1
+        """), {"keep": KEEP_WAITING}).all()
+        removed = conn.execute(text("""
+            DELETE FROM institution.webhook_delivery
+             WHERE (status IN ('delivered', 'failed', 'abandoned') AND created_at < now() - CAST(:keep AS interval))
+                OR (event_type = 'ping' AND status = 'pending' AND created_at < now() - interval '1 hour')
+            RETURNING 1
+        """), {"keep": KEEP_LOG}).all()
+    return {"given_up": len(given_up), "removed": len(removed)}
+
+
+async def run_forever(stop: asyncio.Event) -> None:
+    log.info("webhook_queue_started")
+    stopping = asyncio.create_task(stop.wait())
+    sending: set[asyncio.Task[Any]] = set()
+    next_tidy = 0.0
+    async with new_client() as client:
+        while not stop.is_set():
             try:
-                validate_webhook_url(webhook["endpoint_url"])
-            except WebhookUrlError as exc:
-                status_code = None
-                response_body = f"blocked by SSRF guard: {exc}"[:2000]
-                delivered = False
-                break
-
-            started = time.perf_counter()
-            async with httpx.AsyncClient(timeout=timeout_s) as client:
-                resp = await client.post(
-                    webhook["endpoint_url"],
-                    content=payload_bytes,
-                    headers=headers,
-                )
-            status_code = resp.status_code
-            response_body = resp.text[:2000]
-            delivered = 200 <= status_code < 300
-            api_traffic.record("webhooks.out", api_traffic.outcome_for_status(status_code), started,
-                               f"HTTP {status_code}" if status_code >= 500 else None)
-        except Exception as exc:  # noqa: BLE001
-            api_traffic.record("webhooks.out", api_traffic.NETWORK, None, type(exc).__name__)
-            status_code = None
-            response_body = str(exc)[:2000]
-            delivered = False
-
-        if delivered:
-            break
-
-        if attempt < retry_max:
-            backoff = _BACKOFF[min(attempt, len(_BACKOFF) - 1)]
-            log.warning(
-                "webhook_retry",
-                webhook_id=str(webhook["id"]),
-                attempt=attempt + 1,
-                backoff_s=backoff,
-            )
-            await asyncio.sleep(backoff)
-
-    # Write delivery record
-    delivery_status = "delivered" if delivered else "failed"
-    try:
-        with service_session() as conn:
-            conn.execute(
-                text("""
-                    INSERT INTO institution.webhook_delivery
-                        (id, webhook_id, institution_id, event_type, event_id,
-                         payload, status, attempts, last_attempt_at,
-                         response_status, response_body,
-                         delivered_at)
-                    VALUES
-                        (:id, :wid, :iid, :et, CAST(:eid AS uuid),
-                         CAST(:payload AS jsonb), :status, :attempts, now(),
-                         :rsc, :rb,
-                         CASE WHEN :delivered THEN now() ELSE NULL END)
-                    ON CONFLICT (id) DO NOTHING
-                """),
-                {
-                    "id": delivery_id,
-                    "wid": str(webhook["id"]),
-                    "iid": institution_id,
-                    "et": event_type,
-                    "eid": event_id,
-                    "payload": json.dumps(payload),
-                    "status": delivery_status,
-                    "attempts": attempts,
-                    "rsc": status_code,
-                    "rb": response_body,
-                    "delivered": delivered,
-                },
-            )
-            # Update webhook metadata
-            if delivered:
-                conn.execute(
-                    text("""
-                        UPDATE institution.webhook
-                        SET last_fired_at  = now(),
-                            last_status    = 'success',
-                            failure_count  = 0
-                        WHERE id = :wid
-                    """),
-                    {"wid": str(webhook["id"])},
-                )
-            else:
-                conn.execute(
-                    text("""
-                        UPDATE institution.webhook
-                        SET last_fired_at  = now(),
-                            last_status    = 'failed',
-                            failure_count  = failure_count + 1,
-                            active = CASE WHEN failure_count + 1 >= :max THEN false ELSE active END
-                        WHERE id = :wid
-                    """),
-                    {"wid": str(webhook["id"]), "max": _MAX_FAILURES_BEFORE_DISABLE},
-                )
-            conn.commit()
-    except Exception:  # noqa: BLE001
-        log.exception("webhook_delivery_record_failed", webhook_id=str(webhook["id"]))
-
-    log.info(
-        "webhook_fired",
-        webhook_id=str(webhook["id"]),
-        event_type=event_type,
-        status=delivery_status,
-        attempts=attempts,
-        http_status=status_code,
-    )
-
-
-async def dispatch_event(
-    institution_id: str,
-    event_type: str,
-    payload: dict[str, Any],
-) -> None:
-    """
-    Dispatch a webhook event to all active webhooks subscribed to event_type.
-    Should be called with asyncio.create_task() so it doesn't block the response.
-
-    Example:
-        import asyncio
-        asyncio.create_task(dispatch_event(institution_id, "bid.accepted", {
-            "bid_id": bid_id, "request_id": request_id
-        }))
-    """
-    event_id = str(uuid.uuid4())
-
-    try:
-        with service_session() as conn:
-            webhooks = _get_webhooks_for_event(conn, institution_id, event_type)
-    except Exception:  # noqa: BLE001
-        log.exception("webhook_lookup_failed", institution_id=institution_id, event_type=event_type)
-        return
-
-    if not webhooks:
-        return
-
-    log.info(
-        "webhook_dispatching",
-        institution_id=institution_id,
-        event_type=event_type,
-        event_id=event_id,
-        webhooks=len(webhooks),
-    )
-
-    await asyncio.gather(
-        *[_fire_single(wh, event_id, event_type, institution_id, payload) for wh in webhooks],
-        return_exceptions=True,
-    )
+                free = AT_ONCE - len(sending)
+                # Paused by Ficium: take nothing. Events wait and no attempt is used up.
+                if free > 0 and not api_traffic.paused(CHANNEL):
+                    for d in await asyncio.to_thread(claim, free):
+                        sending.add(asyncio.create_task(deliver(client, d)))
+                if time.monotonic() >= next_tidy:
+                    next_tidy = time.monotonic() + _HOUR
+                    counts = await asyncio.to_thread(tidy)
+                    if any(counts.values()):
+                        log.info("webhook_queue_tidied", **counts)
+            except Exception:  # noqa: BLE001 - a database blip must not stop the queue
+                log.exception("webhook_queue_error")
+            # Look again when a send ends (its endpoint may have more waiting), or after POLL_S.
+            done, _ = await asyncio.wait({stopping, *sending}, timeout=POLL_S, return_when=asyncio.FIRST_COMPLETED)
+            for task in done - {stopping}:
+                sending.discard(task)
+                if task.exception() is not None:   # not recorded: the lease ends and it is sent again
+                    log.error("webhook_send_error", error=type(task.exception()).__name__)
+        if sending:
+            await asyncio.wait(sending, timeout=TIMEOUT_S)
+    log.info("webhook_queue_stopped")

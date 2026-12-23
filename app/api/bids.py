@@ -250,7 +250,7 @@ MARKET_SQL = """
 
 
 @router.get("/workspace")
-async def workspace(
+def workspace(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict[str, Any]:
@@ -313,7 +313,7 @@ async def workspace(
 
 
 @router.get("/workspace/history")
-async def history(
+def history(
     stage: Literal["won", "lost"] = Query(...),
     offset: int = Query(default=0, ge=0, le=100_000),
     claims: dict = Depends(current_claims),
@@ -446,7 +446,7 @@ def timeline(bid: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[st
 
 
 @router.get("/bids/{bid_id}")
-async def get_bid(
+def get_bid(
     bid_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -496,7 +496,7 @@ async def get_bid(
 
 
 @router.post("/quote")
-async def quote(
+def quote(
     body: QuoteBody = Body(...),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -588,7 +588,7 @@ async def quote(
 
 
 @router.post("/bids", dependencies=[Depends(require_live)])
-async def submit_bid(
+def submit_bid(
     body: SubmitBody = Body(...),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -603,7 +603,7 @@ async def submit_bid(
 
 
 @router.post("/bids/{bid_id}/improve", dependencies=[Depends(require_live)])
-async def improve_bid(
+def improve_bid(
     bid_id: str,
     body: ImproveBody = Body(...),
     claims: dict = Depends(current_claims),

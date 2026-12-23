@@ -27,6 +27,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core import four_eyes
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/benefits", tags=["benefits"])
@@ -55,7 +56,7 @@ def _institution_id(claims: dict) -> str:
 # ─── GET /benefits/categories ─────────────────────────────────────────────────
 
 @router.get("/categories")
-async def list_benefit_categories(
+def list_benefit_categories(
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -154,30 +155,15 @@ def _payload(rec: dict) -> str:
 def _submit(conn: Session, category: str, resource_id: str | None, payload: dict) -> dict:
     """Send a benefit change through the four-eyes choke point and report
     whether it was applied now (switch off) or queued for a checker."""
-    row = conn.execute(
-        text("""
-            SELECT a.id, a.status, a.control
-              FROM governance.action a
-             WHERE a.id = institution.submit_for_approval(
-                     :cat, 'benefit', CAST(:rid AS uuid), CAST(:payload AS jsonb))
-        """),
-        {"cat": category, "rid": resource_id, "payload": json.dumps(payload, default=str)},
-    ).fetchone()
+    asked = four_eyes.submit(conn, category, "benefit", resource_id, payload)
     conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Submission returned no action.")
-    executed = row.control == "single" and row.status == "approved"
-    return {
-        "pending": not executed,
-        "status": "executed" if executed else "pending_approval",
-        "action_id": str(row.id),
-    }
+    return {"pending": not asked.executed, "status": asked.status, "action_id": asked.action_id}
 
 
 # ─── GET /benefits ─────────────────────────────────────────────────────────────
 
 @router.get("")
-async def list_benefits(
+def list_benefits(
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -204,7 +190,7 @@ async def list_benefits(
 # ─── POST /benefits ────────────────────────────────────────────────────────────
 
 @router.post("")
-async def create_benefit(
+def create_benefit(
     body:   dict = Body(...),
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
@@ -220,7 +206,7 @@ async def create_benefit(
 # ─── PUT /benefits/{id} ────────────────────────────────────────────────────────
 
 @router.put("/{benefit_id}")
-async def update_benefit(
+def update_benefit(
     benefit_id: str  = Path(...),
     body:        dict = Body(...),
     claims:      dict = Depends(current_claims),
@@ -253,7 +239,7 @@ async def update_benefit(
 # ─── DELETE /benefits/{id} (soft-delete via is_active=false) ──────────────────
 
 @router.delete("/{benefit_id}")
-async def deactivate_benefit(
+def deactivate_benefit(
     benefit_id: str  = Path(...),
     claims:     dict = Depends(current_claims),
     conn:       Session = Depends(tenant_conn),

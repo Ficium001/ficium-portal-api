@@ -102,7 +102,7 @@ def env(monkeypatch):
     monkeypatch.setattr(m.settings, "integration_acceptance_verify_keys", f"old-key,{KEY}")
     side: list[tuple] = []
 
-    async def _after(result, rid, bid):  # noqa: ANN001, ANN202
+    def _after(_conn, result, rid, bid):  # noqa: ANN001, ANN202
         side.append((result, rid, bid))
 
     monkeypatch.setattr(acc, "after_acceptance", _after)
@@ -257,45 +257,50 @@ def test_database_refusal_is_a_409_with_no_side_effects(env):
     assert state["fake"].called("INSERT INTO integration.acceptance_log") and side == []
 
 
-# ── side effects after acceptance (app/core/acceptance_effects.py) ───────────
-async def test_after_acceptance_sends_real_deal_terms(monkeypatch):
-    sent: list[tuple] = []
-    notes: list[tuple] = []
+# ── what the bank is told (app/core/acceptance_effects.py) ────────────────────
+class _Announce:
+    """The acceptance's session: records savepoints; the events queued in it are in `sent`."""
 
-    async def _dispatch(inst, event, payload):  # noqa: ANN001, ANN202
-        sent.append((inst, event, payload))
+    def __init__(self) -> None:
+        self.savepoints: list[str] = []
 
-    import app.core.webhooks as wh
+    def execute(self, *_: object) -> SimpleNamespace:
+        return SimpleNamespace(scalar=lambda: "stage-1")
 
-    monkeypatch.setattr(wh, "dispatch_event", _dispatch)
+    def begin_nested(self) -> SimpleNamespace:
+        return SimpleNamespace(commit=lambda: self.savepoints.append("kept"),
+                               rollback=lambda: self.savepoints.append("undone"))
+
+
+def test_the_winning_bank_gets_the_real_deal_terms(monkeypatch):
     import app.core.acceptance_effects as fx
 
+    sent: dict[str, dict] = {}
+    notes: list[tuple] = []
+    monkeypatch.setattr(fx, "queue_event", lambda _c, _b, event, data: sent.update({event: data}))
     monkeypatch.setattr(fx, "_write_notification", lambda *a, **k: notes.append((a, k)))
-
-    class _S:
-        def commit(self) -> None:
-            pass
-
-    @contextmanager
-    def _svc():  # noqa: ANN202
-        yield _S()
-
-    monkeypatch.setattr(fx, "service_session", _svc)
-    await fx.after_acceptance(dict(RESULT), "r1", "b1")
-    import asyncio
-
-    await asyncio.sleep(0)
-    events = {e: p for _, e, p in sent}
-    assert set(events) == {"bid.accepted", "identity.revealed"}
-    acc_payload = events["bid.accepted"]
-    assert acc_payload["deal_amount"] == 3000000.0 and acc_payload["deal_rate"] == 0.08
-    assert (
-        acc_payload["deal_term_months"] == 240
-        and acc_payload["pipeline_id"] == RESULT["pipeline_id"]
-    )
-    assert acc_payload["loan_id"] == RESULT["pipeline_id"]
-    assert "full_name" not in json.dumps(events)  # no PII in webhooks
+    s = _Announce()
+    fx.after_acceptance(s, dict(RESULT), "r1", "b1")
+    assert set(sent) == {"bid.accepted", "identity.revealed"} and s.savepoints == ["kept"]
+    deal = sent["bid.accepted"]
+    assert deal["deal_amount"] == 3000000.0 and deal["deal_rate"] == 0.08
+    assert deal["deal_term_months"] == 240 and deal["stage_id"] == "stage-1"
+    assert deal["pipeline_id"] == deal["loan_id"] == RESULT["pipeline_id"]
+    assert "full_name" not in json.dumps(sent)  # no PII in webhooks
     assert len(notes) == 1
+
+
+def test_a_problem_telling_the_bank_does_not_undo_the_acceptance(monkeypatch):
+    import app.core.acceptance_effects as fx
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("queue")
+
+    monkeypatch.setattr(fx, "queue_event", broken)
+    monkeypatch.setattr(fx, "_write_notification", lambda *a, **k: None)
+    s = _Announce()
+    fx.after_acceptance(s, dict(RESULT), "r1", "b1")
+    assert s.savepoints == ["undone"]
 
 
 # ── the legacy endpoint is gone ─────────────────────────────────────────────

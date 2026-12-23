@@ -10,9 +10,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 
 from . import maintenance
 from .api.acceptance import router as acceptance_router
@@ -51,17 +49,19 @@ from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
+from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.webhooks import router as webhooks_router
-from .core import api_traffic, approval_outbox
+from .core import api_traffic, approval_outbox, webhooks
 from .core.config import settings
 from .core.db import close_pool, init_pool
 from .core.observability import (
     RequestObservabilityMiddleware,
     configure_logging,
+    describe_error,
     metrics_endpoint,
 )
-from .core.ratelimit import limiter
+from .core.ratelimit import TooManyRequests, limiter, too_many_requests
 from .core.response_headers import DefaultResponseHeadersMiddleware
 from .integration import dispatcher as integration_dispatcher
 
@@ -84,6 +84,9 @@ async def lifespan(app: FastAPI):
     outbox_task: asyncio.Task[None] | None = None
     if settings.approval_outbox_enabled:
         outbox_task = asyncio.create_task(approval_outbox.run_forever(stop))
+    webhook_task: asyncio.Task[None] | None = None
+    if settings.webhook_queue_enabled:
+        webhook_task = asyncio.create_task(webhooks.run_forever(stop))
     # Origination stops at the bid without these: borrowers get 503 on accept, uploads are off.
     # Loud on every boot in production so a missing env var can't hide.
     if settings.env == "production":
@@ -93,11 +96,15 @@ async def lifespan(app: FastAPI):
         if not settings.integration_documents_enabled:
             log.warning("origination_degraded", reason="INTEGRATION_DOCUMENTS_ENABLED is off: "
                         "borrowers cannot upload deal documents")
+        if not settings.trust_cf_connecting_ip:
+            log.warning("client_address_unknown", reason="TRUST_CF_CONNECTING_IP is off: signing "
+                        "evidence and rate limits see the tunnel's address, not the caller's")
     log.info("portal_api_ready", integration_outbound=settings.integration_outbound_enabled,
              integration_acceptance=settings.integration_acceptance_enabled,
              integration_documents=settings.integration_documents_enabled,
              maintenance_close_expired=settings.maintenance_close_expired_enabled,
              approval_outbox=settings.approval_outbox_enabled,
+             webhook_queue=settings.webhook_queue_enabled,
              integration_inbound=bool(settings.integration_inbound_keys))
     yield
     stop.set()
@@ -107,21 +114,29 @@ async def lifespan(app: FastAPI):
         await maintenance_task
     if outbox_task is not None:
         await outbox_task
+    if webhook_task is not None:
+        await webhook_task
     await traffic_task
     close_pool()
     log.info("portal_api_stopped")
 
 
+# The full reference names every route, the internal ones too: development only. Banks have
+# theirs at /v1/docs (api/v1/docs.py).
+_dev = settings.env == "development"
 app = FastAPI(
     title="Ficium Portal API",
     version=settings.version,
     lifespan=lifespan,
+    docs_url="/docs" if _dev else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _dev else None,
 )
 
-# Rate limiting — per-tenant (institution_id from JWT) with IP fallback.
-# Default 600/min per bucket; returns 429 with Retry-After when exceeded.
+# Rate limits: core/ratelimit.py. One 429 answer for all of them.
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+app.add_exception_handler(RateLimitExceeded, too_many_requests)
+app.add_exception_handler(TooManyRequests, too_many_requests)
 
 
 _origins = [o.strip() for o in settings.allowed_origins.split(",") if o.strip()]
@@ -153,18 +168,23 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     Oct 2026.) The handler therefore adds the same CORS headers itself, from
     the same allow-list.
     """
+    request_id = getattr(request.state, "request_id", None)
     log.error(
         "unhandled_exception",
         path=request.url.path,
         method=request.method,
-        error=str(exc),
+        error=describe_error(exc),
         error_type=type(exc).__name__,
+        **getattr(request.state, "log", {}),
     )
-    return JSONResponse(status_code=500, content={"detail": "Internal server error."},
-                        headers=_cors_headers(request))
+    # The id is in the body too: it is what a person copies into a support request.
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong on our side. Quote the request id to Ficium "
+                           "support.", "request_id": request_id},
+        headers=_cors_headers(request) | ({"X-Request-Id": request_id} if request_id else {}))
 
 
-app.add_middleware(SlowAPIMiddleware)
 app.add_middleware(DefaultResponseHeadersMiddleware)
 
 app.add_middleware(api_traffic.ApiTrafficMiddleware)
@@ -176,6 +196,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-Id", "Retry-After"],
 )
 
 
@@ -214,7 +235,8 @@ app.include_router(reference_rates_router)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management
 app.include_router(webhooks_router)     # webhook CRUD + delivery log
-app.include_router(v1_marketplace_router)  # /v1/ versioned public API
+app.include_router(v1_marketplace_router)  # the bank API, /v1 (API keys)
+app.include_router(v1_docs_router)         # its reference: /v1/docs, /v1/openapi.json
 app.include_router(integration_router)     # contract v1 inbound events (signed, B2I)
 app.include_router(acceptance_router)      # contract v1 acceptance call (own key, OFF by default)
 app.include_router(deal_document_uploads_router)  # contract 1.5 borrower uploads (OFF by default)

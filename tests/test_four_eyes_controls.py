@@ -87,6 +87,16 @@ def test_a_switch_we_cannot_read_counts_as_on() -> None:
         assert four_eyes.allow_self_approval(INST, "autobid.rule_approve") is False
 
 
+def test_inside_an_open_session_no_second_one_is_opened() -> None:
+    svc, seen = _svc(False)
+    second = patch.object(four_eyes, "service_session", lambda: pytest.fail("a second connection"))
+    with second, svc() as conn:
+        assert four_eyes.allow_self_approval(INST, "deal.stage_approve", conn) is True
+        four_eyes.record_single_control(INST, "deal.stage_approve", "pipeline_stage",
+                                        str(uuid.uuid4()), ME, conn=conn)
+    assert len(seen) == 2
+
+
 def test_unknown_category_is_a_programming_error() -> None:
     with pytest.raises(ValueError):
         four_eyes.required(INST, "bid.submit")   # governance.submit's own, not a module check
@@ -113,7 +123,7 @@ def _member(role: str = "checker") -> ab.Member:
 
 
 def test_autobid_own_rule_refused_while_control_is_on() -> None:
-    with patch.object(four_eyes, "allow_self_approval", lambda iid, c: False):
+    with patch.object(four_eyes, "allow_self_approval", lambda *a: False):
         with pytest.raises(HTTPException) as e:
             ab._approver(_member(), ME, "autobid.rule_approve")
     assert e.value.status_code == 403
@@ -122,7 +132,7 @@ def test_autobid_own_rule_refused_while_control_is_on() -> None:
 def test_autobid_own_rule_allowed_and_flagged_when_switched_off() -> None:
     asked: list[str] = []
 
-    def allow(iid: str, c: str) -> bool:
+    def allow(iid: str, c: str, conn: Any = None) -> bool:
         asked.append(c)
         return True
 

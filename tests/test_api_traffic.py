@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -37,6 +36,8 @@ def clean():
     ("/internal/admin/v1/commands", "POST", "admin.channel"),
     ("/integration/v1/events", "POST", "integration.contract_in"),
     ("/v1/loans", "GET", "public.v1_in"),
+    ("/v1/autobid/config", "GET", "portal.web_in"),         # the portal's own screens: pausing
+    ("/v1/entitlements/me", "GET", "portal.web_in"),        # the bank API must not close them
     ("/v1", "GET", "public.v1_in"),
     ("/v1beta/x", "GET", "portal.web_in"),
     ("/marketplace/bids", "GET", "portal.web_in"),
@@ -206,23 +207,23 @@ def test_mail_refuses_while_paused_and_counts_it() -> None:
     assert next(iter(rows.values()))["blocked"] == 1
 
 
-def test_webhook_hold_does_not_touch_failure_counter() -> None:
+def test_paused_webhooks_wait_in_the_queue() -> None:
+    """Nothing is taken while Ficium pauses the channel, so no attempt is used up."""
     from app.core import webhooks
 
-    conn = FakeConn()
+    async def run(paused: bool) -> int:
+        t.policy.set("webhooks.out", "paused" if paused else "enabled", 1 if paused else 2)
+        stop, looked = asyncio.Event(), []
+        with patch.object(webhooks, "claim", lambda n: looked.append(n) or []), \
+             patch.object(webhooks, "tidy", dict), patch.object(webhooks, "POLL_S", 0.01):
+            worker = asyncio.create_task(webhooks.run_forever(stop))
+            await asyncio.sleep(0.1)
+            stop.set()
+            await worker
+        return len(looked)
 
-    @contextmanager
-    def svc():
-        yield conn
-
-    t.policy.set("webhooks.out", "paused", 1)
-    wh = {"id": uuid.uuid4(), "endpoint_url": "https://x.example", "signing_secret": "s",
-          "timeout_ms": 1000, "retry_max": 1}
-    with patch.object(webhooks, "service_session", svc):
-        asyncio.run(webhooks._fire_single(wh, str(uuid.uuid4()), "bid.created", str(uuid.uuid4()), {}))
-    sql = " ".join(q for q, _ in conn.sql)
-    assert "INSERT INTO institution.webhook_delivery" in sql
-    assert "UPDATE institution.webhook" not in sql and "failure_count" not in sql.replace("webhook_delivery", "")
+    assert asyncio.run(run(paused=True)) == 0
+    assert asyncio.run(run(paused=False)) > 0
 
 
 # ── admin ops ───────────────────────────────────────────────────────────────────

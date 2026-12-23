@@ -24,7 +24,7 @@ _PLATFORM_ROLES = ("admin", "super_admin")
 
 
 @router.get("")
-async def get_session(
+def get_session(
     claims: dict = Depends(current_claims),
 ) -> dict:
     role = claims.get("user_role")

@@ -268,17 +268,21 @@ computed amount, invoice reference and payment status. There is no UI for it yet
 For institutions integrating from their own systems rather than the portal.
 
 Authentication is an API key of the form `fic_live_<64 hex characters>`, stored
-as an HMAC. Key creation is maker-checker: `create → approve → active`, with
-`revoke` and hard `delete`. Scopes are per key.
+as a hash. An administrator creates it, a second one approves it in the Inbox, and
+one is enough to revoke it. Keys end after a year at most and are never deleted, so
+the record of who could do what stays. Scopes are per key.
 
 Endpoints: `GET /v1/requests`, `GET|POST /v1/bids`,
 `PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance`,
-`GET /v1/analytics/summary`, plus the autobid and entitlements routes.
+the credit decision and booking of a deal, `GET /v1/analytics/summary`. The full
+reference is served at `/v1/docs`; the guide for banks is
+`docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`.
 
-**Webhooks** deliver events outbound, signed HMAC-SHA256, with exponential
-backoff, a configurable retry ceiling and timeout, a failure counter acting as a
-circuit breaker, and a full delivery log. Endpoint URLs are SSRF-validated on
-registration.
+**Webhooks** deliver events outbound in the Standard Webhooks format. A second
+administrator approves each endpoint and each change to one. An event is stored
+with the change it reports, then tried 10 times over about three days; the bank is
+told after 30 minutes without success and the endpoint is switched off after three
+days, its events kept for a week. Every attempt is in the log.
 
 ## 7. FICO — AI advisor
 

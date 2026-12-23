@@ -11,7 +11,7 @@ no email-confirmation step. Email ownership is still proven before anything is
 usable: after the contract, two Ficium admins provision the bank and every
 administrator must open their invitation to set a password.
 
-Abuse: 5 submissions/hour, a honeypot field, and one open application per contact
+Abuse: 5 submissions/hour per applicant, a honeypot field, and one open application per contact
 email. The submit answer is identical whether the email is new, already applying or
 invalid, so the endpoint cannot be used to learn who has applied.
 """
@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import html
-import ipaddress
 import json
 import re
 import uuid
@@ -32,6 +31,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+from ..core.aio import run_async
+from ..core.client_ip import client_ip, forwarded_ip
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.mail import EmailNotSent, send_email
@@ -172,22 +173,22 @@ def _json(d: dict[str, Any]) -> str:
     return json.dumps(d, default=str)
 
 
-def _client_ip(request: Request) -> str | None:
-    host = request.client.host if request.client else None
-    try:
-        return str(ipaddress.ip_address(host)) if host else None
-    except ValueError:
-        return None
+def _applicant(request: Request) -> str:
+    """Applications arrive through the borrower site's own proxy, so they share one address.
+    Each applicant gets a budget by the address the proxy passes on; the second limit on each
+    route, by the real address, stops someone who invents a new one every time."""
+    return f"applicant:{forwarded_ip(request)}"
 
 
 @router.post("", status_code=202)
-@limiter.limit("5/hour")
-async def submit(request: Request, response: Response, body: AccessRequestBody) -> dict[str, Any]:
+@limiter.limit("5/hour", key_func=_applicant)
+@limiter.limit("100/hour")
+def submit(request: Request, response: Response, body: AccessRequestBody) -> dict[str, Any]:
     if body.company_fax:
         log.info("access_request_honeypot")
         return RECEIVED
 
-    ip = _client_ip(request)
+    ip = client_ip(request)
     reference: str | None = None
     try:
         with service_session() as conn:
@@ -238,7 +239,7 @@ async def submit(request: Request, response: Response, body: AccessRequestBody) 
         return RECEIVED
 
     if reference is not None:
-        await _notify_staff(reference, body.institution_name)
+        run_async(_notify_staff, reference, body.institution_name)
     return RECEIVED
 
 
@@ -258,8 +259,9 @@ async def _notify_staff(reference: str, institution_name: str) -> None:
 
 
 @router.get("/regulators")
-@limiter.limit("60/minute")
-async def regulators(request: Request, response: Response) -> list[dict[str, str]]:
+@limiter.limit("60/minute", key_func=_applicant)
+@limiter.limit("600/minute")
+def regulators(request: Request, response: Response) -> list[dict[str, str]]:
     """The picklist for the application form (public, like the form). catalog.regulator."""
     with service_session() as conn:
         rows = conn.execute(text(
@@ -274,8 +276,9 @@ class VerifyBody(BaseModel):
 
 
 @router.post("/verify")
-@limiter.limit("20/hour")
-async def verify(request: Request, response: Response, body: VerifyBody) -> dict[str, Any]:
+@limiter.limit("20/hour", key_func=_applicant)
+@limiter.limit("200/hour")
+def verify(request: Request, response: Response, body: VerifyBody) -> dict[str, Any]:
     with service_session() as conn:
         row = conn.execute(
             text("""
@@ -294,9 +297,9 @@ async def verify(request: Request, response: Response, body: VerifyBody) -> dict
                 detail="This link is invalid or has expired. Submit the application again.",
             )
         _audit(conn, "access_request.submitted", str(row.id), {"reference": row.reference},
-               _client_ip(request))
+               client_ip(request))
 
-    await _notify_staff(row.reference, row.institution_name)
+    run_async(_notify_staff, row.reference, row.institution_name)
 
     return {"status": "submitted", "reference": row.reference,
             "institution_name": row.institution_name}

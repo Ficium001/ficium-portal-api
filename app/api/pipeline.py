@@ -25,12 +25,11 @@
 # =============================================================================
 from __future__ import annotations
 
-import asyncio
 import json
 from decimal import Decimal
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -43,7 +42,7 @@ from ..core.credit_decision import (
     record_decision,
 )
 from ..core.db import service_session
-from ..core.webhooks import dispatch_event
+from ..core.webhooks import queue_event
 from ..deps import current_claims, require_module, tenant_conn
 from .notifications import _write_notification
 
@@ -86,7 +85,7 @@ def _one(result)  -> dict | None:
 
 # ── GET /pipelines ─────────────────────────────────────────────────────────────
 @router.get("")
-async def list_pipelines(
+def list_pipelines(
     status: str = Query(default="active"),
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
@@ -148,7 +147,7 @@ async def list_pipelines(
 
 # ── GET /pipelines/{id} ────────────────────────────────────────────────────────
 @router.get("/{pipeline_id}")
-async def get_pipeline(
+def get_pipeline(
     pipeline_id: str,
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
@@ -256,9 +255,24 @@ async def get_pipeline(
     return {**pipeline, "stages": stages, "credit_decisions": credit_decisions}
 
 
+def queue_stage_changed(
+    conn: Session, institution_id: str, pipeline_id: str, stage_id: str, new_status: str,
+    *, pipeline_completed: bool = False, next_stage_id: str | None = None, note: str | None = None,
+) -> None:
+    """pipeline.stage_changed, whoever moved the stage: a person here or the bank's system (/v1)."""
+    stage_key = conn.execute(text("""
+        SELECT d.stage_key FROM marketplace.pipeline_stage_instance s
+          JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id WHERE s.id = CAST(:sid AS uuid)
+    """), {"sid": stage_id}).scalar()
+    queue_event(conn, institution_id, "pipeline.stage_changed", {
+        "loan_id": pipeline_id, "stage_id": stage_id, "stage_key": stage_key, "new_status": new_status,
+        "pipeline_completed": pipeline_completed, "next_stage_id": next_stage_id, "note": note,
+    })
+
+
 # ── POST /pipelines/{id}/stages/{stage_id}/advance ────────────────────────────
 @router.post("/{pipeline_id}/stages/{stage_id}/advance")
-async def advance_stage(
+def advance_stage(
     pipeline_id: str,
     stage_id:    str,
     body:        dict = Body(default={}),
@@ -336,6 +350,7 @@ async def advance_stage(
                 link=f"/deals/{pipeline_id}",
                 metadata={"pipeline_id": pipeline_id, "stage_id": stage_id},
             )
+            queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "awaiting_approval", note=notes)
             conn.commit()
             return {"status": "awaiting_approval", "stage_id": stage_id, "pipeline_id": pipeline_id}
         else:
@@ -346,7 +361,7 @@ async def advance_stage(
 
 # ── POST /pipelines/{id}/stages/{stage_id}/approve ────────────────────────────
 @router.post("/{pipeline_id}/stages/{stage_id}/approve")
-async def approve_stage(
+def approve_stage(
     pipeline_id: str,
     stage_id:    str,
     body:        dict = Body(default={}),
@@ -387,13 +402,14 @@ async def approve_stage(
         # Four-eyes: the approver differs from the submitter, unless the bank switched
         # "Approve a deal stage" off in Setup › Controls (db/109).
         alone = bool(stage["submitted_by"]) and str(stage["submitted_by"]) == str(member_id)
-        if alone and not four_eyes.allow_self_approval(institution_id, "deal.stage_approve"):
+        if alone and not four_eyes.allow_self_approval(institution_id, "deal.stage_approve", conn):
             raise HTTPException(status_code=403,
                 detail="Maker and checker must be different users.")
         if alone:
             four_eyes.record_single_control(institution_id, "deal.stage_approve",
                                             "pipeline_stage", stage_id, member_id,
-                                            claims.get("user_role"), {"pipeline_id": pipeline_id})
+                                            claims.get("user_role"), {"pipeline_id": pipeline_id},
+                                            conn=conn)
 
         conn.execute(text("""
             UPDATE marketplace.pipeline_stage_instance
@@ -456,6 +472,8 @@ def _complete_stage(
             link=f"/deals/{pipeline_id}",
             metadata={"pipeline_id": pipeline_id, "completed_stage_id": stage_id},
         )
+        queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed",
+                            next_stage_id=str(next_stage["id"]), note=notes)
         conn.commit()
         # The borrower hears about it from deal.progress_updated (db/033): no direct call.
 
@@ -467,6 +485,7 @@ def _complete_stage(
             SET status = 'completed', completed_at = now(), updated_at = now()
             WHERE id = :pid
         """), {"pid": pipeline_id})
+        queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed", pipeline_completed=True, note=notes)
         conn.commit()
 
         return {"status": "completed", "pipeline_id": pipeline_id}
@@ -574,6 +593,7 @@ def _submit_for_credit_approval(
         link="/inbox?section=credit",
         metadata={"pipeline_id": pipeline_id, "approval_instance_id": instance_id},
     )
+    queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "awaiting_approval", note=notes)
     conn.commit()
     return {"status": "awaiting_approval", "stage_id": stage_id, "pipeline_id": pipeline_id,
             "approval_instance_id": instance_id}
@@ -589,7 +609,7 @@ _CLOSE_ERRORS: dict[str, tuple[int, str]] = {
 
 
 @router.post("/{pipeline_id}/close")
-async def close_deal(
+def close_deal(
     pipeline_id: str,
     body:        dict = Body(...),
     claims:      dict = Depends(current_claims),
@@ -633,19 +653,18 @@ async def close_deal(
         """), {"actor": member_id, "email": claims.get("email"), "role": claims.get("user_role"),
                "iid": institution_id, "action": f"deal.{outcome}", "pid": pipeline_id,
                "meta": json.dumps({"reason": reason})})
+        queue_event(conn, institution_id, "deal.closed", {
+            "loan_id": pipeline_id, "outcome": outcome, "reason": reason,
+        })
         conn.commit()
 
-    asyncio.create_task(dispatch_event(institution_id, "deal.closed", {
-        "loan_id": pipeline_id, "outcome": outcome, "reason": reason,
-    }))
     return dict(result)
 
 
 # ── POST /pipelines/{id}/credit-decision ──────────────────────────────────────
 @router.post("/{pipeline_id}/credit-decision", status_code=201)
-async def record_credit_decision(
+def record_credit_decision(
     pipeline_id: str,
-    background:  BackgroundTasks,
     body:        CreditDecisionInput = Body(...),
     conn:        Session = Depends(tenant_conn),
     claims:      dict = Depends(current_claims),
@@ -669,5 +688,5 @@ async def record_credit_decision(
         return record_decision(
             svc, institution_id=str(institution_id), pipeline_id=pipeline_id, body=body,
             source="portal", actor_id=member_id, actor_email=claims.get("email"),
-            api_key_id=None, background=background,
+            api_key_id=None,
         )

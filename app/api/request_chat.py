@@ -120,7 +120,7 @@ def _state(svc: Any, request_id: str, institution_id: str) -> Any:
 
 
 @router.get("/messages")
-async def list_threads(
+def list_threads(
     waiting: bool = Query(default=False),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -134,7 +134,7 @@ async def list_threads(
 
 
 @router.get("/requests/message-templates")
-async def list_message_templates(
+def list_message_templates(
     request_id: UUID | None = Query(default=None),
     claims: dict = Depends(current_claims),
 ) -> list[dict]:
@@ -156,7 +156,7 @@ async def list_message_templates(
 
 
 @router.get("/requests/{request_id}/messages")
-async def list_messages(
+def list_messages(
     request_id: UUID,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -196,7 +196,7 @@ async def list_messages(
 
 
 @router.post("/requests/{request_id}/messages", status_code=201, dependencies=[Depends(require_live)])
-async def send_message(
+def send_message(
     request_id: UUID,
     body: dict = Body(...),
     claims: dict = Depends(current_claims),

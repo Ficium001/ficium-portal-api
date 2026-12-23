@@ -4,15 +4,14 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
+from ..core import four_eyes
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory_for
 from ..core.pending import pending_actions
@@ -41,7 +40,7 @@ def _row(row) -> dict:
 
 
 @router.get("/me")
-async def get_my_role(
+def get_my_role(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -62,7 +61,7 @@ async def get_my_role(
 
 
 @router.get("/my-group")
-async def get_my_group(
+def get_my_group(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict | None:
@@ -126,7 +125,7 @@ async def get_my_group(
 
 
 @router.get("")
-async def list_members(
+def list_members(
     include_inactive: bool = False,
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -148,7 +147,7 @@ async def list_members(
 
 
 @router.get("/pending")
-async def list_pending_member_actions(
+def list_pending_member_actions(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """Pending user changes (four-eyes) for this institution, from governance.action."""
@@ -172,7 +171,7 @@ def _serialize(m: dict) -> dict:
 
 
 @router.get("/{member_id}")
-async def get_member(
+def get_member(
     member_id: str,
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -189,15 +188,15 @@ async def get_member(
         raise HTTPException(status_code=404, detail="Member not found.")
     out = _serialize(dict(row._mapping))
     if out.get("auth_user_id"):
-        out["login"] = await _keycloak_login(out["auth_user_id"], str(out["institution_id"]))
+        out["login"] = _keycloak_login(out["auth_user_id"], str(out["institution_id"]))
     return out
 
 
-async def _keycloak_login(uid: str, institution_id: str) -> dict:
+def _keycloak_login(uid: str, institution_id: str) -> dict:
     """Sign-in state read live from Keycloak (never copied here), in the bank's realm."""
     try:
-        d = await run_in_threadpool(directory_for, institution_id)
-        st = await run_in_threadpool(d.login_state, uid)
+        d = directory_for(institution_id)
+        st = d.login_state(uid)
     except IdentityError:
         return {"available": False}
     return {"available": True, "exists": st.exists, "enabled": st.enabled,
@@ -209,23 +208,9 @@ def _submit(conn: Session, category: str, member_id: str, payload: dict) -> dict
     """Route a user change through four-eyes (governance.submit). User changes
     are platform-locked to four-eyes, so this always queues for a checker; the
     database applies the change atomically when the checker approves."""
-    row = conn.execute(
-        text("""
-            SELECT a.id, a.status, a.control
-              FROM governance.action a
-             WHERE a.id = institution.submit_for_approval(
-                     :cat, 'member', CAST(:mid AS uuid), CAST(:payload AS jsonb))
-        """),
-        {"cat": category, "mid": member_id, "payload": json.dumps(payload)},
-    ).fetchone()
+    asked = four_eyes.submit(conn, category, "member", member_id, payload)
     conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Submission returned no action.")
-    return {"action_id": str(row.id), "status": _outcome(row.status, row.control)}
-
-
-def _outcome(status: str, control: str) -> str:
-    return "executed" if control == "single" and status == "approved" else "pending_approval"
+    return {"action_id": asked.action_id, "status": asked.status}
 
 
 def _load_member(conn: Session, member_id: str):
@@ -239,7 +224,7 @@ def _load_member(conn: Session, member_id: str):
 
 
 @router.patch("/{member_id}")
-async def update_member(
+def update_member(
     member_id: str,
     body: dict = Body(...),
     claims: dict = Depends(current_claims),
@@ -271,20 +256,21 @@ async def update_member(
     if not changes:
         raise HTTPException(status_code=422, detail="Nothing to update.")
 
-    results = [
-        _submit(conn, "user.update", member_id,
-                {"member_id": member_id, "field": field, "value": value})
+    asked = [
+        four_eyes.submit(conn, "user.update", "member", member_id,
+                         {"member_id": member_id, "field": field, "value": value})
         for field, value in changes.items()
     ]
+    conn.commit()       # all the fields or none
     return {
         "status": "pending_approval",
         "fields": list(changes),
-        "action_ids": [r["action_id"] for r in results],
+        "action_ids": [a.action_id for a in asked],
     }
 
 
 @router.post("/{member_id}/deactivate")
-async def deactivate_member(
+def deactivate_member(
     member_id: str,
     body: dict = Body(default={}),
     claims: dict = Depends(current_claims),
@@ -300,7 +286,7 @@ async def deactivate_member(
 
 
 @router.post("/{member_id}/reactivate")
-async def reactivate_member(
+def reactivate_member(
     member_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -313,7 +299,7 @@ async def reactivate_member(
 
 
 @router.post("/{member_id}/reset-password")
-async def reset_member_password(
+def reset_member_password(
     member_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -345,7 +331,7 @@ RESEND_COOLDOWN_MIN = 10
 
 
 @router.post("/{member_id}/resend-invite")
-async def resend_member_invite(
+def resend_member_invite(
     member_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -365,8 +351,8 @@ async def resend_member_invite(
         raise HTTPException(status_code=409, detail="This user has no sign-in yet.")
     uid = str(row.auth_user_id)
     try:
-        bank_dir = await run_in_threadpool(directory_for, str(row.institution_id))
-        state = await run_in_threadpool(bank_dir.login_state, uid)
+        bank_dir = directory_for(str(row.institution_id))
+        state = bank_dir.login_state(uid)
     except IdentityError as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     if state.password_set:
@@ -383,7 +369,7 @@ async def resend_member_invite(
             raise HTTPException(status_code=429,
                                 detail=f"An invitation was sent in the last {RESEND_COOLDOWN_MIN} minutes. Ask them to check spam first.")
         try:
-            await run_in_threadpool(bank_dir.send_setup_email, uid, new_user=True)
+            bank_dir.send_setup_email(uid, new_user=True)
         except IdentityError as e:
             raise HTTPException(status_code=502 if e.code == "email_not_sent" else e.status,
                                 detail="The email could not be sent. Try again later." if e.code == "email_not_sent" else e.detail) from None
@@ -399,7 +385,7 @@ async def resend_member_invite(
 
 
 @router.get("/{member_id}/audit")
-async def get_member_audit(
+def get_member_audit(
     member_id: str,
     limit: int = 50,
     conn: Session = Depends(tenant_conn),
@@ -429,8 +415,8 @@ async def get_member_audit(
     login_history = "ok"
     if auth_uid:
         try:
-            bank_dir = await run_in_threadpool(directory_for, str(member.institution_id))
-            logins = await run_in_threadpool(bank_dir.login_events, auth_uid, limit)
+            bank_dir = directory_for(str(member.institution_id))
+            logins = bank_dir.login_events(auth_uid, limit)
         except IdentityError as e:
             log.warning("member_login_history_unavailable", code=e.code)
             login_history = "unavailable"

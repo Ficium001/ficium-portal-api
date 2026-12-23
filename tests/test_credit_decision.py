@@ -17,14 +17,14 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import DBAPIError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 
 from app.core import credit_decision as svc  # noqa: E402
-from app.deps import api_or_jwt_claims, current_claims, tenant_conn  # noqa: E402
+from app.deps import api_key_claims, current_claims, tenant_conn  # noqa: E402
 from app.main import app  # noqa: E402
 
 INST = "31b3ee32-2864-4875-8920-cc5f27240971"
@@ -144,43 +144,43 @@ def test_conditions_are_trimmed_and_blanks_dropped() -> None:
     assert body.conditions == ["Life cover"]
 
 
-def _record(session: FakeSession, body: dict | None = None) -> tuple[dict, BackgroundTasks]:
-    bg = BackgroundTasks()
-    out = svc.record_decision(
-        session,  # type: ignore[arg-type]
-        institution_id=INST, pipeline_id=DEAL,
-        body=svc.CreditDecisionInput(**(body or APPROVE)), source="portal",
-        actor_id=USER, actor_email="a@b.mu", api_key_id=None, background=bg,
-    )
-    return out, bg
+def _record(session: FakeSession, body: dict | None = None) -> tuple[dict, list[str]]:
+    """The decision, and the webhook events queued in its transaction (before the commit)."""
+    sent: list[str] = []
 
+    def queue(conn: Any, institution_id: str, event: str, data: dict[str, Any]) -> None:
+        assert conn is session and institution_id == INST and not session.committed
+        sent.append(event)
 
-def _events(bg: BackgroundTasks) -> list[str]:
-    return [t.args[1] for t in bg.tasks if len(t.args) > 1]
+    with patch("app.core.credit_decision.queue_event", queue):
+        return svc.record_decision(
+            session,  # type: ignore[arg-type]
+            institution_id=INST, pipeline_id=DEAL,
+            body=svc.CreditDecisionInput(**(body or APPROVE)), source="portal",
+            actor_id=USER, actor_email="a@b.mu", api_key_id=None,
+        ), sent
 
 
 def test_approval_audits_commits_and_fires_the_webhook() -> None:
     s = FakeSession(fn_result=_result())
-    _, bg = _record(s)
+    _, sent = _record(s)
     assert s.committed and any("audit.event" in q for q in s.sql)
-    assert _events(bg) == ["deal.credit_decided"]
-    # The borrower is told by deal.progress_updated (db/033), not a direct call.
-    assert len(bg.tasks) == 1
+    # The borrower is told by deal.progress_updated (db/033), not from here.
+    assert sent == ["deal.credit_decided"]
 
 
 def test_decline_also_fires_deal_closed_and_no_borrower_advance() -> None:
     s = FakeSession(fn_result=_result("declined", "declined", reason="Affordability"))
-    _, bg = _record(s, {"outcome": "declined", "external_reference": "CR-1",
-                        "reason": "Affordability"})
-    assert _events(bg) == ["deal.credit_decided", "deal.closed"]
-    assert len(bg.tasks) == 2
+    _, sent = _record(s, {"outcome": "declined", "external_reference": "CR-1",
+                          "reason": "Affordability"})
+    assert sent == ["deal.credit_decided", "deal.closed"]
 
 
 def test_refer_back_only_fires_decided() -> None:
     s = FakeSession(fn_result=_result("referred_back", reason="Need payslip"))
-    _, bg = _record(s, {"outcome": "referred_back", "external_reference": "CR-1",
-                        "reason": "Need payslip"})
-    assert _events(bg) == ["deal.credit_decided"] and len(bg.tasks) == 1
+    _, sent = _record(s, {"outcome": "referred_back", "external_reference": "CR-1",
+                          "reason": "Need payslip"})
+    assert sent == ["deal.credit_decided"]
 
 
 def test_rule_violation_rolls_back_and_maps() -> None:
@@ -213,7 +213,7 @@ def _portal(modules: list[str], fn_result: Any = None, role: str = "checker",
         with patch("app.deps.service_session", service), \
              patch("app.api.pipeline.service_session", service), \
              patch("app.api.pipeline_templates.service_session", service), \
-             patch("app.core.credit_decision.dispatch_event"):
+             patch("app.core.credit_decision.queue_event"):
             yield TestClient(app, raise_server_exceptions=False), session
     finally:
         app.dependency_overrides.clear()
@@ -293,11 +293,11 @@ def _v1(claims: dict[str, Any], modules: list[str] | None = None, fn_result: Any
     def service():
         yield session
 
-    app.dependency_overrides[api_or_jwt_claims] = dep
+    app.dependency_overrides[api_key_claims] = dep
     try:
         with patch("app.api.v1.marketplace._svc", service), \
-             patch("app.core.credit_decision.dispatch_event"), \
-             patch("app.api.v1.marketplace.dispatch_event"):
+             patch("app.core.credit_decision.queue_event"), \
+             patch("app.api.v1.marketplace.queue_stage_changed"):
             yield TestClient(app, raise_server_exceptions=False), session
     finally:
         app.dependency_overrides.clear()
@@ -321,13 +321,6 @@ def test_v1_api_key_records_as_api_source() -> None:
     assert r.json()["loan_id"] == DEAL
     kw = spy.call_args.kwargs
     assert kw["source"] == "api" and kw["api_key_id"] == "k-1" and kw["actor_id"] is None
-
-
-def test_v1_jwt_user_needs_approvals_permission() -> None:
-    jwt = {"auth_method": "jwt", "institution_id": INST, "sub": USER, "user_role": "maker"}
-    with _v1(jwt, modules=["inst:pipeline"]) as (client, _):
-        r = client.post(f"/v1/pipeline/{DEAL}/credit-decision", json=APPROVE)
-    assert r.status_code == 403
 
 
 @pytest.mark.parametrize("source", ["internal", "external"])

@@ -84,7 +84,7 @@ class Flow:
         async def who() -> dict[str, Any]:
             return {"institution_id": self.w.bank, "scopes": ["bids:write"], "key_id": key, "auth_method": "api_key"}
 
-        app.dependency_overrides[deps.api_or_jwt_claims] = who
+        app.dependency_overrides[deps.api_key_claims] = who
         return self
 
 

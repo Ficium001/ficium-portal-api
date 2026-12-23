@@ -40,10 +40,10 @@ def test_reads_governance_action_pending_institution_changes_only() -> None:
     assert out[0]["payload"] == {"email": "a@b.mu"}
 
 
-async def test_users_and_groups_screens_use_it() -> None:
+def test_users_and_groups_screens_use_it() -> None:
     cu, cg = Conn([ROW]), Conn([])
-    assert len(await members.list_pending_member_actions(conn=cu)) == 1  # type: ignore[arg-type]
-    assert await groups.list_pending_group_actions(conn=cg) == []  # type: ignore[arg-type]
+    assert len(members.list_pending_member_actions(conn=cu)) == 1  # type: ignore[arg-type]
+    assert groups.list_pending_group_actions(conn=cg) == []  # type: ignore[arg-type]
     assert cu.params[0] == {"prefix": "user.%"} and cg.params[0] == {"prefix": "group.%"}
 
 

@@ -33,6 +33,7 @@ Run: PORTAL_DB_DSN=... pytest tests/test_golden_path.py -v -s
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -195,12 +196,12 @@ def journey(monkeypatch: pytest.MonkeyPatch) -> Iterator[Journey]:
             _apply(stack[-1])
 
     @contextmanager
-    def tenant_session(claims: dict[str, Any]) -> Iterator[Session]:
+    def tenant_session(claims: dict[str, Any], *, held: bool = False) -> Iterator[Session]:
         with _scoped(json.dumps(claims, separators=(",", ":"))) as s:
             yield s
 
     @contextmanager
-    def service_session() -> Iterator[Session]:
+    def service_session(*, held: bool = False) -> Iterator[Session]:
         with _scoped(None) as s:
             yield s
 
@@ -208,6 +209,13 @@ def journey(monkeypatch: pytest.MonkeyPatch) -> Iterator[Journey]:
         monkeypatch,
         {dbmod.tenant_session: tenant_session, dbmod.service_session: service_session},
     )
+
+    async def take_slot() -> asyncio.Semaphore:     # one connection here, one request at a time
+        slot = asyncio.Semaphore()
+        await slot.acquire()
+        return slot
+
+    monkeypatch.setattr(deps, "take_slot", take_slot)
 
     # Nothing leaves the test.
     outbound: list[dict[str, Any]] = []
@@ -230,12 +238,13 @@ def journey(monkeypatch: pytest.MonkeyPatch) -> Iterator[Journey]:
     monkeypatch.setattr(httpx, "AsyncClient", _NoNetwork)
     webhook_events: list[tuple[str, str]] = []
 
-    async def _dispatch(
-        institution_id: str, event_type: str, payload: Any, *a: Any, **k: Any
-    ) -> None:
-        webhook_events.append((institution_id, event_type))
+    queue_event = webhooks.queue_event
 
-    _replace_everywhere(monkeypatch, {webhooks.dispatch_event: _dispatch})
+    def _queue(s: Session, institution_id: str, event_type: str, data: dict[str, Any]) -> int:
+        webhook_events.append((institution_id, event_type))
+        return queue_event(s, institution_id, event_type, data)
+
+    _replace_everywhere(monkeypatch, {webhooks.queue_event: _queue})
 
     monkeypatch.setenv("PORTAL_SUPABASE_URL", "https://storage.golden.test")
     monkeypatch.setenv("PORTAL_SUPABASE_SERVICE_KEY", "golden")

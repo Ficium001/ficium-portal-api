@@ -451,11 +451,6 @@ class TestCatalogEndpoints:
         assert r.status_code == 200
         assert isinstance(r.json(), list)
 
-    def test_webhooks_returns_list(self, auth_client):
-        r = auth_client.get("/webhooks")
-        assert r.status_code == 200
-        assert isinstance(r.json(), list)
-
     def test_audit_returns_list(self, auth_client):
         r = auth_client.get("/audit")
         assert r.status_code == 200

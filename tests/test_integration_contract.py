@@ -44,18 +44,13 @@ def client(monkeypatch):
     monkeypatch.setattr(m.settings, "integration_i2b_signing_key", "")  # no dispatcher in tests
     recorded: list[dict[str, Any]] = []
 
-    notified: list[str] = []
-
     def fake_record(env: dict[str, Any]) -> tuple[str, bool]:
         recorded.append(env)
         return "apply", env.get("type") == "request.published"
 
-    monkeypatch.setattr(api, "_notify_new_request", lambda rid: notified.append(rid))
-
     monkeypatch.setattr(api, "_record_and_apply", fake_record)
     with TestClient(m.app) as c:
         c.recorded = recorded  # type: ignore[attr-defined]
-        c.notified = notified  # type: ignore[attr-defined]
         yield c
 
 
@@ -231,12 +226,6 @@ def test_identity_disclosed_goes_through_the_guarded_sql_function(outcome):
     api.HANDLERS["request.identity_disclosed"](rec, _disclosed_env())
     assert len(rec.calls) == 1 and "integration.apply_identity_disclosed(" in rec.calls[0][0]
     assert all("INSERT" not in c[0] for c in rec.calls)
-
-
-def test_new_request_alerts_institutions_after_commit(client):
-    env = json.load(open("tests/fixtures/request-published.json"))
-    assert post(client, env).status_code == 200
-    assert client.notified == [env["aggregate_id"]]
 
 
 def test_disabled_without_keys(client, monkeypatch):

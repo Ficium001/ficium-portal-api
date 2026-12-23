@@ -41,7 +41,7 @@ class Conn:
         self.sql.append((q, params or {}))
         if "FROM institution.benefit_cat" in q:
             return _R(SimpleNamespace(code="reward"))
-        if "submit_for_approval" in q:
+        if "submit_for_approval" in q or "FROM governance.action" in q:
             status = "approved" if self.control == "single" else "pending"
             return _R(SimpleNamespace(id=uuid.uuid4(), status=status, control=self.control))
         if "FROM institution.benefit" in q:

@@ -786,7 +786,7 @@ class TestFourEyesControls:
             """)
             become_authenticated(cur, sub=maker_uid, institution_id=MCB_INSTITUTION_ID)
             expect_refused(cur, "SELECT institution.approve_action(%s, 'ok')",
-                           (action_id,), "only an institution admin")
+                           (action_id,), "only an administrator can approve")
 
     def test_switched_off_action_runs_once_and_is_recorded_single(self):
         with rolled_back_tx(PORTAL_DSN) as cur:

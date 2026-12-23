@@ -19,7 +19,7 @@ def _rows(result) -> list[dict]:
 
 
 @router.get("/products")
-async def list_products(conn: Session = Depends(tenant_conn)) -> list[dict]:
+def list_products(conn: Session = Depends(tenant_conn)) -> list[dict]:
     """Active catalog products with family label, rate model and SLA config."""
     result = conn.execute(
         text("""
@@ -40,7 +40,7 @@ async def list_products(conn: Session = Depends(tenant_conn)) -> list[dict]:
 
 
 @router.get("/audit")
-async def list_audit_events(
+def list_audit_events(
     limit: int = Query(default=50, le=500),
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:

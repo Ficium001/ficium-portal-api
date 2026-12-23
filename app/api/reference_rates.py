@@ -16,7 +16,6 @@
 # =============================================================================
 from __future__ import annotations
 
-import json
 from decimal import Decimal
 from typing import Any
 
@@ -25,6 +24,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core import four_eyes
 from ..core.autobid_engine import reference_rates
 from ..core.autobid_rules import REFERENCE_CODE, action_rates_pct, rule_products
 from ..core.db import service_session
@@ -50,7 +50,7 @@ def _iid(claims: dict[str, Any]) -> str:
 
 
 @router.get("")
-async def list_reference_rates(claims: dict = Depends(current_claims)) -> list[dict]:
+def list_reference_rates(claims: dict = Depends(current_claims)) -> list[dict]:
     iid = _iid(claims)
     with service_session() as conn:
         rows = conn.execute(text("""
@@ -68,7 +68,7 @@ async def list_reference_rates(claims: dict = Depends(current_claims)) -> list[d
 
 
 @router.get("/{code}/history")
-async def reference_rate_history(
+def reference_rate_history(
     code: str = _CODE, claims: dict = Depends(current_claims)
 ) -> list[dict]:
     iid = _iid(claims)
@@ -132,7 +132,7 @@ def rules_pushed_outside_limits(
 
 
 @router.put("/{code}")
-async def set_reference_rate(
+def set_reference_rate(
     code: str = _CODE,
     body: ReferenceRateInput = Body(...),
     claims: dict = Depends(current_claims),
@@ -167,23 +167,8 @@ async def set_reference_rate(
         "impact": ("Pushes outside your product limits: " + "; ".join(impact)) if impact
                   else "No active autobid rule goes outside your product limits.",
     }
-    row = conn.execute(
-        text("""
-            SELECT a.id, a.status, a.control
-              FROM governance.action a
-             WHERE a.id = institution.submit_for_approval(
-                     'product.reference_rate_set', 'reference_rate', CAST(:rid AS uuid),
-                     CAST(:p AS jsonb))
-        """),
-        {"rid": str(cur["id"]) if cur else None, "p": json.dumps(payload, default=str)},
-    ).fetchone()
+    asked = four_eyes.submit(conn, "product.reference_rate_set", "reference_rate",
+                             str(cur["id"]) if cur else None, payload)
     conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Submission returned no action.")
-    executed = row.control == "single" and row.status == "approved"
-    return {
-        "pending": not executed,
-        "status": "executed" if executed else "pending_approval",
-        "action_id": str(row.id),
-        "impact": impact,
-    }
+    return {"pending": not asked.executed, "status": asked.status, "action_id": asked.action_id,
+            "impact": impact}

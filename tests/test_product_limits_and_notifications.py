@@ -50,7 +50,7 @@ class S:
         self.params.append(params)
         if "JOIN catalog.product p" in q:
             return _R([self.cap] if self.cap else [])
-        if "submit_for_approval" in q:
+        if "submit_for_approval" in q or "FROM governance.action" in q:
             return _R([{"id": "act-1", "status": "pending", "control": "dual"}])
         if "FROM public.portal_notifications" in q:
             return _R([{"id": "n1", "title": "Deal booked"}])

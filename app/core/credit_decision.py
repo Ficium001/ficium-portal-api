@@ -22,13 +22,13 @@ from datetime import datetime
 from typing import Any, Literal
 
 import structlog
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from .webhooks import dispatch_event
+from .webhooks import queue_event
 
 log = structlog.get_logger()
 
@@ -126,10 +126,9 @@ def record_decision(
     actor_id:       str | None,
     actor_email:    str | None,
     api_key_id:     str | None,
-    background:     BackgroundTasks,
 ) -> dict[str, Any]:
-    """Record an external credit decision; audit in the same transaction;
-    commit; then queue webhooks and the borrower notification."""
+    """Record an external credit decision, with its audit entry and webhook events, in one
+    transaction."""
     try:
         result = conn.execute(
             text("""
@@ -169,9 +168,7 @@ def record_decision(
                                default=str),
         },
     )
-    conn.commit()
-
-    payload = {
+    queue_event(conn, institution_id, "deal.credit_decided", {
         "loan_id":            pipeline_id,
         "outcome":            result["outcome"],
         "conditions":         result["conditions"],
@@ -180,13 +177,13 @@ def record_decision(
         "decided_at":         result["decided_at"],
         "source":             source,
         "deal_status":        result["deal_status"],
-    }
-    background.add_task(dispatch_event, institution_id, "deal.credit_decided", payload)
+    })
     if result["outcome"] == "declined":
-        background.add_task(dispatch_event, institution_id, "deal.closed", {
+        queue_event(conn, institution_id, "deal.closed", {
             "loan_id": pipeline_id, "outcome": "declined", "reason": result["reason"],
             "source": "credit_decision",
         })
+    conn.commit()
     # The borrower hears about approvals from deal.progress_updated (db/033): no direct call.
     log.info("credit_decision_recorded", pipeline_id=pipeline_id, source=source,
              outcome=result["outcome"])
