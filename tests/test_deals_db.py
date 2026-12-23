@@ -65,6 +65,18 @@ def test_every_kind_of_product_has_a_standard_workflow(d: Flow, pricing: str, st
                "ON t.id = s.template_id WHERE t.product_code = 'test_kind'") == stages
 
 
+def test_a_bank_user_gets_into_the_portal(d: Flow, monkeypatch: pytest.MonkeyPatch) -> None:
+    # GET /institutions/me decides whether anyone gets past sign-in. It runs as the bank user,
+    # who may not call institution.licensed_modules: since db/115 it answered 500 to everybody.
+    from app.core import db
+
+    monkeypatch.setattr(db, "tenant_session", lambda claims: d.role("authenticated", claims))
+    _license(d)
+    r = d.as_(d.w.maker).http.get("/institutions/me")
+    assert r.status_code == 200, r.text
+    assert "pipeline" in r.json()["modules"]
+
+
 def test_licence_dates_are_respected(d: Flow) -> None:
     w = d.w
     assert _win(d) == "None", "not licensed: the offer is won, no deal is opened"
