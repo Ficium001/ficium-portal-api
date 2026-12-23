@@ -9,10 +9,16 @@ document labelled "Other" (or a loan agreement, which mapped to 'custom') went
 out with no approval at all.
 
 Now the server decides: any envelope raised against a deal needs that deal's
-approved credit decision (an approved 'facility' instance, or an approved
-'offer_letter' instance where an institution runs one). The client's label no
-longer opens or closes the gate. When the gate is shut, the message names the
-step that is pending and who has it.
+approved credit decision. The client's label no longer opens or closes the gate.
+When the gate is shut, the message names the step that is pending and who has it.
+
+A decision is made in one of two places (core/credit_decision.py), and either opens
+the gate:
+  in Ficium            an approved 'facility' instance, or an approved 'offer_letter'
+                       instance where an institution runs one
+  in the bank's system the deal's latest recorded decision, when it approves. Until
+                       db/122 this one was not looked at, so a bank on the standard
+                       workflow could never send an offer letter.
 """
 from __future__ import annotations
 
@@ -36,7 +42,7 @@ ENVELOPE_TYPE_FOR_CATEGORY: dict[str, str] = {
 @dataclass
 class ApprovalState:
     state: str  # approved | pending | rejected | none
-    instance_id: str | None
+    instance_id: str | None  # the approval in Ficium; None when the bank decided elsewhere
     message: str
 
     @property
@@ -75,8 +81,25 @@ def _approver_text(conn: Session, institution_id: str, stage) -> str:
 
 
 def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> ApprovalState:
-    """The deal's credit decision as it stands, with a message naming any
-    pending step and its approver."""
+    """The deal's credit decision as it stands, wherever it is made, with a message
+    naming any pending step and its approver."""
+    ids = {"iid": str(institution_id), "pid": str(pipeline_id)}
+    deal = conn.execute(text("""
+        SELECT lp.status::text AS status, d.outcome, d.reason, d.external_reference,
+               EXISTS (SELECT 1 FROM marketplace.pipeline_stage_instance psi
+                         JOIN institution.pipeline_stage_def sd ON sd.id = psi.stage_def_id
+                        WHERE psi.pipeline_id = lp.id AND sd.approval_route
+                          AND sd.decision_source = 'external') AS decided_elsewhere
+          FROM marketplace.loan_pipeline lp
+          LEFT JOIN LATERAL (SELECT cd.* FROM marketplace.credit_decision cd
+                              WHERE cd.pipeline_id = lp.id
+                              ORDER BY cd.created_at DESC LIMIT 1) d ON d.source <> 'engine'
+         WHERE lp.id = CAST(:pid AS uuid) AND lp.institution_id = CAST(:iid AS uuid)
+    """), ids).fetchone()
+    if deal is not None and deal.status in ("declined", "withdrawn"):
+        return ApprovalState("rejected", None,
+                             f"This deal is {deal.status}, so nothing can be sent for it.")
+
     inst = conn.execute(text("""
         SELECT id, status, resolved_at
         FROM institution.approval_instance
@@ -84,16 +107,28 @@ def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> Appro
           AND entity_type IN ('facility', 'offer_letter')
         ORDER BY (status = 'approved') DESC, started_at DESC
         LIMIT 1
-    """), {"iid": str(institution_id), "pid": str(pipeline_id)}).fetchone()
+    """), ids).fetchone()
+
+    if inst is not None and inst.status == "approved":
+        return ApprovalState("approved", str(inst.id), "Credit approval granted.")
+
+    if deal is not None and deal.outcome and (inst is None or inst.status != "in_progress"):
+        if deal.outcome in ("approved", "approved_with_conditions"):
+            return ApprovalState("approved", None,
+                                 f"Credit approved, reference {deal.external_reference}.")
+        return ApprovalState("pending", None, (
+            f"Credit was referred back, reference {deal.external_reference}: \"{deal.reason}\". "
+            "Record the new decision on the deal, then send the offer."
+        ))
 
     if inst is None:
         return ApprovalState("none", None, (
+            "This deal has no credit decision yet. Record it on the deal's credit "
+            "stage, then send the offer."
+            if deal is not None and deal.decided_elsewhere else
             "This deal has no credit approval yet. Submit it for credit approval "
             "on the deal's credit stage, then send the offer."
         ))
-
-    if inst.status == "approved":
-        return ApprovalState("approved", str(inst.id), "Credit approval granted.")
 
     if inst.status == "in_progress":
         stage = conn.execute(text("""

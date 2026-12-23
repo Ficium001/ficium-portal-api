@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from .autobid_rules import RISK_TIERS
+
 
 @dataclass(frozen=True)
 class EntityParams:
@@ -28,6 +30,32 @@ class DoaRule:
     priority: int
     conditions: dict[str, Any]
     template_id: str
+
+
+# What a request says about security. "business_asset" is not here: the client app writes it on
+# every business loan without asking, so it says nothing about this one.
+_SECURITY = frozenset({"residential_property", "land", "vehicle"})
+_SECURED_PRODUCTS = frozenset({"home_loan", "vehicle_loan"})
+
+
+def is_secured(product_type: str | None, collateral_type: str | None) -> bool:
+    """Whether the request shows security. Unknown counts as unsecured: more people look at it."""
+    return product_type in _SECURED_PRODUCTS or collateral_type in _SECURITY
+
+
+def facility(
+    *, amount: Decimal | None, currency: str | None, product_type: str | None,
+    tenor_months: int | None, risk_tier: str | None, secured: bool | None,
+) -> EntityParams:
+    """The figures the approval rules look at for a facility: the same for a real deal and for
+    the simulator. What nobody knows is read the careful way, so a rule about risk or security
+    is never skipped in silence: no risk tier counts as the weakest, no security as unsecured."""
+    tier = (risk_tier or "").strip().upper()
+    return EntityParams(
+        entity_type="facility", amount=amount, currency=currency, product_type=product_type,
+        tenor_months=tenor_months, secured=bool(secured),
+        risk_tier=tier if tier in RISK_TIERS else RISK_TIERS[-1],
+    )
 
 
 class NoMatchingRule(Exception):

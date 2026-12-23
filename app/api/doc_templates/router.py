@@ -7,8 +7,9 @@
 # generation against a deal (loan_pipeline) snapshot, and .docx/.pdf output.
 #
 # Gate: institution-level licensing via require_module("inst:doctemplates")
-# (institution.institution.modules) — same mechanism as the pipeline module,
-# distinct from per-user group RBAC.
+# (institution.institution.modules) — same mechanism as the pipeline module.
+# Documents made from a deal carry the client's name, birth date and ID number, so
+# those routes also ask for the person's own access (require_permission).
 #
 # Storage: Supabase Storage REST, same pattern as esign.py/documents.py
 # (PORTAL_SUPABASE_URL + PORTAL_SUPABASE_SERVICE_KEY), bucket
@@ -34,7 +35,7 @@ from ...core.db import service_session
 from ...core.roles import INSTITUTION_ADMIN_ROLES
 from ...core.storage import storage_download as _storage_download
 from ...core.storage import storage_upload as _storage_upload
-from ...deps import current_claims, require_module, tenant_conn
+from ...deps import current_claims, require_module, require_permission, tenant_conn
 from . import merge_engine
 from .schemas import (
     GenerateRequest,
@@ -557,7 +558,8 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
     raise HTTPException(status_code=400, detail=f"Unsupported entity_type: {entity_type}")
 
 
-@router.post("/{template_id}/generate", response_model=GenerationOut, status_code=201)
+@router.post("/{template_id}/generate", response_model=GenerationOut, status_code=201,
+             dependencies=[Depends(require_permission(MODULE_KEY, write=True))])
 def generate_document(
     template_id: UUID,
     body: GenerateRequest,
@@ -658,7 +660,8 @@ def generate_document(
     return row
 
 
-@router.get("/generations", response_model=list[GenerationOut])
+@router.get("/generations", response_model=list[GenerationOut],
+            dependencies=[Depends(require_permission(MODULE_KEY))])
 def list_generations(
     entity_type: str | None = None,
     entity_id: UUID | None = None,
@@ -702,7 +705,8 @@ def list_generations(
     return [dict(r) for r in rows]
 
 
-@router.get("/generations/{generation_id}/download")
+@router.get("/generations/{generation_id}/download",
+            dependencies=[Depends(require_permission(MODULE_KEY))])
 def download_generation(
     generation_id: UUID,
     fmt: str = "pdf",

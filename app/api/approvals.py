@@ -45,6 +45,7 @@ CATEGORY_MODULE: dict[str, str | None] = {
     "group":    "inst:team",
     "api_key":  None,      # db/116
     "webhook":  None,      # db/116
+    "approval": None,      # who approves credit (db/122)
     "sla":      "inst:settings",
     "document": "inst:documents",
     "security": "inst:settings",
@@ -294,6 +295,8 @@ def submit_for_approval(
     action_category = body["action_category"]
     if action_category.split(".")[0] in ("api_key", "webhook"):
         raise HTTPException(status_code=422, detail="Use /api-keys or /webhooks for this.")
+    if action_category.split(".")[0] == "approval":
+        raise HTTPException(status_code=422, detail="Use /approval-engine for this.")
 
     # ── Resource lock: block if another pending action exists for this resource ──
     if resource_id:
@@ -383,8 +386,9 @@ def approve_action(
         if "BID_REFUSED: " in msg:
             # db/111: it stopped being an offer the bank can make while it waited.
             raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
-        if "INTEGRATION_REFUSED: " in msg:
-            raise HTTPException(status_code=409, detail=msg.split("INTEGRATION_REFUSED: ", 1)[1].split("\n")[0]) from e
+        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: "):
+            if refused in msg:
+                raise HTTPException(status_code=409, detail=msg.split(refused, 1)[1].split("\n")[0]) from e
         raise HTTPException(status_code=400, detail=describe_error(e)) from e
     return {"result": result.res if result else None}
 
@@ -509,13 +513,16 @@ def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_nam
         """), {"uid": uid, "iid": institution_id}).fetchone()
         created = already is None
         if created:
+            # No group_id: the database gives the ordinary one (assign_default_member_group). It used
+            # to be institution_admin, and since sign-in moved to Keycloak that group is what makes an
+            # administrator (core/member_context.py): everyone a bank added was one, whatever group
+            # it had chosen for them.
             svc.execute(text("""
                 INSERT INTO institution.member
                     (institution_id, auth_user_id, email, full_name, role,
-                     is_primary_admin, active, custom_group_id, member_role, group_id)
+                     is_primary_admin, active, custom_group_id, member_role)
                 VALUES (:iid, CAST(:uid AS uuid), :email, :full_name, 'member',
-                        false, true, :cgid, :mrole,
-                        (SELECT id FROM institution.system_group WHERE slug = 'institution_admin' LIMIT 1))
+                        false, true, :cgid, :mrole)
             """), {"iid": institution_id, "uid": uid, "email": email, "full_name": full_name,
                    "cgid": custom_group_id, "mrole": member_role})
     # Committed. The email goes out after, so it never invites someone who was not added.

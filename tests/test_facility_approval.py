@@ -106,7 +106,8 @@ class Session:
 @contextmanager
 def _client(session: Session):
     async def claims() -> dict[str, Any]:
-        return {"sub": USER, "institution_id": INST, "user_role": "maker"}
+        return {"sub": USER, "institution_id": INST, "user_role": "maker",
+                "module_permissions": ["inst:pipeline"]}
 
     @contextmanager
     def svc():

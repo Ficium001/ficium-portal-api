@@ -117,7 +117,8 @@ class Fake:
 @contextmanager
 def client(fake: Fake):
     async def claims() -> dict[str, Any]:
-        return {"sub": USER, "institution_id": INST, "user_role": "maker"}
+        return {"sub": USER, "institution_id": INST, "user_role": "maker",
+                "module_permissions": ["inst:pipeline"]}
 
     @contextmanager
     def svc():

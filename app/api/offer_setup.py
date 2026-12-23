@@ -25,7 +25,7 @@ from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, require_module, tenant_conn
 from .doc_templates import starter
-from .doc_templates.router import _member_id, _one, store_version
+from .doc_templates.router import _audit, _member_id, _one, store_version
 
 router = APIRouter(
     prefix="/institution/offer-setup",
@@ -140,27 +140,32 @@ def install_defaults(
           AND priority = 9999
     """), {"iid": iid}).fetchone()
     if has_catch_all is None:
-        # Same ids the approval engine stores for templates (claims["sub"]), so
-        # its activate step's maker != checker comparison holds.
-        tpl = conn.execute(text("""
-            INSERT INTO institution.approval_template
-              (institution_id, name, entity_type, status, created_by)
-            VALUES (CAST(:iid AS uuid), :name, 'facility', 'pending_activation', :uid)
-            ON CONFLICT (institution_id, name, version) DO NOTHING
-            RETURNING id
-        """), {"iid": iid, "name": STANDARD_CHAIN, "uid": claims["sub"]}).fetchone()
-        if tpl is not None:
-            conn.execute(text("""
-                INSERT INTO institution.approval_stage_def
-                  (template_id, seq, name, stage_type, approver_role, sla_hours, on_sla_breach)
-                VALUES (:tid, 1, 'Credit approval', 'single', 'checker', 48, 'notify')
-            """), {"tid": tpl.id})
-            conn.execute(text("""
-                INSERT INTO institution.doa_rule
-                  (institution_id, entity_type, priority, conditions, template_id, created_by)
-                VALUES (CAST(:iid AS uuid), 'facility', 9999, '{}'::jsonb, :tid, :uid)
-            """), {"iid": iid, "tid": tpl.id, "uid": claims["sub"]})
-        conn.commit()
+        # Written by the service: a bank session may not add an approval rule (db/122). Two
+        # people all the same: this one approves nothing until another admin activates its chain.
+        with service_session() as s:
+            # Same ids the approval engine stores for templates (claims["sub"]), so
+            # its activate step's maker != checker comparison holds.
+            tpl = s.execute(text("""
+                INSERT INTO institution.approval_template
+                  (institution_id, name, entity_type, status, created_by)
+                VALUES (CAST(:iid AS uuid), :name, 'facility', 'pending_activation', :uid)
+                ON CONFLICT (institution_id, name, version) DO NOTHING
+                RETURNING id
+            """), {"iid": iid, "name": STANDARD_CHAIN, "uid": claims["sub"]}).fetchone()
+            if tpl is not None:
+                s.execute(text("""
+                    INSERT INTO institution.approval_stage_def
+                      (template_id, seq, name, stage_type, approver_role, sla_hours, on_sla_breach)
+                    VALUES (:tid, 1, 'Credit approval', 'single', 'checker', 48, 'notify')
+                """), {"tid": tpl.id})
+                s.execute(text("""
+                    INSERT INTO institution.doa_rule
+                      (institution_id, entity_type, priority, conditions, template_id, created_by)
+                    VALUES (CAST(:iid AS uuid), 'facility', 9999, '{}'::jsonb, :tid, :uid)
+                """), {"iid": iid, "tid": tpl.id, "uid": claims["sub"]})
+                _audit(s, claims=claims, action="approval.standard_chain_installed",
+                       resource_type="approval_template", resource_id=tpl.id)
+            s.commit()
 
     has_offer_template = conn.execute(text("""
         SELECT 1 FROM institution.doc_template

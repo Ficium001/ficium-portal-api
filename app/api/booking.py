@@ -1,10 +1,10 @@
 # =============================================================================
 # ficium-portal-api — Deal booking (portal channel)
 #
-#   GET  /pipelines/{id}/booking   the booking, or 404 if not recorded yet  (inst:pipeline)
+#   GET  /pipelines/{id}/booking   the booking, or 404 if not recorded yet  (inst:pipeline or inst:booking)
 #   POST /pipelines/{id}/booking   record it                                 (inst:booking)
 #   PUT  /pipelines/{id}/booking   correct it (audited with previous values) (inst:booking)
-#   GET  /pipelines/{id}/booking/requirements  which fee inputs the booking needs (inst:pipeline)
+#   GET  /pipelines/{id}/booking/requirements  which fee inputs the booking needs (as above)
 #   POST /pipelines/{id}/booking/closure       the account ended (clawback window) (inst:booking)
 #
 # The bank's own systems use /v1/pipeline/{id}/booking instead (API key,
@@ -29,13 +29,14 @@ from ..core.booking import (
     record_closure,
 )
 from ..core.db import service_session
-from ..deps import current_claims, require_module, tenant_conn
+from ..deps import current_claims, refuse_viewer, require_module, require_permission, tenant_conn
 
 router = APIRouter(
     prefix="/pipelines",
     tags=["booking"],
     dependencies=[Depends(require_module("pipeline"))],
 )
+_READS = [Depends(require_permission("inst:pipeline", "inst:booking"))]
 
 
 def _iid(claims: dict[str, Any]) -> str:
@@ -52,9 +53,10 @@ def _require_booking_permission(conn: Session, claims: dict[str, Any]) -> None:
     modules = list(row.modules) if row and row.modules else []
     if not has_booking_permission(modules, claims.get("user_role")):
         raise HTTPException(status_code=403, detail="Requires 'inst:booking'.")
+    refuse_viewer(claims)
 
 
-@router.get("/{pipeline_id}/booking")
+@router.get("/{pipeline_id}/booking", dependencies=_READS)
 def read_booking(
     pipeline_id: str,
     conn: Session = Depends(tenant_conn),
@@ -100,7 +102,7 @@ def correct_booking(
     return _write(pipeline_id, body, conn, claims, correction=True)
 
 
-@router.get("/{pipeline_id}/booking/requirements")
+@router.get("/{pipeline_id}/booking/requirements", dependencies=_READS)
 def booking_requirements(
     pipeline_id: str,
     conn: Session = Depends(tenant_conn),

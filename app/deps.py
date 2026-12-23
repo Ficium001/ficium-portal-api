@@ -35,6 +35,7 @@ from .core.member_context import NotAMember, member_claims
 from .core.problems import Problem
 from .core.ratelimit import charge_caller
 from .core.realms import realm_for_origin
+from .core.roles import INSTITUTION_ADMIN_ROLES, MODULE_LABELS
 from .core.security import TokenError, verify_token
 
 
@@ -182,6 +183,40 @@ def require_module(module_key: str):
                 status_code=403,
                 detail=f"Your institution is not licensed for the '{module_key}' module.",
             )
+        return claims
+    return _check
+
+
+def may(claims: dict[str, Any], *module_keys: str) -> bool:
+    """Whether this person's group opens one of these. Administrators may always."""
+    mine = claims.get("module_permissions") or []
+    return (claims.get("user_role") in INSTITUTION_ADMIN_ROLES or "*" in mine
+            or any(k in mine for k in module_keys))
+
+
+def refuse_viewer(claims: dict[str, Any]) -> None:
+    """A view-only member reads and never writes, whatever their group opens."""
+    if claims.get("member_role") == "viewer":
+        raise HTTPException(status_code=403,
+                            detail="Your role is view only, so you can't make changes.")
+
+
+def require_permission(*module_keys: str, write: bool = False):
+    """Dependency factory: what this person's group opens, next to what the bank is licensed
+    for (require_module). Any one of the keys is enough (may), and the refusal names the first.
+    `write` also refuses view-only members.
+
+    Usage:
+        @router.post("/{id}/close",
+                     dependencies=[Depends(require_permission("inst:pipeline", write=True))])
+    """
+    def _check(claims: dict[str, Any] = Depends(current_claims)) -> dict[str, Any]:
+        if not may(claims, *module_keys):
+            raise HTTPException(status_code=403, detail=(
+                f"You need access to {MODULE_LABELS[module_keys[0]]} for this. "
+                "An administrator can add it to your group."))
+        if write:
+            refuse_viewer(claims)
         return claims
     return _check
 

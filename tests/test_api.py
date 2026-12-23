@@ -557,7 +557,7 @@ class TestDelegationEndpoints:
         from every admin-bypass check."""
         app.dependency_overrides[current_claims] = _claims_override(institution_claims())
         app.dependency_overrides[tenant_conn] = _conn_override(
-            fetchone=SimpleNamespace(id=uuid.uuid4())
+            fetchone=SimpleNamespace(id=uuid.uuid4(), status="pending", control="four_eyes")
         )
         try:
             r = TestClient(app, raise_server_exceptions=False).post(
@@ -571,7 +571,7 @@ class TestDelegationEndpoints:
                 },
             )
             assert r.status_code == 200
-            assert "id" in r.json()
+            assert r.json()["pending"] is True, "a second administrator approves it (db/122)"
         finally:
             app.dependency_overrides.clear()
 
@@ -635,7 +635,9 @@ class TestDelegationEndpoints:
         finally:
             app.dependency_overrides.clear()
 
-    def test_revoke_delegation_admin_ok(self, auth_client):
+    def test_revoke_delegation_admin_ok(self, auth_client, monkeypatch):
+        monkeypatch.setattr("app.api.approval_engine.service_session",
+                            contextmanager(_conn_override()))
         r = auth_client.delete(f"/approval-engine/delegations/{uuid.uuid4()}")
         assert r.status_code == 200
         assert r.json()["ok"] is True

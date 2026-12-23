@@ -149,7 +149,7 @@ def _db(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> _Conn:
 def _row(admin: bool, modules: list[str] | None = None) -> dict:
     return {"member_id": "m-1", "institution_id": IID, "is_admin": admin,
             "modules": modules if modules is not None else ["inst:documents"],
-            "keycloak_realm": None}
+            "member_role": "viewer", "keycloak_realm": None}
 
 
 def test_bank_admin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,9 +169,10 @@ def test_other_members_get_module_access_only(monkeypatch: pytest.MonkeyPatch) -
 def test_claims_in_the_token_cannot_choose_bank_or_role(monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [_row(False)])
     c = member_context.member_claims({"sub": SUB, "institution_id": str(uuid.uuid4()),
-                                      "user_role": "super_admin", "module_permissions": ["*"]})
+                                      "user_role": "super_admin", "module_permissions": ["*"],
+                                      "member_role": "checker"})
     assert c["institution_id"] == IID and c["user_role"] == "member"
-    assert c["module_permissions"] == ["inst:documents"]
+    assert c["module_permissions"] == ["inst:documents"] and c["member_role"] == "viewer"
 
 
 @pytest.mark.parametrize("rows", [[], [_row(True), _row(False)]])

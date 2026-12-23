@@ -104,18 +104,18 @@ Module-gated routes carry a `require_module(...)` dependency and return **403** 
 |---|---|---|---|
 | `GET` | `/approval-engine/committees` | — | Approval committees |
 | `POST` | `/approval-engine/committees` | — | Create a committee with quorum and tie-break rules |
-| `POST` | `/approval-engine/committees/{committee_id}/members` | — | Add a member (voting or observer) |
-| `DELETE` | `/approval-engine/committees/{committee_id}/members/{member_row_id}` | — | End a membership (sets `valid_to`) |
+| `POST` | `/approval-engine/committees/{committee_id}/members` | — | Ask to add a member; a second administrator approves (db/122) |
+| `DELETE` | `/approval-engine/committees/{committee_id}/members/{member_row_id}` | — | Ask to end a membership; a second administrator approves |
 | `GET` | `/approval-engine/delegations` | — | Delegations of authority |
-| `POST` | `/approval-engine/delegations` | — | Delegate approval authority for a bounded period |
+| `POST` | `/approval-engine/delegations` | — | Ask to delegate approval authority; a second administrator approves |
 | `DELETE` | `/approval-engine/delegations/{delegation_id}` | — | Revoke a delegation early |
 | `GET` | `/approval-engine/templates` | — | Templates |
 | `POST` | `/approval-engine/templates` | — | Create a template |
 | `POST` | `/approval-engine/templates/{template_id}/activate` | — | Publish a draft approval template |
 | `GET` | `/approval-engine/doa-rules` | — | Delegation-of-authority routing rules |
-| `POST` | `/approval-engine/doa-rules` | — | Create a routing rule (lowest priority number wins) |
+| `POST` | `/approval-engine/doa-rules` | — | Ask to add a routing rule (lowest priority number wins); a second administrator approves |
 | `POST` | `/approval-engine/doa-rules/simulate` | — | Dry-run routing without creating an instance |
-| `POST` | `/approval-engine/route` | — | Route an entity into an approval chain |
+| `POST` | `/approval-engine/route` | — | Route an entity into an approval chain (never a deal: that is sent from its credit stage) |
 | `GET` | `/approval-engine/inbox` | — | Stages awaiting the caller's action, incl. delegated |
 | `POST` | `/approval-engine/instances/{instance_id}/actions` | — | Approve / reject / abstain on a stage |
 | `POST` | `/approval-engine/instances/{instance_id}/withdraw` | — | Withdraw an in-flight approval |
