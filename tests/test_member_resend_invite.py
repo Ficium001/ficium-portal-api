@@ -77,12 +77,12 @@ def env(monkeypatch: pytest.MonkeyPatch):
     return state
 
 
-async def call(row: Any, claims: dict = ADMIN) -> dict:
-    return await members.resend_member_invite(MID, claims=claims, conn=Tenant(row))
+def call(row: Any, claims: dict = ADMIN) -> dict:
+    return members.resend_member_invite(MID, claims=claims, conn=Tenant(row))
 
 
-async def test_sends_the_new_user_email_and_audits_it(env) -> None:
-    out = await call(member())
+def test_sends_the_new_user_email_and_audits_it(env) -> None:
+    out = call(member())
     assert out["email_sent"] is True
     assert env["dir"].sent == [(UID, True)]
     sql = env["svc"].sql
@@ -97,33 +97,33 @@ async def test_sends_the_new_user_email_and_audits_it(env) -> None:
     (member(active=False), ADMIN, 409),                      # deactivated
     (member(auth_user_id=None), ADMIN, 409),                 # no sign-in
 ])
-async def test_refusals(env, row, claims, status) -> None:
+def test_refusals(env, row, claims, status) -> None:
     with pytest.raises(HTTPException) as e:
-        await call(row, claims)
+        call(row, claims)
     assert e.value.status_code == status
     assert env["dir"].sent == []
 
 
-async def test_already_activated_users_get_a_reset_not_an_invite(env) -> None:
+def test_already_activated_users_get_a_reset_not_an_invite(env) -> None:
     env["dir"] = Dir(password_set=True)
     with pytest.raises(HTTPException) as e:
-        await call(member())
+        call(member())
     assert e.value.status_code == 409 and "password reset" in e.value.detail
     assert env["dir"].sent == []
 
 
-async def test_one_email_per_cooldown(env) -> None:
+def test_one_email_per_cooldown(env) -> None:
     env["svc"] = Svc(recent=True)
     with pytest.raises(HTTPException) as e:
-        await call(member())
+        call(member())
     assert e.value.status_code == 429
     assert env["dir"].sent == []
 
 
-async def test_failed_email_is_reported_and_not_audited_as_sent(env) -> None:
+def test_failed_email_is_reported_and_not_audited_as_sent(env) -> None:
     env["dir"] = Dir(fail="email_not_sent")
     with pytest.raises(HTTPException) as e:
-        await call(member())
+        call(member())
     assert e.value.status_code == 502
     assert not any("INSERT INTO audit.event" in s for s in env["svc"].sql)
 

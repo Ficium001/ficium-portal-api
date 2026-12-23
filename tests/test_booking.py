@@ -16,19 +16,20 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import DBAPIError
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 
 from app.core import booking as svc  # noqa: E402
-from app.deps import api_or_jwt_claims, current_claims, tenant_conn  # noqa: E402
+from app.deps import api_key_claims, current_claims, tenant_conn  # noqa: E402
 from app.main import app  # noqa: E402
 
 INST = "31b3ee32-2864-4875-8920-cc5f27240971"
 USER = "4224540d-d59c-4584-8271-cb6ef24c472d"
 DEAL = "5a0c7c1e-1111-4222-8333-944455556666"
+STAGE = "6b1d8d2f-2222-4333-8444-a55566667777"
 
 BODY = {
     "core_reference": "LN-2026-0001", "booked_on": "2026-10-15", "disbursed_amount": "950000.00",
@@ -145,40 +146,56 @@ def test_permission(modules: list[str] | None, role: str, ok: bool) -> None:
     assert svc.has_booking_permission(modules, role) is ok
 
 
-def _record(session: FakeSession, **over: Any) -> tuple[dict[str, Any], BackgroundTasks]:
-    bg = BackgroundTasks()
+Sent = list[tuple[str, dict[str, Any]]]
+
+
+@contextmanager
+def _events(session: FakeSession):
+    """What is queued for the bank's webhooks. Only before the commit: the event is part of the
+    same transaction."""
+    sent: Sent = []
+
+    def queue(conn: Any, institution_id: str, event: str, data: dict[str, Any]) -> None:
+        assert conn is session and institution_id == INST and not session.committed
+        sent.append((event, data))
+
+    with patch("app.core.booking.queue_event", queue):
+        yield sent
+
+
+def _record(session: FakeSession, **over: Any) -> tuple[dict[str, Any], Sent]:
     kwargs: dict[str, Any] = dict(
         institution_id=INST, pipeline_id=DEAL, body=svc.BookingInput(**BODY), source="portal",
-        actor_id=USER, actor_email="a@b.mu", api_key_id=None, correction=False, background=bg,
+        actor_id=USER, actor_email="a@b.mu", api_key_id=None, correction=False,
     )
     kwargs.update(over)
-    return svc.record_booking(session, **kwargs), bg  # type: ignore[arg-type]
+    with _events(session) as sent:
+        return svc.record_booking(session, **kwargs), sent  # type: ignore[arg-type]
 
 
 def test_record_writes_audit_and_notification_then_queues_webhook() -> None:
     s = FakeSession(fn_result={"booking": BOOKING, "previous": None,
                                "commission_status": "pending"})
-    booking, bg = _record(s)
+    booking, sent = _record(s)
     assert booking["core_reference"] == "LN-2026-0001"
     assert s.committed
     assert any("portal_notifications" in q for q in s.sql)
     assert any("audit.event" in q for q in s.sql)
-    assert len(bg.tasks) == 1
-    assert bg.tasks[0].args[1] == "deal.booked"
+    assert [e for e, _ in sent] == ["deal.booked"]
 
 
 def test_correction_fires_correction_event() -> None:
     s = FakeSession(fn_result={"booking": BOOKING, "previous": BOOKING,
                                "commission_status": "pending"})
-    _, bg = _record(s, correction=True)
-    assert bg.tasks[0].args[1] == "deal.booking_corrected"
+    _, sent = _record(s, correction=True)
+    assert [e for e, _ in sent] == ["deal.booking_corrected"]
 
 
 def test_fee_inputs_reach_the_booking_function() -> None:
     s = FakeSession(fn_result={"booking": BOOKING, "previous": None,
                                "commission_status": "pending"})
     body = svc.BookingInput(**{**BODY, "monthly_amount": "500.00", "term_months": 24})
-    _, bg = _record(s, body=body)
+    _record(s, body=body)
     assert str(s.params["monthly"]) == "500.00" and s.params["term"] == 24
     assert any("CAST(:monthly AS numeric), CAST(:term AS integer)" in q for q in s.sql)
 
@@ -190,14 +207,13 @@ def test_fee_inputs_default_to_none() -> None:
     assert s.params["monthly"] is None and s.params["term"] is None
 
 
-def _close(session: FakeSession) -> tuple[dict[str, Any], BackgroundTasks]:
-    bg = BackgroundTasks()
-    out = svc.record_closure(
-        session, institution_id=INST, pipeline_id=DEAL,  # type: ignore[arg-type]
-        body=svc.ClosureInput(closed_on="2026-11-20", reason="client stopped the plan"),
-        source="api", actor_id=None, actor_email=None, api_key_id="k-1", background=bg,
-    )
-    return out, bg
+def _close(session: FakeSession) -> tuple[dict[str, Any], Sent]:
+    with _events(session) as sent:
+        return svc.record_closure(
+            session, institution_id=INST, pipeline_id=DEAL,  # type: ignore[arg-type]
+            body=svc.ClosureInput(closed_on="2026-11-20", reason="client stopped the plan"),
+            source="api", actor_id=None, actor_email=None, api_key_id="k-1",
+        ), sent
 
 
 CLOSED = {**BOOKING, "closed_on": "2026-11-20", "closure_reason": "client stopped the plan"}
@@ -206,15 +222,15 @@ CLOSED = {**BOOKING, "closed_on": "2026-11-20", "closure_reason": "client stoppe
 def test_closure_audits_the_clawback_but_does_not_return_it() -> None:
     clawback = {"amount": -250.0, "currency": "MUR", "effective_on": "2026-11-20"}
     s = FakeSession(fn_result={"booking": CLOSED, "clawback": clawback})
-    out, bg = _close(s)
+    out, sent = _close(s)
     assert "clawback" not in out and out["closed_on"] == "2026-11-20"
     audit_params = s.params  # last captured is the function call; check the SQL text instead
     assert audit_params["source"] == "api" and audit_params["key"] == "k-1"
     assert any("'deal.booking_closed'" in q for q in s.sql)
     assert any("'booking_closed'" in q and "portal_notifications" in q for q in s.sql)
     assert s.committed
-    assert bg.tasks[0].args[1] == "deal.booking_closed"
-    assert "clawback" not in bg.tasks[0].args[2]
+    [(event, data)] = sent
+    assert event == "deal.booking_closed" and "clawback" not in data
 
 
 def test_closure_rule_violation_rolls_back() -> None:
@@ -273,7 +289,7 @@ def _portal(modules: list[str], fn_result: Any = None):
     try:
         with patch("app.deps.service_session", service), \
              patch("app.api.booking.service_session", service), \
-             patch("app.core.booking.dispatch_event"):
+             patch("app.core.booking.queue_event"):
             yield TestClient(app, raise_server_exceptions=False), session
     finally:
         app.dependency_overrides.clear()
@@ -350,10 +366,10 @@ def _v1(claims: dict[str, Any], modules: list[str] | None = None, fn_result: Any
     def service():
         yield session
 
-    app.dependency_overrides[api_or_jwt_claims] = dep
+    app.dependency_overrides[api_key_claims] = dep
     try:
         with patch("app.api.v1.marketplace._svc", service), \
-             patch("app.core.booking.dispatch_event"):
+             patch("app.core.booking.queue_event"):
             yield TestClient(app, raise_server_exceptions=False), session
     finally:
         app.dependency_overrides.clear()
@@ -405,13 +421,6 @@ def test_v1_requirements() -> None:
     assert r.json() == {"loan_id": DEAL, "requires": {"monthly_amount": False, "term_months": True}}
 
 
-def test_v1_jwt_user_needs_booking_permission() -> None:
-    jwt = {"auth_method": "jwt", "institution_id": INST, "sub": USER, "user_role": "maker"}
-    with _v1(jwt, modules=["inst:pipeline"]) as (client, _):
-        r = client.post(f"/v1/pipeline/{DEAL}/booking", json=BODY)
-    assert r.status_code == 403
-
-
 # ── v1 stage advance (was broken: compared against non-existent statuses) ────
 class _AdvanceSession(FakeSession):
     def __init__(self, stage_status: str, maker_checker: bool, has_next: bool) -> None:
@@ -442,10 +451,10 @@ def _advance(session: _AdvanceSession):
     def service():
         yield session
 
-    app.dependency_overrides[api_or_jwt_claims] = dep
+    app.dependency_overrides[api_key_claims] = dep
     try:
         with patch("app.api.v1.marketplace._svc", service), \
-             patch("app.api.v1.marketplace.dispatch_event"):
+             patch("app.api.v1.marketplace.queue_stage_changed"):
             yield TestClient(app, raise_server_exceptions=False)
     finally:
         app.dependency_overrides.clear()
@@ -454,7 +463,7 @@ def _advance(session: _AdvanceSession):
 def test_v1_advance_completes_active_stage_and_activates_next() -> None:
     s = _AdvanceSession("active", maker_checker=False, has_next=True)
     with _advance(s) as client:
-        r = client.put(f"/v1/pipeline/{DEAL}/stages/s1/advance", json={})
+        r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.status_code == 200, r.text
     assert r.json()["next_stage_id"] == "s2"
     assert any("SET status     = 'active'" in q for q in s.sql)
@@ -464,7 +473,7 @@ def test_v1_advance_completes_active_stage_and_activates_next() -> None:
 def test_v1_advance_sends_maker_checker_stage_for_approval() -> None:
     s = _AdvanceSession("active", maker_checker=True, has_next=True)
     with _advance(s) as client:
-        r = client.put(f"/v1/pipeline/{DEAL}/stages/s1/advance", json={})
+        r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.status_code == 200
     assert r.json()["status"] == "awaiting_approval"
 
@@ -472,20 +481,20 @@ def test_v1_advance_sends_maker_checker_stage_for_approval() -> None:
 def test_v1_advance_last_stage_completes_deal() -> None:
     s = _AdvanceSession("active", maker_checker=False, has_next=False)
     with _advance(s) as client:
-        r = client.put(f"/v1/pipeline/{DEAL}/stages/s1/advance", json={})
+        r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.json()["pipeline_completed"] is True
 
 
 def test_v1_advance_rejects_non_active_stage() -> None:
     s = _AdvanceSession("pending", maker_checker=False, has_next=True)
     with _advance(s) as client:
-        r = client.put(f"/v1/pipeline/{DEAL}/stages/s1/advance", json={})
+        r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.status_code == 409
 
 
 def test_webhook_events_registered() -> None:
-    from app.api.webhooks import _VALID_EVENTS
-    assert {"deal.booked", "deal.booking_corrected", "deal.booking_closed"} <= _VALID_EVENTS
+    from app.core.webhook_events import WEBHOOK_EVENTS
+    assert {"deal.booked", "deal.booking_corrected", "deal.booking_closed"} <= WEBHOOK_EVENTS
 
 
 _ = SimpleNamespace  # keep import for readers extending fakes

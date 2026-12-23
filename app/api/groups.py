@@ -45,7 +45,7 @@ def _row(row) -> dict:
 
 
 @router.get("")
-async def list_groups(
+def list_groups(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """All institution groups for the caller's institution (RLS-scoped)."""
@@ -62,7 +62,7 @@ async def list_groups(
 
 
 @router.get("/pending")
-async def list_pending_group_actions(
+def list_pending_group_actions(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """Pending group changes (four-eyes) for this institution, from governance.action."""
@@ -70,7 +70,7 @@ async def list_pending_group_actions(
 
 
 @router.get("/my-modules")
-async def get_my_modules(
+def get_my_modules(
     conn: Session = Depends(tenant_conn),
 ) -> list[str]:
     """
@@ -88,7 +88,7 @@ async def get_my_modules(
 
 
 @router.get("/my-products")
-async def get_my_products(
+def get_my_products(
     conn: Session = Depends(tenant_conn),
 ) -> list[str]:
     """
@@ -107,7 +107,7 @@ async def get_my_products(
 
 
 @router.get("/licensed-products")
-async def list_licensed_products(
+def list_licensed_products(
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
     """

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -68,7 +68,7 @@ def read_booking(
 
 def _write(
     pipeline_id: str, body: BookingInput, conn: Session, claims: dict[str, Any],
-    correction: bool, background: BackgroundTasks,
+    correction: bool,
 ) -> dict[str, Any]:
     iid = _iid(claims)
     _require_booking_permission(conn, claims)
@@ -76,30 +76,28 @@ def _write(
         return record_booking(
             svc, institution_id=iid, pipeline_id=pipeline_id, body=body, source="portal",
             actor_id=claims.get("sub"), actor_email=claims.get("email"), api_key_id=None,
-            correction=correction, background=background,
+            correction=correction,
         )
 
 
 @router.post("/{pipeline_id}/booking", status_code=201)
 def create_booking(
     pipeline_id: str,
-    background: BackgroundTasks,
     body: BookingInput = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    return _write(pipeline_id, body, conn, claims, correction=False, background=background)
+    return _write(pipeline_id, body, conn, claims, correction=False)
 
 
 @router.put("/{pipeline_id}/booking")
 def correct_booking(
     pipeline_id: str,
-    background: BackgroundTasks,
     body: BookingInput = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    return _write(pipeline_id, body, conn, claims, correction=True, background=background)
+    return _write(pipeline_id, body, conn, claims, correction=True)
 
 
 @router.get("/{pipeline_id}/booking/requirements")
@@ -119,7 +117,6 @@ def booking_requirements(
 @router.post("/{pipeline_id}/booking/closure")
 def close_booking(
     pipeline_id: str,
-    background: BackgroundTasks,
     body: ClosureInput = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
@@ -130,5 +127,4 @@ def close_booking(
         return record_closure(
             svc, institution_id=iid, pipeline_id=pipeline_id, body=body, source="portal",
             actor_id=claims.get("sub"), actor_email=claims.get("email"), api_key_id=None,
-            background=background,
         )

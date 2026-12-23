@@ -1,14 +1,14 @@
 """The webhook event catalog: the one list of events a bank can subscribe to.
 
 Used by:
-  - POST /webhooks (app/api/webhooks.py): a subscription may only name these.
+  - POST and PUT /webhooks (app/api/webhooks.py): an endpoint may only name these.
   - GET /webhooks/events: the portal's Webhooks screen lists these (it used to keep
     its own copy, which fell behind: banks could not pick any deal.* event).
   - tests/test_webhook_events.py: every event the code dispatches must be here,
     so an event can never be sent that nobody is able to subscribe to.
 
-Payload contract for every event: {"event_id", "event_type", ...fields}. Documented in
-docs/API-INTEGRATION-GUIDE.md ("Webhook events").
+Payload contract for every event: {"event_id", "event_type", "occurred_at", ...fields}.
+Documented in docs/API-INTEGRATION-GUIDE.md ("Webhook events").
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ CATALOG: tuple[WebhookEvent, ...] = (
     WebhookEvent("bid.accepted", "Marketplace", "Bid accepted",
                  "A borrower accepted your bid."),
     WebhookEvent("bid.rejected", "Marketplace", "Bid not accepted",
-                 "Your bid expired or the request closed without accepting it."),
+                 "Another bank was chosen, the request closed, or your bid lapsed."),
     WebhookEvent("identity.revealed", "Marketplace", "Identity revealed",
                  "The borrower's identity is available after your bid was accepted."),
     # Deals

@@ -34,7 +34,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..deps import api_or_jwt_claims
+from ..deps import current_claims
 from .db import service_session
 
 log = structlog.get_logger(__name__)
@@ -168,8 +168,7 @@ def resolve_entitlement(institution_id: str, module_code: str) -> Entitlement:
 def require_module(module_code: str):
     """
     Dependency factory — gate a router (or endpoint) on an active module
-    entitlement for the caller's institution. Works for both auth paths
-    (portal JWT and machine API key) via api_or_jwt_claims.
+    entitlement for the signed-in person's institution.
 
     Usage:
         router = APIRouter(
@@ -178,12 +177,12 @@ def require_module(module_code: str):
         )
     """
 
-    def _check(claims: dict[str, Any] = Depends(api_or_jwt_claims)) -> dict[str, Any]:
+    def _check(claims: dict[str, Any] = Depends(current_claims)) -> dict[str, Any]:
         institution_id = claims.get("institution_id")
         if not institution_id:
             raise HTTPException(status_code=403, detail="No institution context in credentials.")
         try:
-            ent = resolve_entitlement(str(institution_id), module_code)
+            resolve_entitlement(str(institution_id), module_code)
         except EntitlementError as e:
             log.info(
                 "entitlement_denied",
@@ -195,7 +194,6 @@ def require_module(module_code: str):
                 status_code=403,
                 detail={"code": e.code, "module": module_code, "message": str(e)},
             ) from e
-        claims["entitlement"] = ent
         return claims
 
     return _check

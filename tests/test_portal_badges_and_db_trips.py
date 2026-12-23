@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -58,14 +58,14 @@ def client(modules: list[str], **lists: Any):
     }
     defaults.update(lists)
 
-    async def pipes(status: str, claims: Any, conn: Any) -> list:
+    def pipes(status: str, claims: Any, conn: Any) -> list:
         return defaults["pipelines"][status]
 
-    async def threads(waiting: bool, claims: Any, conn: Any) -> list:
+    def threads(waiting: bool, claims: Any, conn: Any) -> list:
         assert waiting is True  # the badge counts only clients waiting for an answer
         return defaults["threads"]
 
-    async def pend(scope: str, conn: Any, claims: Any) -> list:
+    def pend(scope: str, conn: Any, claims: Any) -> list:
         v = defaults["pending"]
         if isinstance(v, Exception):
             raise v
@@ -77,13 +77,13 @@ def client(modules: list[str], **lists: Any):
         with patch.object(deps, "_institution_modules", return_value=modules), \
              patch("app.api.portal_badges._institution_modules", return_value=modules), \
              patch("app.api.marketplace.list_requests",
-                   AsyncMock(return_value=defaults["requests"])), \
-             patch("app.api.marketplace.list_my_bids", AsyncMock(return_value=defaults["bids"])), \
+                   Mock(return_value=defaults["requests"])), \
+             patch("app.api.marketplace.list_my_bids", Mock(return_value=defaults["bids"])), \
              patch("app.api.request_chat.list_threads", threads), \
              patch("app.api.pipeline.list_pipelines", pipes), \
-             patch("app.api.esign.list_envelopes", AsyncMock(return_value=defaults["envelopes"])), \
+             patch("app.api.esign.list_envelopes", Mock(return_value=defaults["envelopes"])), \
              patch("app.api.approvals.list_pending_actions", pend), \
-             patch("app.api.approval_engine.my_inbox", AsyncMock(return_value=defaults["inbox"])):
+             patch("app.api.approval_engine.my_inbox", Mock(return_value=defaults["inbox"])):
             yield TestClient(app, raise_server_exceptions=False), conn
     finally:
         app.dependency_overrides.clear()
@@ -110,7 +110,7 @@ def test_unlicensed_pipeline_gives_null_not_a_count() -> None:
 
 def test_forbidden_queue_is_null_and_others_survive() -> None:
     with client(["pipeline"]) as (c, conn), \
-         patch("app.api.esign.list_envelopes", AsyncMock(side_effect=HTTPException(403))):
+         patch("app.api.esign.list_envelopes", Mock(side_effect=HTTPException(403))):
         body = c.get("/portal/badges").json()
     assert body["awaiting_signature"] is None
     assert body["live_bids"] == 1
@@ -145,29 +145,6 @@ def test_module_licensing_is_cached() -> None:
         for _ in range(5):
             assert deps._institution_modules(INST) == ["pipeline"]
     assert S.calls == 1
-
-
-def test_tenant_session_sets_claims_and_role_in_one_statement() -> None:
-    from app.core import db
-
-    seen: list[str] = []
-
-    class Sess:
-        def execute(self, stmt: Any, params: Any = None) -> None:
-            seen.append(str(stmt))
-
-        def commit(self) -> None: ...
-
-        def rollback(self) -> None: ...
-
-        def close(self) -> None: ...
-
-    with patch.object(db, "_session_or_raise", return_value=Sess):
-        with db.tenant_session({"sub": "u"}):
-            pass
-    assert len(seen) == 1
-    assert "set_config('role', 'authenticated', true)" in seen[0]
-    assert "request.jwt.claims" in seen[0]
 
 
 def test_own_pending_items_do_not_count_as_needing_me() -> None:

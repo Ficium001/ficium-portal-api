@@ -1,6 +1,6 @@
 # ficium-portal-api — Architecture
 
-_Last updated: 1 July 2026_
+_Last updated: 23 December 2026 (API keys, sessions, webhooks; the rest 1 July 2026)_
 
 The portable data API for the Ficium Portal and the primary integration point for institution bank systems. It verifies ficium-auth RS256 tokens (portal users) and institution API keys (machine-to-machine), enforces RLS, and manages the full marketplace + pipeline lifecycle. For the full platform picture, see `ficium-portal/ARCHITECTURE.md`.
 
@@ -26,10 +26,10 @@ app/
               documents, benefits, pipeline, pipeline_templates, notifications,
               admin, auth_provision, public,
               api_keys, webhooks,          ← key management
-              v1/marketplace               ← /v1/ public API
+              v1/marketplace, v1/docs      ← /v1, the bank API
   core/       config.py, db.py, security.py (JWT),
-              api_keys.py (key verification), webhooks.py (dispatcher)
-  deps.py     current_claims / api_key_claims / api_or_jwt_claims / require_scope
+              api_keys.py (key verification), webhooks.py (queue + sender)
+  deps.py     current_claims (people) / api_key_claims (bank systems) / require_scope
   main.py     app + router wiring
 db/
   000_auth_shim.sql, 001_workflow.sql, 003_expiry_notify.sql, 004_accept_bid_reveal.sql
@@ -59,11 +59,11 @@ docs/
                │                                                   │
                │  /api-keys   /webhooks   /v1/*                   │
                │  api_keys.py — SHA-256 key lookup                │
-               │  webhooks.py — HMAC-signed delivery, retry       │
+               │  webhooks.py — queue, signed delivery, retry     │
                │                                                   │
                │  /institutions  /members  /marketplace  etc.      │
                │  security.py — RS256 JWT + JWKS cache            │
-               │  deps.py — api_or_jwt_claims / require_scope     │
+               │  deps.py — current_claims / api_key_claims       │
                │  tenant_session() — SET jwt.claims + ROLE        │
                └──────────┬──────────────────────┬───────────────┘
                           │                      │
@@ -113,12 +113,12 @@ borrower app goes through the signed integration contract (`ficium-integration`)
 1. Key format: `fic_live_<64 hex chars>` (32 random bytes).
 2. SHA-256(raw_key) → lookup in `institution.api_key.key_hash`.
 3. Validate: `active=true`, `mc_status='approved'`, `revoked_at IS NULL`, `expires_at > now()`.
-4. Update `last_used_at` + `last_used_ip` (best-effort, non-blocking).
+4. The bank is not suspended, and `last_used_at` + `last_used_ip` are updated (at most once a minute).
 5. Return `{institution_id, scopes, key_id, auth_method="api_key"}`.
 
-`deps.api_or_jwt_claims()` detects the path by prefix (`fic_live_` → key, anything else → JWT) and returns a unified claims dict. `deps.require_scope("scope")` is a dependency factory that gate-checks scope for API key callers (JWT callers bypass scope checks — they have full portal access).
+`deps.api_key_claims()` accepts keys only and `deps.current_claims()` people only. `deps.require_scope("scope")` names what a `/v1` route needs.
 
-Keys require maker-checker approval before activation. Raw key never stored — only SHA-256 hash. Shown to the user exactly once at creation.
+An administrator asks for a key and a second administrator approves it (`institution.request_api_key`, `governance.approve_action`, db/116). Only the SHA-256 hash is stored; the key is shown once.
 
 ---
 
@@ -127,33 +127,36 @@ Keys require maker-checker approval before activation. Raw key never stored — 
 | Session | DSN variable | Role | RLS | When used |
 |---------|-------------|------|-----|-----------|
 | `tenant_session(claims)` | `DATABASE_URL` | `authenticated` | Enforced | All institution data routes (JWT path) |
-| `service_session()` | `DATABASE_URL` | `postgres` | Bypassed | API key routes, webhooks, admin, s2s |
+| `service_session()` | `DATABASE_URL` | `portal_service` | Bypassed | API key routes, webhooks, admin, s2s |
 
 API key routes use `service_session()` with explicit `WHERE institution_id = :iid` filtering from claims — the equivalent of RLS but at the SQL layer, since API keys don't carry JWT claims for `auth.uid()`.
 
+The role lasts for one transaction, so `_session()` takes it again at the start of each one: code that commits and carries on keeps its caller's rights, and the login itself (`portal_api`) has none.
+
+**Nothing may wait for the database on the event loop.** Sessions are synchronous, so routes and helpers that use one are `def` (FastAPI runs them in a thread); `async def` code hands the work over with `run_in_threadpool`, and a `def` route calls an async helper through `core/aio.py`. `tests/test_no_db_on_event_loop.py` checks it. There are two pools, one for the connection a request holds and one for short sessions inside it, so a request never waits for a connection it holds itself.
+
 ---
 
-## 6. Webhook dispatcher
+## 6. Webhooks
 
-`app/core/webhooks.py` — `dispatch_event(institution_id, event_type, payload)`:
+`app/core/webhooks.py`:
 
 ```
-dispatch_event("f192050a-...", "bid.accepted", {...})
-  → service_session()
-  → SELECT institution.webhook WHERE institution_id=? AND event_types @> [event_type] AND active=true
-  → asyncio.gather(*[_fire_single(wh, ...) for wh in webhooks])
-      → HMAC-SHA256(signing_secret, payload_bytes) → X-Ficium-Signature-256
-      → POST endpoint_url (timeout=webhook.timeout_ms)
-      → on failure: sleep 5s/25s/125s, retry up to retry_max
-      → INSERT institution.webhook_delivery (status, attempts, response_status, ...)
-      → UPDATE institution.webhook (last_fired_at, failure_count)
-      → if failure_count >= 10: SET active=false
+queue_event(conn, institution_id, "deal.booked", {...})     in the change's own transaction
+  → institution.queue_webhook_event(): one institution.webhook_delivery row per approved endpoint
+    that wants the event; status pending
+
+run_forever()                                               every 2 s, on every replica
+  → claim(): due rows, FOR UPDATE SKIP LOCKED, leased for 60 s; healthy endpoints first,
+             5 at a time per endpoint, 1 while it is failing
+  → POST to the address that was just checked (core/ssrf.py), signed over id, time and body
+  → finish(): delivered, or next_retry_at (10 attempts in about 3 days)
+              30 minutes without success → administrators told; 3 days → switched off, told again
+              an endpoint that answers again gets everything that waited at once
+  → tidy(): gives up events that waited 7 days for a paused endpoint, drops the log after 90 days
 ```
 
-Called with `asyncio.create_task()` so delivery is fire-and-forget from the API response. Current event emission points:
-- `POST /v1/bids` → `bid.accepted` (confirmation to LOS after successful submission)
-- `PUT /v1/pipeline/.../advance` → `pipeline.stage_changed`
-- `POST /integration/v1/acceptances` → `bid.accepted` (winning institution notified)
+A process that dies mid-send loses nothing: its lease ends and another takes the row. The receiver recognises a repeat by `webhook-id`. `bid.rejected` is queued by a trigger on `marketplace.bid`, because bids are closed in the database.
 
 ---
 
@@ -161,12 +164,12 @@ Called with `asyncio.create_task()` so delivery is fire-and-forget from the API 
 
 All routes under `/v1/` form a stable, versioned contract for institution integrations. Breaking changes will go under `/v2/`. Key design properties:
 
-- Accepts API key **or** JWT (unified via `api_or_jwt_claims`)
+- API keys only; people use the portal's own routes, where their group's permissions apply
 - Scope-gated at the dependency layer (`require_scope`)
 - Server-enforced compliance check on bid submission (`product_config` lookup)
 - Explicit `WHERE institution_id` filtering throughout (no RLS reliance for API key callers)
-- Fires webhooks on state changes
-- OpenAPI spec auto-generated at `/docs` and `/openapi.json`
+- Queues webhooks in the transaction of the change they report
+- Its own reference at `/v1/docs` and `/v1/openapi.json`; `/docs` (every route) in development only
 
 ---
 
@@ -181,7 +184,7 @@ Bid submission (API key path — LOS):
   POST /v1/bids
   → compliance gate (product_config check)
   → INSERT marketplace.bid
-  → dispatch_event(bid.accepted)
+  → 201, or 202 while a second person in the bank must approve
 
 Bid submission (JWT path — portal human):
   POST /marketplace/bids
@@ -196,13 +199,13 @@ Bid acceptance (borrower):
       bid → accepted, others → rejected
       request → accepted, bid_acceptance PII row
       pipeline created from institution.pipeline_template
-  → dispatch_event(bid.accepted) → institution webhook
+  → queue_event(bid.accepted) → institution webhook
 
 Pipeline advance (LOS):
   PUT /v1/pipeline/{id}/stages/{sid}/advance
-  → stage: in_progress → completed
-  → next stage: pending → in_progress (or pipeline completed)
-  → dispatch_event(pipeline.stage_changed)
+  → stage: active → completed
+  → next stage: pending → active (or pipeline completed)
+  → queue_event(pipeline.stage_changed)
 
 Bid window close:
   Maintenance loop (in-process, app/maintenance.py; needs MAINTENANCE_CLOSE_EXPIRED_ENABLED=true)

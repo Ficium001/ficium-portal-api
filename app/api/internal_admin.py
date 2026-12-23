@@ -48,12 +48,14 @@ from typing import Any
 import ficium_contract as fc
 import structlog
 from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core import api_traffic
+from ..core.aio import run_async
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
@@ -229,7 +231,7 @@ def _q_documents_list(conn: Session, args: dict, actor: str) -> list[dict]:
     return [dict(r._mapping) for r in rows]
 
 
-async def _q_document_download(conn: Session, args: dict, actor: str) -> dict:
+def _q_document_download(conn: Session, args: dict, actor: str) -> dict:
     from ..core.storage import storage_signed_url
 
     doc_id = _uuid(args.get("doc_id"), "doc_id")
@@ -241,7 +243,7 @@ async def _q_document_download(conn: Session, args: dict, actor: str) -> dict:
     # Viewing a bank's compliance document is itself recorded.
     _audit(conn, actor, "compliance.document_viewed", "institution_doc", doc_id,
            str(row.institution_id), {})
-    return {"url": await storage_signed_url(row.storage_path, 300), "file_name": row.file_name}
+    return {"url": run_async(storage_signed_url, row.storage_path, 300), "file_name": row.file_name}
 
 
 # ── Required documents and staff uploads (db/087) ─────────────────────────────
@@ -290,7 +292,7 @@ def _staff_upload_prefix(iid: str, doc_type_id: str) -> str:
     return f"{iid}/staff/{doc_type_id}/"
 
 
-async def _q_document_upload_url(conn: Session, args: dict, actor: str) -> dict:
+def _q_document_upload_url(conn: Session, args: dict, actor: str) -> dict:
     """A one-time link for Ficium staff to upload a bank's document straight to storage.
     Nothing is recorded as the bank's document until document.register."""
     from ..core.storage import storage_signed_upload_url
@@ -304,7 +306,7 @@ async def _q_document_upload_url(conn: Session, args: dict, actor: str) -> dict:
     _institution_exists(conn, iid)
     _active_doc_type(conn, dt)
     path = f"{_staff_upload_prefix(iid, dt)}{uuid.uuid4()}.{ext}"
-    return await storage_signed_upload_url(path, upsert=False)
+    return run_async(storage_signed_upload_url, path, upsert=False)
 
 
 def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
@@ -556,23 +558,25 @@ SYNC_QUERIES: dict[str, Callable[[Session, dict, str], Any]] = {
     "commission.statement": _q_commission_statement,
     "products.list": _q_products_list,
     "traffic.overview": _q_traffic_overview,
+    "document.download": _q_document_download,
+    "document.upload_url": _q_document_upload_url,
 }
+
+
+def _run_query(op: str, args: dict, actor: str) -> Any:
+    handler = SYNC_QUERIES.get(op)
+    if handler is None:
+        raise ChannelError(404, "unknown_op")
+    with service_session() as conn:
+        return handler(conn, args, actor)
 
 
 @router.post("/query", response_model=None)
 async def query(request: Request) -> JSONResponse:
     try:
         _, body, claims = await _authenticate(request)
-        op = body["op"]
-        with service_session() as conn:
-            if op == "document.download":
-                result = await _q_document_download(conn, body["args"], claims["sub"])
-            elif op == "document.upload_url":
-                result = await _q_document_upload_url(conn, body["args"], claims["sub"])
-            elif op in SYNC_QUERIES:
-                result = SYNC_QUERIES[op](conn, body["args"], claims["sub"])
-            else:
-                raise ChannelError(404, "unknown_op")
+        # An AnyIO worker thread (not asyncio.to_thread): the document queries call run_async.
+        result = await run_in_threadpool(_run_query, body["op"], body["args"], claims["sub"])
         return JSONResponse(status_code=200, content={"data": _jsonable(result)})
     except ChannelError as e:
         return _err(e.status, e.code, e.detail)

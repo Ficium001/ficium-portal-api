@@ -31,13 +31,13 @@ from decimal import Decimal
 from typing import Any
 
 import structlog
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from .webhooks import dispatch_event
+from .webhooks import queue_event
 
 log = structlog.get_logger()
 
@@ -163,10 +163,9 @@ def record_booking(
     actor_email:    str | None,
     api_key_id:     str | None,
     correction:     bool,
-    background:     BackgroundTasks,
 ) -> dict[str, Any]:
-    """Record (or correct) the booking, audit + notify in the same transaction,
-    commit, then queue the webhook to run after the response."""
+    """Record (or correct) the booking, with its audit entry, notification and webhook event,
+    in one transaction."""
     try:
         result = conn.execute(
             text("""
@@ -231,9 +230,7 @@ def record_booking(
             }, default=str),
         },
     )
-    conn.commit()
-
-    background.add_task(dispatch_event, institution_id, action, {
+    queue_event(conn, institution_id, action, {
         "loan_id":          pipeline_id,
         "core_reference":   booking["core_reference"],
         "booked_on":        booking["booked_on"],
@@ -243,6 +240,7 @@ def record_booking(
         "term_months":      booking.get("term_months"),
         "source":           source,
     })
+    conn.commit()
     log.info("deal_booking_recorded", pipeline_id=pipeline_id, source=source, correction=correction)
 
     return booking
@@ -258,7 +256,6 @@ def record_closure(
     actor_id:       str | None,
     actor_email:    str | None,
     api_key_id:     str | None,
-    background:     BackgroundTasks,
 ) -> dict[str, Any]:
     """Record that the booked account ended. Any clawback is Ficium-side only:
     it goes to the audit trail, not back to the bank's caller."""
@@ -317,15 +314,14 @@ def record_closure(
             }, default=str),
         },
     )
-    conn.commit()
-
-    background.add_task(dispatch_event, institution_id, "deal.booking_closed", {
+    queue_event(conn, institution_id, "deal.booking_closed", {
         "loan_id":        pipeline_id,
         "core_reference": booking["core_reference"],
         "closed_on":      booking["closed_on"],
         "reason":         booking["closure_reason"],
         "source":         source,
     })
+    conn.commit()
     log.info("deal_booking_closed", pipeline_id=pipeline_id, source=source,
              clawback=bool(result.get("clawback")))
     return booking

@@ -115,7 +115,7 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
 
 def _accept(
     idem: str, body_hash: str, body: dict[str, Any]
-) -> tuple[int, dict[str, Any], dict[str, Any] | None]:
+) -> tuple[int, dict[str, Any]]:
     with service_session() as conn:
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": "acceptance:" + idem}
@@ -129,9 +129,11 @@ def _accept(
         ).fetchone()
         if prev is not None:
             if prev.body_sha256 != body_hash:
-                return 409, _e("idempotency_key_reused", "Same key, different body."), None
-            return int(prev.status_code), dict(prev.response), None
+                return 409, _e("idempotency_key_reused", "Same key, different body.")
+            return int(prev.status_code), dict(prev.response)
         status, payload, result = _decide(conn, body)
+        if status == 200 and result is not None:
+            after_acceptance(conn, result, body["request_id"], body["bid_id"])
         conn.execute(
             text(
                 "INSERT INTO integration.acceptance_log "
@@ -147,7 +149,7 @@ def _accept(
                 "r": json.dumps(payload, default=str),
             },
         )
-        return status, payload, result
+        return status, payload
 
 
 @router.post("/acceptances", response_model=None)
@@ -169,9 +171,7 @@ async def create_acceptance(request: Request) -> JSONResponse:
     except (ValueError, fc.ContractError) as e:
         return JSONResponse(status_code=422, content=_e("contract_violation", str(e)[:500]))
 
-    status, payload, result = await asyncio.to_thread(
+    status, payload = await asyncio.to_thread(
         _accept, idem, hashlib.sha256(raw).hexdigest(), body
     )
-    if status == 200 and result is not None:
-        await after_acceptance(result, body["request_id"], body["bid_id"])
     return JSONResponse(status_code=status, content=json.loads(json.dumps(payload, default=str)))

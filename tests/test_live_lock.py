@@ -42,7 +42,7 @@ def _client(svc: Svc) -> tuple[TestClient, Any]:
         return CLAIMS
 
     app.dependency_overrides[deps.current_claims] = claims
-    app.dependency_overrides[deps.api_or_jwt_claims] = claims
+    app.dependency_overrides[deps.api_key_claims] = claims
     p = patch.object(live, "service_session", _session)
     p.start()
     return TestClient(app, raise_server_exceptions=False), p
@@ -52,7 +52,7 @@ def _client(svc: Svc) -> tuple[TestClient, Any]:
 def _cleanup() -> Any:
     yield
     app.dependency_overrides.pop(deps.current_claims, None)
-    app.dependency_overrides.pop(deps.api_or_jwt_claims, None)
+    app.dependency_overrides.pop(deps.api_key_claims, None)
     patch.stopall()
 
 

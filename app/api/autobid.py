@@ -117,7 +117,7 @@ def _member(conn: Session, claims: dict[str, Any]) -> Member:
     return m
 
 
-def _approver(m: Member, maker_id: str | None, control: str) -> bool:
+def _approver(m: Member, maker_id: str | None, control: str, svc: Session | None = None) -> bool:
     """May this member decide? Returns True when they are deciding their own request,
     which the bank allows only with that control switched off (Setup › Controls, db/109)."""
     if not m.may_approve:
@@ -125,7 +125,7 @@ def _approver(m: Member, maker_id: str | None, control: str) -> bool:
             status_code=403, detail="Only an approver (checker) or an admin can approve."
         )
     if maker_id and str(maker_id) == m.id:
-        if four_eyes.allow_self_approval(m.institution_id, control):
+        if four_eyes.allow_self_approval(m.institution_id, control, svc):
             return True
         raise HTTPException(
             status_code=403, detail="Four eyes: someone else must approve your own request."
@@ -977,7 +977,7 @@ def approve_config(
     new_secret: str | None = None
     with service_session() as svc:
         ch = _pending(svc, m.institution_id, change_id)
-        alone = _approver(m, str(ch["proposed_by"]), "autobid.settings_change")
+        alone = _approver(m, str(ch["proposed_by"]), "autobid.settings_change", svc)
         p = ch["proposed"]
         live = (
             svc.execute(
@@ -1093,7 +1093,7 @@ def reject_config(
     m = _member(conn, claims)
     with service_session() as svc:
         ch = _pending(svc, m.institution_id, change_id)
-        _approver(m, str(ch["proposed_by"]), "autobid.settings_change")
+        _approver(m, str(ch["proposed_by"]), "autobid.settings_change", svc)
         svc.execute(
             text("""
             UPDATE autobid.config_change SET status = 'rejected', decided_by = CAST(:mid AS uuid),

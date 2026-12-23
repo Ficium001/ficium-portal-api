@@ -21,7 +21,6 @@
 # =============================================================================
 from __future__ import annotations
 
-import json
 from decimal import Decimal
 from typing import Any
 
@@ -30,6 +29,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core import four_eyes
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -68,7 +68,7 @@ def _iid(claims: dict[str, Any]) -> str:
 
 
 @router.get("")
-async def list_limits(claims: dict = Depends(current_claims)) -> list[dict]:
+def list_limits(claims: dict = Depends(current_claims)) -> list[dict]:
     iid = _iid(claims)
     with service_session() as conn:
         # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
@@ -98,7 +98,7 @@ def _months(v: Any) -> str:
 
 
 @router.put("/{product_id}")
-async def set_limits(
+def set_limits(
     product_id: str,
     body: ProductLimitsInput = Body(...),
     claims: dict = Depends(current_claims),
@@ -144,21 +144,6 @@ async def set_limits(
         "term": f"{_range(body.min_term_months, body.max_term_months, _months)} "
                 f"(was {_range(cap['min_term_months'], cap['max_term_months'], _months)})",
     }
-    row = conn.execute(
-        text("""
-            SELECT a.id, a.status, a.control
-              FROM governance.action a
-             WHERE a.id = institution.submit_for_approval(
-                     'product.limits_update', 'product', CAST(:pid AS uuid), CAST(:p AS jsonb))
-        """),
-        {"pid": product_id, "p": json.dumps(payload, default=str)},
-    ).fetchone()
+    asked = four_eyes.submit(conn, "product.limits_update", "product", product_id, payload)
     conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Submission returned no action.")
-    executed = row.control == "single" and row.status == "approved"
-    return {
-        "pending": not executed,
-        "status": "executed" if executed else "pending_approval",
-        "action_id": str(row.id),
-    }
+    return {"pending": not asked.executed, "status": asked.status, "action_id": asked.action_id}

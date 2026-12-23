@@ -1,359 +1,194 @@
-# =============================================================================
-# ficium-portal-api — Webhook management router
-#
-# Endpoints (JWT-authenticated portal users only):
-#
-#   GET    /webhooks                   list webhooks for institution
-#   POST   /webhooks                   register a new webhook
-#   PUT    /webhooks/{id}              update a webhook
-#   DELETE /webhooks/{id}             delete a webhook
-#   POST   /webhooks/{id}/test         fire a test ping event
-#   GET    /webhooks/{id}/deliveries   delivery log (paginated)
-#   POST   /webhooks/{id}/reset-failures  clear failure_count, re-enable
-#
-# Supported event_types:
-#   request.new | bid.accepted | bid.rejected
-#   pipeline.stage_changed | identity.revealed
-#   deal.booked | deal.booking_corrected | deal.booking_closed | deal.closed
-#   deal.credit_decided
-# =============================================================================
+"""Webhook endpoints, for the bank's administrators (Setup > Institution > Webhooks).
 
+  GET    /webhooks/events            what an endpoint can subscribe to (core/webhook_events.py)
+  GET    /webhooks                   the bank's endpoints: state, what waits, change waiting for approval
+  POST   /webhooks                   add one: secret shown once, live after a second administrator approves
+  PUT    /webhooks/{id}              change its name, address or events: same approval, the current
+                                     settings stay in force until then
+  POST   /webhooks/{id}/pause        stop sending, at once; events wait
+  POST   /webhooks/{id}/resume       send again, starting with what waited
+  POST   /webhooks/{id}/test         send one test event now and say what came back
+  GET    /webhooks/{id}/deliveries   every event: state, attempts, last answer, next attempt
+  DELETE /webhooks/{id}              remove it and its log, at once
+
+Sending: core/webhooks.py. Rules and audit: db/116.
+"""
 from __future__ import annotations
 
-import hashlib
 import json
-import secrets
+import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core.db import service_session
+from ..core import api_traffic, webhooks
+from ..core.aio import run_async
+from ..core.integration_access import integration_admin, refusal
+from ..core.ratelimit import limiter
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..core.webhook_events import CATALOG, WEBHOOK_EVENTS
-from ..deps import current_claims, tenant_conn
+from ..deps import tenant_conn
 
-router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+router = APIRouter(prefix="/webhooks", tags=["webhooks"], dependencies=[Depends(integration_admin)])
 
-# One catalog (app/core/webhook_events.py): validated here, listed by GET /webhooks/events.
-_VALID_EVENTS = WEBHOOK_EVENTS
+_HOOKS = """
+    SELECT w.id, w.label, w.endpoint_url, w.event_types, w.created_at, w.rejection_note,
+           w.last_fired_at, w.last_status, w.failure_count, w.failing_since, w.paused_at, w.paused_reason,
+           CASE WHEN w.mc_status = 'pending_approval' THEN 'pending'
+                WHEN w.mc_status = 'rejected' THEN 'rejected'
+                WHEN NOT w.active THEN 'paused'
+                WHEN w.failing_since IS NOT NULL THEN 'failing'
+                ELSE 'active' END AS status,
+           (SELECT count(*) FROM institution.webhook_delivery d
+             WHERE d.webhook_id = w.id AND d.status IN ('pending', 'retrying')) AS waiting,
+           (SELECT a.change -> 'rows' FROM governance.action a
+             WHERE a.institution_id = w.institution_id AND a.category = 'webhook.update' AND a.status = 'pending'
+               AND a.expires_at > now() AND a.payload ->> 'webhook_id' = w.id::text LIMIT 1) AS pending_change
+      FROM institution.webhook w
+"""
 
 
-def _get_institution_id(claims: dict[str, Any]) -> str:
-    iid = claims.get("institution_id")
-    if not iid:
-        raise HTTPException(status_code=403, detail="No institution context.")
-    return str(iid)
-
-
-class WebhookCreateRequest(BaseModel):
+class WebhookRequest(BaseModel):
     label: str = Field(..., min_length=1, max_length=120)
     endpoint_url: HttpUrl
-    event_types: list[str] = Field(default_factory=list)
-    retry_max: int = Field(default=3, ge=0, le=10)
-    timeout_ms: int = Field(default=30_000, ge=1_000, le=120_000)
+    event_types: list[str] = Field(..., min_length=1)
 
 
-class WebhookUpdateRequest(BaseModel):
-    label: str | None = Field(default=None, max_length=120)
+class WebhookChange(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
     endpoint_url: HttpUrl | None = None
-    event_types: list[str] | None = None
-    active: bool | None = None
-    retry_max: int | None = Field(default=None, ge=0, le=10)
-    timeout_ms: int | None = Field(default=None, ge=1_000, le=120_000)
+    event_types: list[str] | None = Field(default=None, min_length=1)
 
 
-def _generate_signing_secret() -> str:
-    """Generate a 32-byte HMAC signing secret (shown once on creation)."""
-    return "whsec_" + secrets.token_hex(32)
+def _events(names: list[str]) -> list[str]:
+    unknown = sorted(set(names) - WEBHOOK_EVENTS)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown events: {', '.join(unknown)}.")
+    return sorted(set(names))
 
 
-def _hash_secret(raw: str) -> str:
-    return hashlib.sha256(raw.encode()).hexdigest()
+def _address(url: HttpUrl) -> str:
+    try:
+        validate_webhook_url(str(url))
+    except WebhookUrlError as e:
+        raise HTTPException(status_code=422, detail=f"This address cannot be used: {e}") from e
+    return str(url)
+
+
+def _call(conn: Session, sql: str, params: dict[str, Any]) -> Any:
+    try:
+        return conn.execute(text(sql), params).scalar()
+    except DBAPIError as exc:
+        raise refusal(exc) from exc
+
+
+def _one(conn: Session, webhook_id: Any) -> dict[str, Any]:
+    # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL)
+    row = conn.execute(text(_HOOKS + " WHERE w.id = CAST(:id AS uuid)"), {"id": str(webhook_id)}).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Webhook not found.")
+    return dict(row)
+
+
+def _saved(conn: Session, webhook_id: Any) -> dict[str, Any]:
+    """The endpoint as it is now, committed before the answer leaves."""
+    row = _one(conn, webhook_id)
+    conn.commit()
+    return row
 
 
 @router.get("/events")
-def list_events(claims: dict[str, Any] = Depends(current_claims)) -> list[dict[str, str]]:
-    """The events a webhook can subscribe to, for the portal's Webhooks screen."""
-    _get_institution_id(claims)
+def list_events() -> list[dict[str, str]]:
     return [{"key": e.key, "group": e.group, "label": e.label, "description": e.description}
             for e in CATALOG]
 
 
 @router.get("")
-def list_webhooks(
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> list[dict]:
-    iid = _get_institution_id(claims)
-    rows = conn.execute(
-        text("""
-            SELECT
-                id, label, endpoint_url, event_types, active,
-                retry_max, timeout_ms, failure_count,
-                last_fired_at, last_status, created_at, updated_at
-            FROM institution.webhook
-            WHERE institution_id = CAST(:iid AS uuid)
-            ORDER BY created_at DESC
-        """),
-        {"iid": iid},
-    ).fetchall()
-    return [dict(r._mapping) for r in rows]
+def list_webhooks(conn: Session = Depends(tenant_conn)) -> list[dict[str, Any]]:
+    # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL)
+    return [dict(r) for r in conn.execute(text(_HOOKS + " ORDER BY w.created_at DESC")).mappings()]
 
 
 @router.post("", status_code=201)
-def create_webhook(
-    body: Annotated[WebhookCreateRequest, Body()],
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> dict:
-    """
-    Register a webhook endpoint.
-    Returns the signing_secret ONCE — store it to verify incoming payloads.
-    """
-    iid = _get_institution_id(claims)
-
-    bad = [e for e in body.event_types if e not in _VALID_EVENTS]
-    if bad:
-        raise HTTPException(status_code=422, detail=f"Unknown event types: {bad}")
-
-    # SSRF guard: reject internal/metadata/private targets before storing.
-    try:
-        validate_webhook_url(str(body.endpoint_url))
-    except WebhookUrlError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
-
-    raw_secret = _generate_signing_secret()
-
-    row = conn.execute(
-        text("""
-            INSERT INTO institution.webhook
-                (institution_id, label, endpoint_url, signing_secret,
-                 event_types, active, retry_max, timeout_ms)
-            VALUES
-                (CAST(:iid AS uuid), :label, :url, :secret,
-                 CAST(:events AS jsonb), true, :retry, :timeout)
-            RETURNING id, label, endpoint_url, event_types, active,
-                      retry_max, timeout_ms, created_at
-        """),
-        {
-            "iid": iid,
-            "label": body.label,
-            "url": str(body.endpoint_url),
-            "events": json.dumps(list(body.event_types)),
-            "retry": body.retry_max,
-            "timeout": body.timeout_ms,
-            # We store the raw secret directly (it IS the secret, not a hash)
-            # Bank can rotate it via delete+recreate or a future rotate endpoint
-            "secret": raw_secret,
-        },
-    ).fetchone()
-    conn.commit()
-    if row is None:
-        raise HTTPException(status_code=500, detail="Webhook insert returned no row.")
-
-    return {
-        **dict(row._mapping),
-        "signing_secret": raw_secret,
-        "warning": "This is the only time the signing secret will be shown. Store it to verify webhook signatures.",
-    }
+def create_webhook(body: Annotated[WebhookRequest, Body()], conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    secret = webhooks.new_secret()
+    made = _call(conn, "SELECT institution.request_webhook(:l, :u, CAST(:e AS jsonb), :s)", {
+        "l": body.label, "u": _address(body.endpoint_url), "e": json.dumps(_events(body.event_types)), "s": secret})
+    return {**_saved(conn, made["id"]), "action_id": made["action_id"], "signing_secret": secret}
 
 
-@router.put("/{webhook_id}")
-def update_webhook(
-    webhook_id: str,
-    body: Annotated[WebhookUpdateRequest, Body()],
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> dict:
-    iid = _get_institution_id(claims)
-
-    existing = conn.execute(
-        text("SELECT id FROM institution.webhook WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)"),
-        {"wid": webhook_id, "iid": iid},
-    ).fetchone()
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-
-    if body.event_types is not None:
-        bad = [e for e in body.event_types if e not in _VALID_EVENTS]
-        if bad:
-            raise HTTPException(status_code=422, detail=f"Unknown event types: {bad}")
-
-    updates = []
-    params: dict[str, Any] = {"wid": webhook_id, "iid": iid}
-
+@router.put("/{webhook_id}", status_code=202)
+def change_webhook(webhook_id: uuid.UUID, body: Annotated[WebhookChange, Body()],
+                   conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    changes: dict[str, Any] = {}
     if body.label is not None:
-        updates.append("label = :label")
-        params["label"] = body.label
+        changes["label"] = body.label.strip()
     if body.endpoint_url is not None:
-        try:
-            validate_webhook_url(str(body.endpoint_url))
-        except WebhookUrlError as e:
-            raise HTTPException(status_code=422, detail=str(e)) from e
-        updates.append("endpoint_url = :url")
-        params["url"] = str(body.endpoint_url)
+        changes["endpoint_url"] = _address(body.endpoint_url)
     if body.event_types is not None:
-        updates.append("event_types = CAST(:events AS jsonb)")
-        params["events"] = json.dumps(body.event_types)
-    if body.active is not None:
-        updates.append("active = :active")
-        params["active"] = body.active
-    if body.retry_max is not None:
-        updates.append("retry_max = :retry")
-        params["retry"] = body.retry_max
-    if body.timeout_ms is not None:
-        updates.append("timeout_ms = :timeout")
-        params["timeout"] = body.timeout_ms
+        changes["event_types"] = _events(body.event_types)
+    made = _call(conn, "SELECT institution.request_webhook_change(:w, CAST(:c AS jsonb))",
+                 {"w": webhook_id, "c": json.dumps(changes)})
+    return {**_saved(conn, webhook_id), "action_id": made["action_id"]}
 
-    if not updates:
-        raise HTTPException(status_code=422, detail="No fields to update.")
 
-    updates.append("updated_at = now()")
+@router.post("/{webhook_id}/pause")
+def pause_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    _call(conn, "SELECT institution.set_webhook_active(:w, false)", {"w": webhook_id})
+    return _saved(conn, webhook_id)
 
-    row = conn.execute(
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        text(f"""
-            UPDATE institution.webhook
-            SET {', '.join(updates)}
-            WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
-            RETURNING id, label, endpoint_url, event_types, active,
-                      retry_max, timeout_ms, failure_count, updated_at
-        """),
-        params,
-    ).fetchone()
-    conn.commit()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-    return dict(row._mapping)
+
+@router.post("/{webhook_id}/resume")
+def resume_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    _call(conn, "SELECT institution.set_webhook_active(:w, true)", {"w": webhook_id})
+    return _saved(conn, webhook_id)
 
 
 @router.delete("/{webhook_id}", status_code=204, response_model=None)
-def delete_webhook(
-    webhook_id: str,
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-):
-    iid = _get_institution_id(claims)
-    result = conn.execute(
-        text("""
-            DELETE FROM institution.webhook
-            WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
-            RETURNING id
-        """),
-        {"wid": webhook_id, "iid": iid},
-    ).fetchone()
-    if result is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
+def delete_webhook(webhook_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> None:
+    _call(conn, "SELECT institution.delete_webhook(:w)", {"w": webhook_id})
     conn.commit()
+
+
+async def _send_test(delivery: webhooks.Delivery) -> webhooks.Answer:
+    async with webhooks.new_client() as client:
+        return await webhooks.post_event(client, delivery.endpoint_url, delivery.signing_secret, delivery.event_id,
+                                         webhooks.encode(delivery.event_id, delivery.event_type,
+                                                         delivery.occurred_at, delivery.payload))
 
 
 @router.post("/{webhook_id}/test")
-async def test_webhook(
-    webhook_id: str,
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> dict:
-    """Fire a synthetic ping event to verify the endpoint is reachable."""
-    iid = _get_institution_id(claims)
-
-    # Ownership is checked in the bank session; the secret is read as portal_service only
-    # (db/102: bank sessions cannot read signing_secret).
-    owned = conn.execute(
-        text("SELECT id FROM institution.webhook WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)"),
-        {"wid": webhook_id, "iid": iid},
-    ).fetchone()
-    if owned is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-
-    with service_session() as svc:
-        row = svc.execute(
-            text("""
-                SELECT id, endpoint_url, signing_secret, retry_max, timeout_ms
-                FROM institution.webhook
-                WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
-            """),
-            {"wid": webhook_id, "iid": iid},
-        ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-
-    from ..core.webhooks import _fire_single
-    await _fire_single(
-        dict(row._mapping),
-        event_id="00000000-0000-0000-0000-000000000000",
-        event_type="ping",
-        institution_id=iid,
-        payload={"message": "Ficium webhook test ping"},
-    )
-    return {"status": "test_fired", "webhook_id": webhook_id}
+@limiter.limit("10/minute")
+def test_webhook(request: Request, webhook_id: uuid.UUID,
+                 claims: dict[str, Any] = Depends(integration_admin)) -> dict[str, Any]:
+    """Waits for the endpoint, so the answer is on screen at once. The secret is read as the
+    service: a bank session cannot see it (db/102)."""
+    if api_traffic.paused(webhooks.CHANNEL):
+        raise HTTPException(status_code=409, detail="Ficium has paused webhook sending. Try again later.")
+    delivery = webhooks.start_test(str(claims["institution_id"]), str(webhook_id))
+    if delivery is None:
+        raise HTTPException(status_code=409, detail="This endpoint is not approved yet, so nothing can be sent to it.")
+    answer = run_async(_send_test, delivery)
+    webhooks.finish_test(delivery, answer)
+    return {"delivered": answer.ok, "status": answer.status, "answer": answer.text, "ms": answer.ms,
+            "event_id": delivery.event_id}
 
 
 @router.get("/{webhook_id}/deliveries")
-def list_deliveries(
-    webhook_id: str,
-    limit: int = Query(default=25, le=100),
-    offset: int = Query(default=0, ge=0),
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> dict:
-    iid = _get_institution_id(claims)
-
-    # Verify webhook belongs to institution
-    exists = conn.execute(
-        text("SELECT id FROM institution.webhook WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)"),
-        {"wid": webhook_id, "iid": iid},
-    ).fetchone()
-    if exists is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-
-    rows = conn.execute(
-        text("""
-            SELECT
-                id, event_type, event_id, status, attempts,
-                last_attempt_at, response_status, response_body,
-                delivered_at, created_at
-            FROM institution.webhook_delivery
-            WHERE webhook_id = CAST(:wid AS uuid)
-            ORDER BY created_at DESC
-            LIMIT :lim OFFSET :off
-        """),
-        {"wid": webhook_id, "lim": limit, "off": offset},
-    ).fetchall()
-
-    total = conn.execute(
-        text("SELECT COUNT(*) FROM institution.webhook_delivery WHERE webhook_id = CAST(:wid AS uuid)"),
-        {"wid": webhook_id},
-    ).scalar()
-
-    return {
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "deliveries": [dict(r._mapping) for r in rows],
-    }
-
-
-@router.post("/{webhook_id}/reset-failures")
-def reset_failures(
-    webhook_id: str,
-    conn: Session = Depends(tenant_conn),
-    claims: dict[str, Any] = Depends(current_claims),
-) -> dict:
-    """Clear the failure counter and re-enable a disabled webhook."""
-    iid = _get_institution_id(claims)
-    result = conn.execute(
-        text("""
-            UPDATE institution.webhook
-            SET failure_count = 0, active = true, updated_at = now()
-            WHERE id = CAST(:wid AS uuid) AND institution_id = CAST(:iid AS uuid)
-            RETURNING id
-        """),
-        {"wid": webhook_id, "iid": iid},
-    ).fetchone()
-    if result is None:
-        raise HTTPException(status_code=404, detail="Webhook not found.")
-    conn.commit()
-    return {"status": "reset", "webhook_id": webhook_id}
+def list_deliveries(webhook_id: uuid.UUID, limit: int = Query(default=25, ge=1, le=100),
+                    offset: int = Query(default=0, ge=0), conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    _one(conn, webhook_id)
+    rows = conn.execute(text("""
+        SELECT id, event_id, event_type, status, attempts, created_at, last_attempt_at, next_retry_at,
+               delivered_at, response_status, response_body
+          FROM institution.webhook_delivery WHERE webhook_id = :w
+         ORDER BY created_at DESC, id LIMIT :lim OFFSET :off
+    """), {"w": webhook_id, "lim": limit, "off": offset}).mappings()
+    total = conn.execute(text("SELECT count(*) FROM institution.webhook_delivery WHERE webhook_id = :w"),
+                         {"w": webhook_id}).scalar()
+    return {"total": total, "limit": limit, "offset": offset, "max_attempts": webhooks.ATTEMPTS,
+            "deliveries": [dict(r) for r in rows]}

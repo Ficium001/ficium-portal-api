@@ -96,9 +96,8 @@ Recording these so they are decisions rather than surprises.
    `institution.pipeline_template` / `pipeline_stage_def`, which is what the
    pipeline module actually uses. The `workflow` tables are not referenced by
    `ficium-portal-api`. Confirm they are empty, then drop them.
-3. **`institution.api_key` carries three key columns** — `key_hmac`,
-   `key_prefix`, `key_hash`. Only the HMAC path is used for verification; the
-   other two are migration residue.
+3. **`institution.api_key`** had a second, unused hash (`key_hmac`). Dropped in
+   db/116: `key_hash` is the one that is checked.
 4. **Credit-product lists are duplicated.** `_CREDIT_PRODUCT_TYPES` in
    `ficium-portal-api` and `CREDIT_PRODUCT_CODES` in `ficium-portal` are two
    hand-maintained copies of the same list, and they drive whether

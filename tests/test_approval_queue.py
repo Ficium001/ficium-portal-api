@@ -8,10 +8,12 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 
+from app.api import approvals  # noqa: E402
 from app.deps import current_claims, tenant_conn  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -124,6 +126,14 @@ def test_queue_pending_sorts_by_soonest_expiry_finished_by_newest_decision() -> 
         conn = FakeConn({"count(*) AS n": [0], "current_member_ctx": [SimpleNamespace(id=ME)]})
         _client(conn).get(f"/approvals/queue?state={state}")
         assert expect in next(q for q, _ in conn.sql if "ORDER BY" in q)
+
+
+@pytest.mark.parametrize("category", ["security.policy_update", "api_key.create", "webhook.update",
+                                      "four_eyes.disable", "something.new"])
+def test_what_no_module_covers_is_for_administrators(category: str) -> None:
+    staff = {"user_role": "checker", "module_permissions": ["inst:team", "inst:bid_approval"]}
+    assert not approvals._caller_permitted(category, staff)
+    assert approvals._caller_permitted(category, {"user_role": "institution_admin"})
 
 
 def test_queue_is_empty_without_any_permitted_category() -> None:

@@ -136,35 +136,23 @@ def _record_and_apply(envelope: dict[str, Any]) -> tuple[str, bool]:
         )
         if outcome == "apply":
             is_new = bool(HANDLERS[envelope["type"]](s, envelope))
+            if is_new:
+                _queue_new_request(s, envelope["aggregate_id"])
     return outcome, is_new
 
 
-def _notify_new_request(request_id: str) -> None:
-    """request.new webhook to every institution with the product enabled.
-
-    The sync this replaces filtered product_config on is_active / product_type, columns
-    that don't exist, so this webhook was never sent."""
-    from ..core.webhooks import dispatch_event
-
-    with service_session() as s:
-        req = s.execute(text("""
-            SELECT r.id, r.product_id, r.amount, r.term_months, r.params ->> 'app_product_type' AS product_type
-              FROM marketplace.request r WHERE r.id = CAST(:r AS uuid)
-        """), {"r": request_id}).fetchone()
-        if req is None:
-            return
-        institutions = [row.institution_id for row in s.execute(text("""
-            SELECT DISTINCT institution_id FROM institution.product_config
-             WHERE enabled AND product_id = :p
-               AND institution.is_live(institution_id)   -- db/086: only live banks
-        """), {"p": req.product_id})]
-    payload = {"request_id": str(req.id), "product_type": req.product_type,
-               "amount": float(req.amount or 0), "term_months": req.term_months, "source": "integration"}
-    for iid in institutions:
-        try:
-            asyncio.run(dispatch_event(str(iid), "request.new", payload))
-        except Exception as exc:  # noqa: BLE001 - one institution's webhook must not stop the others
-            log.warning("request_new_webhook_failed", institution_id=str(iid), error=str(exc))
+def _queue_new_request(s: Session, request_id: str) -> None:
+    """request.new for every live bank that can bid on it: licensed for the product, and in the
+    request's own market. The same rule as GET /v1/requests."""
+    s.execute(text("""
+        SELECT institution.queue_webhook_event(pc.institution_id, 'request.new', jsonb_build_object(
+                 'request_id', r.id, 'product_type', r.params ->> 'app_product_type', 'amount', r.amount,
+                 'term_months', r.term_months, 'source', 'integration'))
+          FROM marketplace.request r
+          JOIN institution.product_config pc ON pc.product_id = r.product_id AND pc.enabled
+         WHERE r.id = CAST(:r AS uuid) AND institution.is_live(pc.institution_id)
+           AND institution.home_market(pc.institution_id) = r.country
+    """), {"r": request_id})
 
 
 def _err(status: int, code: str, detail: str = "") -> JSONResponse:
@@ -193,8 +181,6 @@ async def receive_event(request: Request) -> JSONResponse:
         return _err(501, "not_handled_yet", envelope["type"])
     outcome, is_new = await asyncio.to_thread(_record_and_apply, envelope)
     if is_new:
-        # After commit: tell institutions licensed for the product.
-        await asyncio.to_thread(_notify_new_request, envelope["aggregate_id"])
         # Banks that switched autobid on decide now (in the background; the sweep catches misses).
         autobid_engine.schedule(envelope["aggregate_id"])
     return JSONResponse(status_code=200, content={"status": outcome, "id": envelope["id"]})

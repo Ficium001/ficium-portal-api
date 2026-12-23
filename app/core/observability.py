@@ -30,8 +30,10 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import math
+import re
 import sys
 import time
 import uuid
@@ -45,11 +47,51 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 
+from .client_ip import client_ip
+from .config import settings
+from .ratelimit import flooded, too_many_requests
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
 _LOUD = frozenset({"warning", "error", "critical", "exception"})
+
+# Secrets by their shape: API keys, webhook and decision-engine signing secrets. Whatever error
+# text or field one ends up in, the log keeps only enough to tell which one it was.
+_SECRET = re.compile(r"(whsec_|abs_|fic_[a-z]+_)([0-9A-Za-z+/]{8})[0-9A-Za-z+/=]{8,}")
+# Postgres quotes the row an error is about: names, emails, amounts.
+_ROW = re.compile(r"DETAIL:[^\n]*")
+
+
+def scrub(value: Any) -> Any:
+    if isinstance(value, str):
+        value = _ROW.sub("DETAIL: (left out)", value)
+        return _SECRET.sub(
+            lambda m: m[1] + (m[2] if m[1].startswith("fic_") else "") + "***", value)
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(v) for v in value]
+    return value
+
+
+def _scrub_line(_l: Any, _m: str, event_dict: MutableMapping[str, Any]) -> MutableMapping[str, Any]:
+    return {k: scrub(v) for k, v in event_dict.items()}
+
+
+def describe_error(exc: BaseException) -> str:
+    """An exception in one line, for a log or an alert. A database error keeps its message and
+    where it happened, never its DETAIL: that quotes the row, secrets and names included."""
+    diag = getattr(getattr(exc, "orig", None), "diag", None)
+    if diag is None:
+        return str(exc)
+    where = ", ".join(f"{k} {v}" for k, v in (
+        ("table", diag.table_name), ("column", diag.column_name),
+        ("constraint", diag.constraint_name)) if v)
+    return f"{diag.message_primary}" + (f" ({where})" if where else "")
+
+
 _MAX_MESSAGE = 500
 _REASON_FIELDS = ("error", "reason", "detail")
 
@@ -101,6 +143,7 @@ def configure_logging(*, env: str, level: str = "INFO") -> None:
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
+        _scrub_line,
     ]
     production = env == "production"
     renderer: Any = (
@@ -255,17 +298,29 @@ metrics.describe(
 # Middleware
 # ---------------------------------------------------------------------------
 
+_REQUEST_ID = re.compile(r"[0-9A-Za-z._-]{1,64}")
+NO_ROUTE = "(no route)"
+
+
 class RequestObservabilityMiddleware(BaseHTTPMiddleware):
     """
     Request-ID propagation + canonical log line + RED metrics.
 
     Accepts an inbound X-Request-Id (so IDs flow portal → api → worker),
-    otherwise mints one. Uses the ROUTE TEMPLATE (not the raw path) as the
-    metrics label to keep cardinality bounded.
+    otherwise mints one. Every answer carries it, a 500 included, and every log
+    line of the request does too. The http_request line also names the verified
+    caller (request.state.log, set in app/deps.py).
+
+    The metrics label is the ROUTE TEMPLATE, never the raw path: anyone can ask
+    for a million paths that do not exist, and each label is kept in memory.
     """
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        given = request.headers.get("x-request-id", "")
+        request_id = given if _REQUEST_ID.fullmatch(given) else uuid.uuid4().hex
+        request.state.request_id = request_id
+        # Cleared here and not at the end: the 500 handler runs after this returns, outside every
+        # middleware, and its log line needs the request id most.
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(
             request_id=request_id,
@@ -276,7 +331,9 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
         start = time.perf_counter()
         status = 500
         try:
-            response = await call_next(request)
+            refused = flooded(request)
+            response = await (
+                too_many_requests(request, refused) if refused else call_next(request))
             status = response.status_code
             response.headers["x-request-id"] = request_id
             return response
@@ -284,7 +341,7 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
             elapsed = time.perf_counter() - start
             metrics.add_gauge("fic_http_requests_in_flight", -1)
             route = request.scope.get("route")
-            route_label = getattr(route, "path", request.url.path)
+            route_label = getattr(route, "path", NO_ROUTE)
             labels = {"route": route_label, "method": request.method, "status": str(status)}
             metrics.inc("fic_http_requests_total", labels)
             metrics.observe(
@@ -293,11 +350,16 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
                 {"route": route_label, "method": request.method},
             )
             structlog.get_logger("http").info(
-                "http_request", status=status, duration_ms=round(elapsed * 1000, 2)
+                "http_request", status=status, duration_ms=round(elapsed * 1000, 2),
+                client_ip=client_ip(request), **getattr(request.state, "log", {}),
             )
-            structlog.contextvars.clear_contextvars()
 
 
-def metrics_endpoint(_: Request) -> PlainTextResponse:
-    """GET /metrics — Prometheus scrape target. No auth: exposes no tenant data."""
+def metrics_endpoint(request: Request) -> PlainTextResponse:
+    """GET /metrics, for a scraper that holds METRICS_TOKEN. No token set: closed. It names every
+    route of the API, the internal ones too, with how often each fails."""
+    given = request.headers.get("authorization", "").removeprefix("Bearer ").encode()
+    token = settings.metrics_token.encode()
+    if not token or not hmac.compare_digest(given, token):
+        return PlainTextResponse("Not found", status_code=404)
     return PlainTextResponse(metrics.render(), media_type="text/plain; version=0.0.4")

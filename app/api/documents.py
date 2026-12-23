@@ -27,6 +27,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core.aio import run_async
 from ..core.storage import DOC_UPLOAD_TYPES, storage_signed_upload_url, storage_signed_url
 from ..deps import current_claims, tenant_conn
 
@@ -77,7 +78,7 @@ def _owns_path(institution_id: str, doc_type_id: str, path: str) -> bool:
 # ─── GET /documents/types ──────────────────────────────────────────────────────
 
 @router.get("/types")
-async def list_doc_types(
+def list_doc_types(
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -92,7 +93,7 @@ async def list_doc_types(
 # ─── GET /documents/compliance ─────────────────────────────────────────────────
 
 @router.get("/compliance")
-async def get_compliance(
+def get_compliance(
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> dict:
@@ -122,7 +123,7 @@ async def get_compliance(
 # ─── GET /documents ────────────────────────────────────────────────────────────
 
 @router.get("")
-async def list_documents(
+def list_documents(
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -147,7 +148,7 @@ async def list_documents(
 # ─── POST /documents ───────────────────────────────────────────────────────────
 
 @router.post("")
-async def register_document(
+def register_document(
     body:   dict = Body(...),
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
@@ -250,7 +251,7 @@ async def get_upload_url(
 # ─── GET /documents/{doc_id}/download ──────────────────────────────────────────
 
 @router.get("/{doc_id}/download")
-async def download_document(
+def download_document(
     doc_id: str = Path(..., pattern=r"^[0-9a-fA-F-]{36}$"),
     claims: dict = Depends(current_claims),
     conn:   Session = Depends(tenant_conn),
@@ -267,4 +268,4 @@ async def download_document(
     ).fetchone()
     if row is None or not row.storage_path:
         raise HTTPException(status_code=404, detail="Document not found.")
-    return {"url": await storage_signed_url(row.storage_path, 300), "file_name": row.file_name}
+    return {"url": run_async(storage_signed_url, row.storage_path, 300), "file_name": row.file_name}

@@ -210,7 +210,7 @@ lines = [
     "|---|---|",
     "| Portal routes | `Authorization: Bearer <RS256 JWT>` from `ficium-auth`. "
     "`institution_id` and role are read from the claims. |",
-    "| `/v1/*` | `fic_live_<64 hex>` API key, verified against an HMAC. Scoped per key. |",
+    "| `/v1/*` | `fic_live_<64 hex>` API key, looked up by its hash. Scoped per key. Not a person's sign-in. |",
     "| `/public/*` | Shared-secret server-to-server. Called by `ficium`'s Vercel "
     "functions, never from a browser. |",
     "| `/esign/public/{token}` | Unauthenticated ceremony token plus OTP. |",
@@ -275,12 +275,8 @@ lines += [
     "",
     "## Webhooks (outbound)",
     "",
-    "Institutions register endpoints under Settings. Deliveries are signed "
-    "HMAC-SHA256 over the raw body, retried with exponential backoff up to "
-    "`retry_max`, and logged in full to `institution.webhook_delivery`. A rising "
-    "`failure_count` trips a circuit breaker; `POST /webhooks/{id}/reset-failures` "
-    "clears it. Endpoint URLs are SSRF-validated at registration "
-    "(`app/core/ssrf.py`).",
+    "Banks register endpoints under Setup > Institution > Webhooks. Format, retries and events:",
+    "`docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`; how it is built: `app/core/webhooks.py`.",
     "",
     f"---",
     f"",

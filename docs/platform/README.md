@@ -61,5 +61,5 @@ Not written yet, listed so they are choices rather than omissions:
 - **Data retention and erasure** — vault documents carry `retain_until`, but
   there is no stated policy and no erasure procedure for a borrower who asks to
   be forgotten. This will be asked for during regulatory review.
-- **Integration guide for institutions** — `docs/API-INTEGRATION-GUIDE.md` in
-  `ficium-portal-api` predates the `/v1/` API and webhook signing.
+- ~~Integration guide for institutions~~ — rewritten in December 2026:
+  `docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`.

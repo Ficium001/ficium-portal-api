@@ -29,6 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ...core import four_eyes
+from ...core.aio import run_async
 from ...core.db import service_session
 from ...core.roles import INSTITUTION_ADMIN_ROLES
 from ...core.storage import storage_download as _storage_download
@@ -173,7 +174,7 @@ def _audit(
 # ---------------------------------------------------------------------------
 
 @router.get("", response_model=list[TemplateOut])
-async def list_templates(
+def list_templates(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ):
@@ -188,7 +189,7 @@ async def list_templates(
 
 
 @router.post("", response_model=TemplateOut, status_code=201)
-async def create_template(
+def create_template(
     body: TemplateCreate,
     claims: dict = Depends(current_claims),
 ):
@@ -222,7 +223,7 @@ async def create_template(
 
 
 @router.patch("/{template_id}", response_model=TemplateOut)
-async def update_template(
+def update_template(
     template_id: UUID,
     body: TemplateUpdate,
     claims: dict = Depends(current_claims),
@@ -253,7 +254,7 @@ async def update_template(
 
 
 @router.post("/{template_id}/retire", response_model=TemplateOut)
-async def retire_template(
+def retire_template(
     template_id: UUID,
     claims: dict = Depends(current_claims),
 ):
@@ -281,7 +282,7 @@ async def retire_template(
 # ---------------------------------------------------------------------------
 
 @router.get("/{template_id}/versions", response_model=list[VersionOut])
-async def list_versions(
+def list_versions(
     template_id: UUID,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -297,7 +298,7 @@ async def list_versions(
 
 
 @router.post("/{template_id}/versions", response_model=VersionOut, status_code=201)
-async def upload_version(
+def upload_version(
     template_id: UUID,
     file: UploadFile = File(...),
     change_note: str | None = Form(None),
@@ -318,7 +319,7 @@ async def upload_version(
         ))
         if not template:
             raise HTTPException(status_code=404, detail="Template not found.")
-        row = await store_version(
+        row = store_version(
             conn, claims=claims, institution_id=institution_id, template=template,
             creator_id=creator_id, file_name=_safe_filename(file.filename),
             data=file.file.read(), change_note=change_note,
@@ -331,7 +332,7 @@ def known_merge_fields() -> dict[str, str]:
     return {f["key"]: f["example"] for f in MERGE_FIELDS}
 
 
-async def store_version(
+def store_version(
     conn: Session, *, claims: dict, institution_id: str, template: dict,
     creator_id: str, file_name: str, data: bytes, change_note: str | None,
 ) -> dict:
@@ -350,7 +351,7 @@ async def store_version(
         checksum = merge_engine.sha256_of(tmp_path)
         size_bytes = tmp_path.stat().st_size
         storage_path = f"{_PREFIX}/{institution_id}/{template['id']}/v{next_version}/{file_name}"
-        await _storage_upload(storage_path, data, ALLOWED_DOCX_MIME)
+        run_async(_storage_upload, storage_path, data, ALLOWED_DOCX_MIME)
 
     row = _one_required(conn.execute(
         text("""
@@ -374,7 +375,7 @@ async def store_version(
 
 
 @router.get("/{template_id}/versions/{version_id}/download")
-async def download_version(
+def download_version(
     template_id: UUID,
     version_id: UUID,
     claims: dict = Depends(current_claims),
@@ -392,7 +393,7 @@ async def download_version(
     ))
     if not row:
         raise HTTPException(status_code=404, detail="Version not found.")
-    data = await _storage_download(row["storage_path"])
+    data = run_async(_storage_download, row["storage_path"])
     if row["checksum_sha256"] and hashlib.sha256(data).hexdigest() != row["checksum_sha256"]:
         raise HTTPException(status_code=409, detail=(
             "This file no longer matches what was uploaded. Do not approve it; reject it and upload again."))
@@ -405,7 +406,7 @@ async def download_version(
 
 
 @router.post("/{template_id}/versions/{version_id}/decide", response_model=VersionOut)
-async def decide_version(
+def decide_version(
     template_id: UUID,
     version_id: UUID,
     body: VersionDecision,
@@ -429,12 +430,12 @@ async def decide_version(
         if version["status"] not in ("draft", "pending_approval"):
             raise HTTPException(status_code=409, detail=f"Version is already {version['status']}.")
         alone = str(version["created_by"]) == checker_id
-        if alone and not four_eyes.allow_self_approval(institution_id, "doc_template.publish"):
+        if alone and not four_eyes.allow_self_approval(institution_id, "doc_template.publish", conn):
             raise HTTPException(status_code=403, detail="Maker and checker must be different members.")
         if alone and body.action == "approve":
             four_eyes.record_single_control(institution_id, "doc_template.publish",
                                             "doc_template_version", str(version_id),
-                                            claims.get("sub"), claims.get("user_role"))
+                                            claims.get("sub"), claims.get("user_role"), conn=conn)
 
         if body.action == "approve":
             row = _one_required(conn.execute(
@@ -557,7 +558,7 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
 
 
 @router.post("/{template_id}/generate", response_model=GenerationOut, status_code=201)
-async def generate_document(
+def generate_document(
     template_id: UUID,
     body: GenerateRequest,
     claims: dict = Depends(current_claims),
@@ -612,7 +613,7 @@ async def generate_document(
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 local_template = tmp_path / version["file_name"]
-                data = await _storage_download(version["storage_path"])
+                data = run_async(_storage_download, version["storage_path"])
                 local_template.write_bytes(data)
 
                 base_name = f"{template['code']}_{body.entity_id}"
@@ -621,11 +622,11 @@ async def generate_document(
                 )
 
                 docx_storage_path = f"{_PREFIX}/{institution_id}/generated/{gen_row['id']}/{docx_path.name}"
-                await _storage_upload(docx_storage_path, docx_path.read_bytes(), ALLOWED_DOCX_MIME)
+                run_async(_storage_upload, docx_storage_path, docx_path.read_bytes(), ALLOWED_DOCX_MIME)
                 pdf_storage_path = None
                 if pdf_path:
                     pdf_storage_path = f"{_PREFIX}/{institution_id}/generated/{gen_row['id']}/{pdf_path.name}"
-                    await _storage_upload(pdf_storage_path, pdf_path.read_bytes(), "application/pdf")
+                    run_async(_storage_upload, pdf_storage_path, pdf_path.read_bytes(), "application/pdf")
 
             row = _one_required(conn.execute(
                 text("""
@@ -658,7 +659,7 @@ async def generate_document(
 
 
 @router.get("/generations", response_model=list[GenerationOut])
-async def list_generations(
+def list_generations(
     entity_type: str | None = None,
     entity_id: UUID | None = None,
     status: GenerationStatus | None = None,
@@ -702,7 +703,7 @@ async def list_generations(
 
 
 @router.get("/generations/{generation_id}/download")
-async def download_generation(
+def download_generation(
     generation_id: UUID,
     fmt: str = "pdf",
     claims: dict = Depends(current_claims),
@@ -719,7 +720,7 @@ async def download_generation(
     if not path:
         raise HTTPException(status_code=404, detail=f"No {fmt} output for this generation.")
 
-    data = await _storage_download(path)
+    data = run_async(_storage_download, path)
     # Stream from memory: the old temp file (delete=False) was never removed, leaving
     # every downloaded deal document on the container's disk.
     media = "application/pdf" if fmt == "pdf" else (

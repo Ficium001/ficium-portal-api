@@ -8,7 +8,7 @@ _and `ficium/api`. Regenerate with `build_api.py` rather than hand-editing._
 | Surface | Scheme |
 |---|---|
 | Portal routes | `Authorization: Bearer <RS256 JWT>` from `ficium-auth`. `institution_id` and role are read from the claims. |
-| `/v1/*` | `fic_live_<64 hex>` API key, verified against an HMAC. Scoped per key. |
+| `/v1/*` | `fic_live_<64 hex>` API key, looked up by its hash. Scoped per key. Not a person's sign-in. |
 | `/public/*` | Shared-secret server-to-server. Called by `ficium`'s Vercel functions, never from a browser. |
 | `/esign/public/{token}` | Unauthenticated ceremony token plus OTP. |
 
@@ -235,25 +235,30 @@ Module-gated routes carry a `require_module(...)` dependency and return **403** 
 
 ### `app/api/api_keys.py`
 
+Administrators only. A second administrator approves in the Inbox (`/approvals/{action_id}/approve`).
+
 | Method | Path | Module | Description |
 |---|---|---|---|
-| `GET` | `/api-keys` | — | API keys (hashes never returned) |
-| `POST` | `/api-keys` | — | Create a key — enters maker-checker as pending |
-| `PUT` | `/api-keys/{key_id}/approve` | — | Approve and activate a key |
-| `POST` | `/api-keys/{key_id}/revoke` | — | Revoke a key |
-| `DELETE` | `/api-keys/{key_id}` | — | Hard-delete a key record |
+| `GET` | `/api-keys` | — | API keys with their state (hashes never returned) |
+| `GET` | `/api-keys/scopes` | — | What a key can be allowed to do |
+| `POST` | `/api-keys` | — | Ask for a key; the answer holds the key, once |
+| `POST` | `/api-keys/{key_id}/revoke` | — | Stop a key now, or withdraw a request |
 
 ### `app/api/webhooks.py`
 
+Administrators only; new endpoints and changes are approved like keys.
+
 | Method | Path | Module | Description |
 |---|---|---|---|
-| `GET` | `/webhooks` | — | Registered webhooks |
-| `POST` | `/webhooks` | — | Register a webhook (endpoint URL is SSRF-validated) |
-| `PUT` | `/webhooks/{webhook_id}` | — | Update a webhook |
-| `DELETE` | `/webhooks/{webhook_id}` | — | Delete a webhook |
-| `POST` | `/webhooks/{webhook_id}/test` | — | Send a test event |
-| `GET` | `/webhooks/{webhook_id}/deliveries` | — | Delivery log with attempts and responses |
-| `POST` | `/webhooks/{webhook_id}/reset-failures` | — | Reset the failure counter (circuit breaker) |
+| `GET` | `/webhooks` | — | Endpoints with their state |
+| `GET` | `/webhooks/events` | — | Events an endpoint can be sent |
+| `POST` | `/webhooks` | — | Ask for an endpoint; the answer holds the signing secret, once |
+| `PUT` | `/webhooks/{webhook_id}` | — | Ask to change the name, address or events |
+| `POST` | `/webhooks/{webhook_id}/pause` | — | Stop sending; events wait |
+| `POST` | `/webhooks/{webhook_id}/resume` | — | Send again, starting with what waited |
+| `POST` | `/webhooks/{webhook_id}/test` | — | Send a test event and show the answer |
+| `GET` | `/webhooks/{webhook_id}/deliveries` | — | Every attempt, with the receiver's answer |
+| `DELETE` | `/webhooks/{webhook_id}` | — | Delete an endpoint |
 
 ### `app/api/entitlements.py`
 
@@ -328,7 +333,8 @@ Module-gated routes carry a `require_module(...)` dependency and return **403** 
 
 ## Webhooks (outbound)
 
-Institutions register endpoints under Settings. Deliveries are signed HMAC-SHA256 over the raw body, retried with exponential backoff up to `retry_max`, and logged in full to `institution.webhook_delivery`. A rising `failure_count` trips a circuit breaker; `POST /webhooks/{id}/reset-failures` clears it. Endpoint URLs are SSRF-validated at registration (`app/core/ssrf.py`).
+Banks register endpoints under Setup > Institution > Webhooks. Format, retries and events:
+`docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`; how it is built: `app/core/webhooks.py`.
 
 ---
 

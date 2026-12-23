@@ -37,9 +37,9 @@ App DB → Portal DB, through the sync described in `ARCHITECTURE.md`.
    Rates are `numeric(8,4)` on the Portal side and `numeric(5,2)` on the App side.
 4. **Currency** defaults to `MUR`; the Portal DB enforces it through
    `catalog.currency`, the App DB stores it as free text.
-5. **Secrets are never stored in plaintext.** Tokens, API keys, passwords and
-   webhook secrets are all persisted as hashes (`*_hash`, `key_hmac`,
-   `password_hash`, `code_hash`).
+5. **Tokens, API keys and passwords are stored as hashes** (`*_hash`). Two secrets
+   Ficium signs with are stored readable by the service only: `webhook.signing_secret`
+   and `autobid.institution_config.engine_signing_secret` (`SECURITY_MODEL.md` §8).
 6. **Audit tables are append-only.** `marketplace.bid_event` and `audit.event`
    have `block_mutation` triggers; the rest are protected by RLS with no
    UPDATE/DELETE policy.
@@ -1023,9 +1023,8 @@ Recording these so they are decisions rather than surprises.
    `institution.pipeline_template` / `pipeline_stage_def`, which is what the
    pipeline module actually uses. The `workflow` tables are not referenced by
    `ficium-portal-api`. Confirm they are empty, then drop them.
-3. **`institution.api_key` carries three key columns** — `key_hmac`,
-   `key_prefix`, `key_hash`. Only the HMAC path is used for verification; the
-   other two are migration residue.
+3. **`institution.api_key`** had a second, unused hash (`key_hmac`). Dropped in
+   db/116: `key_hash` is the one that is checked.
 4. **Credit-product lists are duplicated.** `_CREDIT_PRODUCT_TYPES` in
    `ficium-portal-api` and `CREDIT_PRODUCT_CODES` in `ficium-portal` are two
    hand-maintained copies of the same list, and they drive whether
@@ -1182,25 +1181,26 @@ Recording these so they are decisions rather than surprises.
 
 ### `institution.api_key`
 
+Written only through `institution.request_api_key`, `approve_action` and `revoke_api_key` (db/116).
+
 | Column | Type | Null | Default | Key / Notes |
 |---|---|---|---|---|
 | `id` | uuid | no | `gen_random_uuid()` | PK |
 | `institution_id` | uuid | no |  | FK institution.institution |
 | `label` | text | no |  |  |
-| `key_hmac` | text | no |  |  |
-| `key_prefix` | text | no | `''` |  |
-| `key_hash` | text | no | `''` |  |
+| `key_prefix` | text | no |  | First 17 characters, to recognise it by |
+| `key_hash` | text | no |  | SHA-256 of the key, unique |
 | `scopes` | text[] | no | `'{}'` |  |
 | `active` | boolean | no | `false` |  |
 | `mc_status` | text | no | `'pending_approval'` |  |
-| `created_by` | uuid | yes |  |  |
+| `created_by` | uuid | yes |  | Not used |
 | `requested_by` | uuid | yes |  |  |
 | `approved_by` | uuid | yes |  |  |
 | `approved_at` | timestamptz | yes |  |  |
 | `rejection_note` | text | yes |  |  |
-| `last_used_at` | timestamptz | yes |  |  |
+| `last_used_at` | timestamptz | yes |  | At most once a minute |
 | `last_used_ip` | inet | yes |  |  |
-| `expires_at` | timestamptz | yes |  |  |
+| `expires_at` | timestamptz | no |  | A year after creation at most |
 | `revoked_at` | timestamptz | yes |  |  |
 | `revoked_by` | uuid | yes |  | FK institution.member |
 | `created_at` | timestamptz | no | `now()` |  |
@@ -1666,19 +1666,25 @@ Recording these so they are decisions rather than surprises.
 
 ### `institution.webhook`
 
+Written only through `institution.request_webhook`, `request_webhook_change`, `set_webhook_active`
+and `delete_webhook` (db/116), and by the sender (`app/core/webhooks.py`).
+
 | Column | Type | Null | Default | Key / Notes |
 |---|---|---|---|---|
 | `id` | uuid | no | `gen_random_uuid()` | PK |
 | `institution_id` | uuid | no |  | FK institution.institution |
 | `label` | text | no |  |  |
-| `endpoint_url` | text | no |  | SSRF-validated |
-| `secret_hash` | text | no |  |  |
-| `signing_secret` | text | no | `''` | HMAC-SHA256 key |
+| `endpoint_url` | text | no |  | Checked when set and at every send |
+| `signing_secret` | text | no |  | Readable by the service only |
 | `event_types` | jsonb | no | `'[]'` |  |
-| `active` | boolean | no | `true` |  |
-| `retry_max` | integer | no | `3` |  |
-| `timeout_ms` | integer | no | `30000` |  |
-| `failure_count` | integer | no | `0` | circuit breaker |
+| `mc_status` | text | no | `'pending_approval'` |  |
+| `rejection_note` | text | yes |  |  |
+| `active` | boolean | no | `false` |  |
+| `paused_at` | timestamptz | yes |  |  |
+| `paused_reason` | text | yes |  | admin / failing |
+| `failing_since` | timestamptz | yes |  | NULL: healthy |
+| `warned_at` | timestamptz | yes |  | When the bank was told |
+| `failure_count` | integer | no | `0` | Since the last success |
 | `last_fired_at` | timestamptz | yes |  |  |
 | `last_status` | text | yes |  |  |
 | `created_at` | timestamptz | no | `now()` |  |
@@ -1686,20 +1692,23 @@ Recording these so they are decisions rather than surprises.
 
 ### `institution.webhook_delivery`
 
+The queue and the log in one: a row is written with the change it reports, then sent.
+
 | Column | Type | Null | Default | Key / Notes |
 |---|---|---|---|---|
 | `id` | uuid | no | `gen_random_uuid()` | PK |
 | `webhook_id` | uuid | no |  | FK institution.webhook |
 | `institution_id` | uuid | no |  | FK institution.institution |
 | `event_type` | text | no |  |  |
-| `event_id` | uuid | no |  |  |
+| `event_id` | uuid | no |  | Sent as `webhook-id`, the same on every attempt |
 | `payload` | jsonb | no | `'{}'` |  |
-| `status` | text | no | `'pending'` |  |
+| `status` | text | no | `'pending'` | pending / retrying / delivered / failed / abandoned |
 | `attempts` | integer | no | `0` |  |
 | `last_attempt_at` | timestamptz | yes |  |  |
 | `response_status` | integer | yes |  |  |
-| `response_body` | text | yes |  |  |
-| `next_retry_at` | timestamptz | yes |  | exponential backoff |
+| `response_body` | text | yes |  | First 1,000 characters |
+| `next_retry_at` | timestamptz | yes |  |  |
+| `claimed_until` | timestamptz | yes |  | A sender has it until then |
 | `delivered_at` | timestamptz | yes |  |  |
 | `created_at` | timestamptz | no | `now()` |  |
 

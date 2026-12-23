@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
 
@@ -11,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..core.db import service_session
 from ..core.live import require_live
-from ..core.webhooks import dispatch_event
+from ..core.webhooks import queue_event
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["marketplace"])
@@ -20,7 +19,7 @@ def _row(r) -> dict: return dict(r._mapping)
 
 # ── GET /marketplace/requests ─────────────────────────────────────────────────
 @router.get("/requests", dependencies=[Depends(require_live)])
-async def list_requests(
+def list_requests(
     product_type: str | None = Query(default=None),
     conn: Session = Depends(tenant_conn),
 ) -> list[dict]:
@@ -103,7 +102,7 @@ def _load_intelligence() -> dict:
 
 
 @router.get("/intelligence", dependencies=[Depends(require_live)])
-async def market_intelligence(
+def market_intelligence(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
 ) -> dict:
@@ -120,12 +119,12 @@ async def market_intelligence(
         raise HTTPException(status_code=403, detail="No institution context.")
     if conn.execute(text("SELECT 1 FROM institution.current_member_ctx_v2()")).fetchone() is None:
         raise HTTPException(status_code=403, detail="Not a member of an institution.")
-    return await asyncio.to_thread(_load_intelligence)
+    return _load_intelligence()
 
 
 # ── GET /marketplace/my-bids ──────────────────────────────────────────────────
 @router.get("/my-bids")
-async def list_my_bids(
+def list_my_bids(
     status: str | None = Query(default=None),
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -151,7 +150,7 @@ WITHDRAW_REASON_MAX = 500
 
 
 @router.post("/bids/{bid_id}/withdraw")
-async def withdraw_bid(
+def withdraw_bid(
     bid_id: str,
     body: dict = Body(default={}),
     claims: dict = Depends(current_claims),
@@ -224,7 +223,7 @@ async def withdraw_bid(
 
 
 @router.get("/bids/{bid_id}/reveal")
-async def get_bid_reveal(
+def get_bid_reveal(
     bid_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -267,7 +266,7 @@ async def get_bid_reveal(
 
 # ── GET /marketplace/requests/{request_id}/identity ─────────────────────────
 @router.get("/requests/{request_id}/identity")
-async def get_disclosed_identity(
+def get_disclosed_identity(
     request_id: str,
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -307,7 +306,7 @@ async def get_disclosed_identity(
 
 # ── POST /marketplace/requests/{request_id}/reject ──────────────────────────
 @router.post("/requests/{request_id}/reject", dependencies=[Depends(require_live)])
-async def reject_request(
+def reject_request(
     request_id: str,
     body: dict = Body(default={}),
     claims: dict = Depends(current_claims),
@@ -362,6 +361,7 @@ async def reject_request(
                  "actor_role": claims.get("user_role"), "inst_id": inst_id, "rid": request_id,
                  "reason": reason},
             )
+            queue_event(svc, str(inst_id), "request.rejected", {"request_id": request_id, "reason": reason})
     except DBAPIError as exc:
         msg = str(getattr(exc, "orig", exc))
         hit = next((v for k, v in errors.items() if k in msg), None)
@@ -369,10 +369,6 @@ async def reject_request(
             raise HTTPException(status_code=hit[0], detail=hit[1]) from exc
         raise
 
-    asyncio.create_task(dispatch_event(str(inst_id), "request.rejected", {
-        "request_id": request_id,
-        "reason": reason,
-    }))
     return {"ok": True, "request_id": request_id, "status": "declined"}
 
 # ── Closing expired bid windows (maintenance loop only) ──────────────────────

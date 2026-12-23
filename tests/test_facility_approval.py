@@ -48,6 +48,8 @@ class _Res:
     def scalar_one(self) -> Any:
         return self._scalar
 
+    scalar = scalar_one
+
 
 class _PgError(Exception):
     """Shaped like SQLAlchemy's DBAPIError: the driver error, with its diag, on .orig."""
@@ -114,7 +116,7 @@ def _client(session: Session):
     try:
         with patch("app.deps.service_session", svc), \
              patch("app.api.pipeline.service_session", svc), \
-             patch("app.api.pipeline.dispatch_event"):
+             patch("app.api.pipeline.queue_event"):
             yield TestClient(app, raise_server_exceptions=False)
     finally:
         app.dependency_overrides.clear()
@@ -229,5 +231,5 @@ def test_close_deal_audits() -> None:
 
 
 def test_deal_closed_is_a_webhook_event() -> None:
-    from app.api.webhooks import _VALID_EVENTS
-    assert "deal.closed" in _VALID_EVENTS
+    from app.core.webhook_events import WEBHOOK_EVENTS
+    assert "deal.closed" in WEBHOOK_EVENTS

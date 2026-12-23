@@ -187,7 +187,7 @@ def test_no_membership_or_ambiguous_is_refused(monkeypatch: pytest.MonkeyPatch,
 async def test_request_with_keycloak_token_gets_bank_context(
         keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [_row(True)])
-    c = await deps.current_claims(f"Bearer {kc_token()}")
+    c = await deps._user_claims(kc_token())
     assert c["institution_id"] == IID and c["user_role"] == "institution_admin"
 
 
@@ -195,7 +195,7 @@ async def test_request_from_a_non_member_is_403(
         keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [])
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {kc_token()}")
+        await deps._user_claims(kc_token())
     assert e.value.status_code == 403
 
 
@@ -316,7 +316,7 @@ async def test_keycloak_token_without_the_code_is_401(
     lookups: list[dict] = []
     monkeypatch.setattr(deps, "member_claims", lambda c: lookups.append(c) or c)
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {kc_token(amr=amr)}")
+        await deps._user_claims(kc_token(amr=amr))
     assert e.value.status_code == 401 and e.value.detail == "mfa_required"
     assert lookups == []          # refused before the bank database is read
 
@@ -380,7 +380,7 @@ def bank_realm(keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_bank_realm_token_accepted_from_its_own_address(
         bank_realm: None, monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
-    c = await deps.current_claims(f"Bearer {bank_token()}", origin=ABSA_ORIGIN)
+    c = await deps._user_claims(bank_token(), origin=ABSA_ORIGIN)
     assert c["institution_id"] == IID and c["realm"] == "bank-absa"
 
 
@@ -391,14 +391,14 @@ async def test_bank_token_from_another_banks_address_is_refused(
         self._keys, self._fetched_at = {}, time.monotonic()   # bank-mcb's keys: not absa's
     monkeypatch.setattr(security._JWKSCache, "_refresh", no_keys)
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {bank_token()}",
+        await deps._user_claims(bank_token(),
                                   origin="https://mcb.portal-uat.ficium.net")
     assert e.value.status_code == 401
 
 
 async def test_bank_token_at_the_shared_address_is_refused(bank_realm: None) -> None:
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {bank_token()}", origin="https://portal-uat.ficium.net")
+        await deps._user_claims(bank_token(), origin="https://portal-uat.ficium.net")
     assert e.value.status_code == 401
 
 
@@ -407,7 +407,7 @@ async def test_realm_must_be_the_members_own_bank(bank_realm: None,
     # A valid bank-absa login whose member belongs to a bank on another realm: refused.
     _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-mcb"}])
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {bank_token()}", origin=ABSA_ORIGIN)
+        await deps._user_claims(bank_token(), origin=ABSA_ORIGIN)
     assert e.value.status_code == 403
 
 
@@ -415,15 +415,15 @@ async def test_shared_realm_token_refused_for_a_bank_with_its_own_realm(
         keycloak_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {kc_token()}")
+        await deps._user_claims(kc_token())
     assert e.value.status_code == 403
 
 
 async def test_passkey_counts_as_the_second_factor(bank_realm: None,
                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     _db(monkeypatch, [{**_row(True), "keycloak_realm": "bank-absa"}])
-    c = await deps.current_claims(f"Bearer {bank_token(amr=['pwd', 'hwk'])}", origin=ABSA_ORIGIN)
+    c = await deps._user_claims(bank_token(amr=['pwd', 'hwk']), origin=ABSA_ORIGIN)
     assert c["realm"] == "bank-absa"
     with pytest.raises(HTTPException) as e:
-        await deps.current_claims(f"Bearer {bank_token(amr=['pwd'])}", origin=ABSA_ORIGIN)
+        await deps._user_claims(bank_token(amr=['pwd']), origin=ABSA_ORIGIN)
     assert e.value.detail == "mfa_required"

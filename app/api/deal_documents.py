@@ -29,6 +29,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core.aio import run_async
 from ..core.db import service_session
 from ..core.storage import storage_signed_upload_url, storage_signed_url
 from ..deps import current_claims, require_module
@@ -166,7 +167,7 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
 
 
 @router.post("/pipelines/{pipeline_id}/documents/{doc_id}/upload-url")
-async def deal_document_upload_url(
+def deal_document_upload_url(
     pipeline_id: str, doc_id: str, body: dict = Body(...), claims: dict = Depends(current_claims),
 ) -> dict:
     iid, _ = _ctx(claims)
@@ -181,7 +182,7 @@ async def deal_document_upload_url(
     if doc["status"] == "verified":
         raise HTTPException(status_code=409, detail=_ERRORS["DOC_ALREADY_VERIFIED"][1])
     ext = _safe_ext(str(body.get("file_name") or "file"))
-    return await storage_signed_upload_url(f"{_prefix(iid, pipeline_id, doc_id)}{uuid.uuid4()}.{ext}")
+    return run_async(storage_signed_upload_url, f"{_prefix(iid, pipeline_id, doc_id)}{uuid.uuid4()}.{ext}")
 
 
 def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -> dict:
@@ -249,14 +250,14 @@ def waive_document(pipeline_id: str, doc_id: str, body: dict = Body(...),
 
 
 @router.get("/pipelines/{pipeline_id}/documents/{doc_id}/file")
-async def document_file(pipeline_id: str, doc_id: str,
+def document_file(pipeline_id: str, doc_id: str,
                         claims: dict = Depends(current_claims)) -> dict:
     iid, _ = _ctx(claims)
     with service_session() as conn:
         doc = _doc(conn, iid, pipeline_id, doc_id)
     if not doc["storage_path"]:
         raise HTTPException(status_code=404, detail="No file uploaded yet.")
-    return {"url": await storage_signed_url(doc["storage_path"], 300), "file_name": doc["file_name"]}
+    return {"url": run_async(storage_signed_url, doc["storage_path"], 300), "file_name": doc["file_name"]}
 
 
 # ── Checklist configuration (per workflow) ────────────────────────────────────

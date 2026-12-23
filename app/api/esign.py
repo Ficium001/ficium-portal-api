@@ -41,6 +41,8 @@ from sqlalchemy import Row, text
 from sqlalchemy.orm import Session
 
 from ..core import api_traffic, offer_gate
+from ..core.aio import run_async
+from ..core.client_ip import client_ip
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.ratelimit import limiter
@@ -48,7 +50,7 @@ from ..core.storage import storage_download as _storage_download
 from ..core.storage import storage_signed_url as _storage_signed_url
 from ..core.storage import storage_upload as _storage_upload
 from ..deps import current_claims as get_claims
-from ..deps import tenant_conn
+from ..deps import service_conn, tenant_conn
 
 
 def _row_or_500(row: Row[Any] | None, context: str) -> Row[Any]:
@@ -58,17 +60,6 @@ def _row_or_500(row: Row[Any] | None, context: str) -> Row[Any]:
         raise HTTPException(status_code=500, detail="Internal error.")
     return row
 
-
-def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "0.0.0.0"
-
-
-def service_conn():
-    """FastAPI dependency wrapper over core.db.service_session (privileged,
-    outside tenant RLS — used ONLY for signer-token resolution where no
-    tenant context exists before the token resolves)."""
-    with service_session() as session:
-        yield session
 
 log = structlog.get_logger()
 
@@ -165,7 +156,7 @@ def _email_failed(what: str) -> HTTPException:
 # ── institution side ─────────────────────────────────────────────────────────
 
 @router.post("/envelopes")
-async def create_envelope(
+def create_envelope(
     body: dict = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -191,7 +182,7 @@ async def create_envelope(
         if derived:
             body["entity_type"] = derived
 
-    doc = await _storage_download(body["document_path"])
+    doc = run_async(_storage_download, body["document_path"])
     doc_hash = hashlib.sha256(doc).hexdigest()
 
     b_raw, b_hash = _new_token()
@@ -244,13 +235,15 @@ async def create_envelope(
     ttl = int(body.get("expires_hours") or 72)
     title = _e(body["title"])
     try:
-        await _send_email(
+        run_async(
+            _send_email,
             body["borrower_email"], f"Action required: sign {body['title']}",
             f"<p>Dear {_e(body['borrower_name'])},</p>"
             f"<p>Please review and sign: <a href='{base}/sign/{b_raw}'>{title}</a>."
             f" This link expires in {ttl} hours.</p>",
         )
-        await _send_email(
+        run_async(
+            _send_email,
             body["countersigner_email"], f"Countersignature pending: {body['title']}",
             f"<p>Dear {_e(body['countersigner_name'])},</p>"
             f"<p>Your countersignature will be required once the borrower signs: "
@@ -282,7 +275,7 @@ def _link_generation(institution_id: str, generation_id: str | None, envelope_id
 
 
 @router.get("/envelopes")
-async def list_envelopes(
+def list_envelopes(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     _require_module(claims)
@@ -301,7 +294,7 @@ async def list_envelopes(
 
 
 @router.get("/envelopes/{envelope_id}/events")
-async def envelope_events(
+def envelope_events(
     envelope_id: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -321,7 +314,7 @@ async def envelope_events(
 
 
 @router.get("/envelopes/{envelope_id}/sealed-url")
-async def sealed_url(
+def sealed_url(
     envelope_id: str,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
@@ -333,7 +326,7 @@ async def sealed_url(
     """), {"id": envelope_id}).fetchone()
     if row is None or not row.sealed_path:
         raise HTTPException(status_code=404, detail="Sealed document not available.")
-    url = await _storage_signed_url(row.sealed_path)
+    url = run_async(_storage_signed_url, row.sealed_path)
     return {"url": url, "sha256": row.sealed_sha256}
 
 
@@ -362,7 +355,7 @@ def _live_signer(conn: Session, token: str):
 
 
 @router.get("/public/{token}")
-async def ceremony_state(
+def ceremony_state(
     token: str, request: Request, conn: Session = Depends(service_conn)
 ) -> dict:
     s = _live_signer(conn, token)
@@ -374,9 +367,9 @@ async def ceremony_state(
         "SELECT institution.esign_append_event(:e, :s, 'viewed', '{}', "
         "CAST(:ip AS inet), :ua)"
     ), {"e": s.envelope_id, "s": s.id,
-        "ip": _client_ip(request), "ua": request.headers.get("user-agent", "")})
+        "ip": client_ip(request) or "0.0.0.0", "ua": request.headers.get("user-agent", "")})
     conn.commit()
-    doc_url = await _storage_signed_url(s.document_path)
+    doc_url = run_async(_storage_signed_url, s.document_path)
     return {
         "title": s.title, "party": s.party, "display_name": s.display_name,
         "signer_status": s.status, "envelope_status": s.envelope_status,
@@ -387,7 +380,7 @@ async def ceremony_state(
 
 @router.post("/public/{token}/otp")
 @limiter.limit("10/hour")
-async def request_otp(
+def request_otp(
     token: str, request: Request, response: Response, conn: Session = Depends(service_conn),
 ) -> dict:
     s = _live_signer(conn, token)
@@ -411,7 +404,8 @@ async def request_otp(
     ), {"e": s.envelope_id, "s": s.id})
     conn.commit()
     try:
-        await _send_email(
+        run_async(
+            _send_email,
             s.email, "Your Ficium signing code",
             f"<p>Dear {_e(s.display_name)},</p><p>Your one-time signing code is "
             f"<strong>{otp}</strong>. It expires in {OTP_TTL_MIN} minutes.</p>",
@@ -423,7 +417,7 @@ async def request_otp(
 
 @router.post("/public/{token}/otp/verify")
 @limiter.limit("30/hour")
-async def verify_otp(
+def verify_otp(
     token: str, request: Request, response: Response,
     body: dict = Body(...), conn: Session = Depends(service_conn),
 ) -> dict:
@@ -441,7 +435,7 @@ async def verify_otp(
                          "ok", False))
         and hmac.compare_digest(row.otp_hash, _otp_hash(otp))
     )
-    ip, ua = _client_ip(request), request.headers.get("user-agent", "")
+    ip, ua = client_ip(request) or "0.0.0.0", request.headers.get("user-agent", "")
     if valid:
         conn.execute(text("""
             UPDATE institution.esign_signer
@@ -466,14 +460,14 @@ async def verify_otp(
 
 
 @router.post("/public/{token}/sign")
-async def sign(
+def sign(
     token: str, request: Request, conn: Session = Depends(service_conn)
 ) -> dict:
     s = _live_signer(conn, token)
     try:
         row = conn.execute(text(
             "SELECT institution.esign_sign(:id, CAST(:ip AS inet), :ua) AS status"
-        ), {"id": s.id, "ip": _client_ip(request),
+        ), {"id": s.id, "ip": client_ip(request) or "0.0.0.0",
             "ua": request.headers.get("user-agent", "")}).fetchone()
     except Exception as e:  # noqa: BLE001
         msg = str(e)
@@ -492,12 +486,12 @@ async def sign(
     status = row.status
     conn.commit()
     if status == "completed":
-        await _seal(conn, str(s.envelope_id))
+        _seal(conn, str(s.envelope_id))
     return {"envelope_status": status}
 
 
 @router.post("/public/{token}/decline")
-async def decline(
+def decline(
     token: str, request: Request,
     body: dict = Body(...), conn: Session = Depends(service_conn),
 ) -> dict:
@@ -507,7 +501,7 @@ async def decline(
         raise HTTPException(status_code=422, detail="A brief reason is required.")
     conn.execute(text(
         "SELECT institution.esign_decline(:id, :reason, CAST(:ip AS inet), :ua)"
-    ), {"id": s.id, "reason": reason, "ip": _client_ip(request),
+    ), {"id": s.id, "reason": reason, "ip": client_ip(request) or "0.0.0.0",
         "ua": request.headers.get("user-agent", "")})
     conn.commit()
     return {"ok": True}
@@ -515,7 +509,7 @@ async def decline(
 
 # ── sealing ──────────────────────────────────────────────────────────────────
 
-async def _seal(conn: Session, envelope_id: str) -> None:
+def _seal(conn: Session, envelope_id: str) -> None:
     """Append the audit certificate page and store the sealed PDF + its hash."""
     from pypdf import PdfReader, PdfWriter
     from reportlab.lib.pagesizes import A4
@@ -535,7 +529,7 @@ async def _seal(conn: Session, envelope_id: str) -> None:
     """), {"id": envelope_id}).fetchall()
     chain_tip = events[-1].hash if events else "GENESIS"
 
-    source = await _storage_download(env.document_path)
+    source = run_async(_storage_download, env.document_path)
     if hashlib.sha256(source).hexdigest() != env.document_sha256:
         log.error("esign_source_tampered", envelope_id=envelope_id)
         raise HTTPException(status_code=409, detail="Source document integrity failure.")
@@ -584,7 +578,7 @@ async def _seal(conn: Session, envelope_id: str) -> None:
     sealed_hash = hashlib.sha256(sealed).hexdigest()
     sealed_path = f"esign/sealed/{envelope_id}.pdf"
 
-    await _storage_upload(sealed_path, sealed, "application/pdf")
+    run_async(_storage_upload, sealed_path, sealed, "application/pdf")
     conn.execute(text("""
         UPDATE institution.esign_envelope
         SET sealed_path = :p, sealed_sha256 = :h WHERE id = :id

@@ -1,93 +1,117 @@
-# Ficium API Integration Guide
+# Ficium Bank API: integration guide
 
-_For institution engineering teams (MCB and future partners)_  
-_Last updated: 1 July 2026_
+For the engineers who connect a bank's own systems to Ficium.
 
----
+- **You call us** (section 2 to 4): read requests, place bids, move deals forward.
+- **We call you** (section 5): signed webhooks when something happens.
 
-## Overview
+Every route, field and answer: `<base URL>/v1/docs`. The same as a file for Postman or a client
+generator: `<base URL>/v1/openapi.json`. Both are open, no key needed.
 
-Ficium exposes a versioned REST API at `https://ficium-portal-api-production.up.railway.app/v1/` that lets your internal systems interact with the marketplace programmatically — without a human logging into the portal.
-
-Typical integration patterns:
-
-- **LOS (Loan Origination System)** polls `/v1/requests` for new borrower requests matching your product range, then submits bids via `POST /v1/bids`.
-- **Core banking** receives `bid.accepted` webhook events when a borrower accepts your offer, triggers internal loan file creation.
-- **Workflow system** calls `PUT /v1/pipeline/.../advance` as each internal stage completes, keeping Ficium's pipeline in sync.
-- **Analytics / reporting** pulls `/v1/analytics/summary` on schedule.
+| Environment | Base URL |
+|---|---|
+| UAT | `https://portal-api-uat.ficium.net` |
+| Production | Ficium gives it to you at go-live |
 
 ---
 
-## 1. Getting an API key
+## 1. Get a key
 
-API keys are managed in the Ficium Portal under **Settings → API Keys**.
+1. In the portal, an administrator opens **Setup > Institution > API keys**, names the key after the
+   system that will use it and picks what it may do.
+2. The key (`fic_live_...`) is shown **once**. Put it in your vault. Ficium keeps only a fingerprint
+   of it and cannot show it again.
+3. A **second administrator** approves it in **Inbox**. Until then it answers `401` and says so.
 
-1. A portal admin (maker) creates a key, specifying a label and the required scopes.
-2. A second portal admin (checker) approves the key — maker-checker is enforced, the same user cannot create and approve.
-3. The raw key (`fic_live_<64 hex chars>`) is shown **once** at creation. Copy it to your vault (AWS Secrets Manager, HashiCorp Vault, etc.) immediately.
-4. The key is now active.
+| Scope | What the key can do |
+|---|---|
+| `marketplace:read` | See the open requests you can bid on |
+| `bids:read` | See your own bids and what became of them |
+| `bids:write` | Place and improve bids |
+| `pipeline:write` | Complete deal stages, record credit decisions and bookings |
+| `analytics:read` | Read your totals |
 
-**Key rotation** — to rotate: create a new key, approve it, update your systems, then revoke the old key. There is no grace period.
+Use one key per system, with only the scopes it needs. A key works for a year at most; choose less
+if your policy asks for it.
 
-**Scopes** — request only the scopes your integration needs:
+**Replace a key** before it ends: create a new one, have it approved, switch your system over, then
+revoke the old one. Both work in between, so nothing stops.
 
-| Scope | What it allows |
-|-------|---------------|
-| `marketplace:read` | Browse open borrower requests |
-| `bids:read` | View your submitted bids |
-| `bids:write` | Submit bids |
-| `pipeline:read` | View pipeline status |
-| `pipeline:write` | Advance pipeline stages |
-| `analytics:read` | Pull performance metrics |
-| `documents:write` | Upload documents to pipeline stages |
+**Revoke a key** (one administrator is enough) and it stops at the next call.
 
 ---
 
-## 2. Making requests
-
-All API calls use `Authorization: Bearer <api_key>`:
+## 2. Call the API
 
 ```http
-GET /v1/requests?product_type=personal_loan&amount_min=50000&amount_max=500000
-Authorization: Bearer fic_live_a3b4c5d6e7f8...
-Content-Type: application/json
+GET /v1/bids HTTP/1.1
+Host: portal-api-uat.ficium.net
+Authorization: Bearer fic_live_...
 ```
 
-Base URL: `https://ficium-portal-api-production.up.railway.app`
+Bodies and answers are JSON. Times are UTC (ISO 8601). **Rates are fractions**: `0.0875` is 8.75 %
+a year. Amounts are in the request's currency. New fields may be added to an answer at any time, so
+ignore the ones you don't know. Anything that would break you goes to `/v2`.
 
-OpenAPI spec (Swagger UI): `https://ficium-portal-api-production.up.railway.app/docs`
+### Errors
+
+```json
+{"detail": "This API key does not have the scope bids:write. Create a key with it in Setup > Institution > API keys."}
+```
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `401` | No key, or it is wrong, waiting for approval, expired or revoked. `detail` says which | Fix the key |
+| `403` | The key lacks the scope, or your bank is suspended | Don't retry |
+| `404` | Not found, or not yours | Don't retry |
+| `409` | Refused by a rule: window closed, one offer per request, stage not active | Read `detail` |
+| `422` | A field is missing or wrong | Fix the request |
+| `429` | Too many calls | Wait `Retry-After` seconds |
+| `500` | Our fault | Retry later. The body has a `request_id` |
+| `503` | Busy or being updated | Retry after `Retry-After` seconds, or 5 |
+
+Every answer carries an **`X-Request-Id`**. Quote it to Ficium and we find that exact call. You may
+send your own in the request (up to 64 letters, digits, `.`, `_` or `-`) and it is kept.
+
+### Limits
+
+600 calls a minute for each key, of which 60 may be new bids and 60 improvements. Answers say
+what is left: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (unix seconds).
+Webhooks save you from polling.
 
 ---
 
-## 3. Core workflows
+## 3. Bid
 
-### 3a. Browse and bid on requests
+```http
+GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
+```
 
-```bash
-# 1. Get open requests your institution is eligible to bid on
-GET /v1/requests?product_type=personal_loan&limit=20
-
-# Response
+```json
 {
-  "total": 47,
-  "requests": [
-    {
-      "id": "3f8a1b2c-...",
-      "product_type": "personal_loan",
-      "amount_requested": 250000,
-      "term_months": 60,
-      "purpose": "home_improvement",
-      "ficium_risk_tier": "B",
-      "ficium_score": 712,
-      "bid_window_closes_at": "2026-07-03T14:00:00Z",
-      "already_bid": false
-    }
-  ]
+  "total": 47, "limit": 20, "offset": 0,
+  "requests": [{
+    "request_id": "3f8a1b2c-...",
+    "product_type": "personal_loan",
+    "status": "open",
+    "bid_window_closes_at": "2027-01-08T14:00:00+00:00",
+    "created_at": "2027-01-05T09:12:44+00:00",
+    "allocation_mode": "single",
+    "facts": {"product": "personal_loan", "amount": 250000, "term_months": 60, "currency": "MUR",
+              "risk_tier": "B", "ficium_score": 712},
+    "already_bid": false
+  }]
 }
+```
 
-# 2. Submit a bid. Rates are fractions: 0.0875 is 8.75 % a year.
+Only requests you can bid on: your products, your market, still open. The client is anonymous.
+
+```http
 POST /v1/bids
-Idempotency-Key: los-2026-000123        # 8 to 100 characters; makes a retry safe
+Idempotency-Key: los-2027-000123
+```
+
+```json
 {
   "request_id": "3f8a1b2c-...",
   "rate": 0.0875,
@@ -95,275 +119,183 @@ Idempotency-Key: los-2026-000123        # 8 to 100 characters; makes a retry saf
   "amount_offered": 250000,
   "term_months": 60,
   "rate_valid_days": 30,
-  "conditions": "Subject to satisfactory credit check and income verification.",
+  "conditions": "Subject to income verification.",
   "fee_structure": {
     "fees": [
       {"label": "Processing fee", "type": "percent", "value": 1, "when": "upfront"},
       {"label": "Account fee", "type": "fixed", "value": 100, "when": "monthly"}
-    ],
-    "reference": {"code": "PLR", "margin_pct": 1.5},   # optional; one of your active reference rates
-    "late_charges": "2 % a year on the late amount"    # optional; required in some markets
-  }
-}
-
-# 201: the client has the offer
-{"id": "bid-uuid", "action_id": "...", "status": "submitted"}
-
-# 202: your bank asks for a second person on offers (Setup > Controls). Somebody other than
-# the person who asked for the API key approves it in the portal; then it is in GET /v1/bids.
-{"id": null, "action_id": "...", "status": "pending_approval"}
-
-# 409 / 422: refused, with the reason in "detail"
-
-# 3. Improve a live bid (better for the client only, before the window closes)
-POST /v1/bids/{id}/improve
-{"rate": 0.085}
-```
-
-Ficium works out the monthly repayment, total cost and APR from the rate, amount, term and
-fees, and returns them in `fee_structure.quote` on `GET /v1/bids`. State every fee: an
-unknown field in `fee_structure` is refused, because the APR would leave it out.
-
-### 3b. Advance a pipeline stage
-
-When your LOS completes an internal stage (e.g. credit check done, offer letter issued), call:
-
-```bash
-PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance
-{
-  "note": "Credit assessment completed. Score: 712. Approved."
-}
-
-# Response
-{
-  "loan_id": "...",
-  "stage_id": "...",
-  "stage_key": "credit_docs",
-  "status": "completed",
-  "pipeline_completed": false,
-  "next_stage_id": "..."
-}
-```
-
-Get `loan_id` and `stage_id` from the `bid.accepted` webhook payload (see section 4).
-
-### 3c. Pull analytics
-
-```bash
-GET /v1/analytics/summary?days=30
-
-{
-  "period_days": 30,
-  "bids": {
-    "total_bids": 42,
-    "accepted_bids": 11,
-    "rejected_bids": 18,
-    "pending_bids": 13,
-    "avg_rate": 9.12,
-    "avg_amount": 187500,
-    "total_accepted_value": 2062500,
-    "acceptance_rate_pct": 26.2
-  },
-  "pipelines": {
-    "total_pipelines": 11,
-    "completed_pipelines": 3,
-    "active_pipelines": 8,
-    "avg_deal_amount": 187500,
-    "avg_deal_rate": 8.84,
-    "avg_completion_days": 18.5
+    ]
   }
 }
 ```
+
+| Answer | Meaning |
+|---|---|
+| `201 {"status": "submitted", "id": "..."}` | The client has your offer |
+| `202 {"status": "pending_approval", "id": null}` | Your bank asks for a second person on offers. Somebody other than the person who asked for the key approves it in **Inbox**; then it is in `GET /v1/bids` |
+| `409` or `422` | Refused; `detail` says why |
+
+- **`Idempotency-Key`** (8 to 100 characters, your own reference) makes a retry safe: the same key
+  never places a second bid. Always send one.
+- **State every fee.** Ficium works out the instalment, total cost and APR from what you send and
+  returns them in `fee_structure.quote`. An unknown field in `fee_structure` is refused, because
+  the APR would leave it out.
+- Optional in `fee_structure`: `"reference": {"code": "PLR", "margin_pct": 1.5}` (one of your own
+  reference rates) and `"late_charges": "..."` (required in some markets).
+
+Improve a live bid, for the client's benefit only and before the window closes:
+`POST /v1/bids/{id}/improve` with `{"rate": 0.085}`.
 
 ---
 
-## 4. Receiving webhooks
+## 4. Work a deal
 
-Register your endpoint in the Ficium Portal under **Settings → Webhooks**.
+A won bid opens a deal. You learn of it from the `bid.accepted` webhook, which names the deal
+(`loan_id`) and its first stage (`stage_id`).
 
-Ficium sends a signed HTTP POST to your endpoint for each event. **Verify the signature before processing.**
+| Step | Call |
+|---|---|
+| A stage is done | `PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance` with `{"note": "..."}` |
+| Your credit system decided | `POST /v1/pipeline/{loan_id}/credit-decision` |
+| What a booking needs | `GET /v1/pipeline/{loan_id}/booking/requirements` |
+| Booked in core banking | `POST /v1/pipeline/{loan_id}/booking` |
+| Correct a booking | `PUT /v1/pipeline/{loan_id}/booking` |
+| The account ended | `POST /v1/pipeline/{loan_id}/booking/closure` |
 
-### Signature verification
+Completing a stage answers with `next_stage_id`, and so does the `pipeline.stage_changed` webhook.
+`"status": "awaiting_approval"` means a colleague must approve that stage in the portal first. A
+stage with required documents cannot be completed until they are verified there.
+
+```json
+{"outcome": "approved_with_conditions", "external_reference": "CR-2027-0042",
+ "conditions": ["Proof of income"]}
+```
+
+`outcome` is `approved`, `approved_with_conditions` (send `conditions`), `referred_back` or
+`declined` (send `reason`).
+
+```json
+{"core_reference": "LN-000817", "booked_on": "2027-01-20", "disbursed_amount": 250000}
+```
+
+Your totals: `GET /v1/analytics/summary?days=30`.
+
+---
+
+## 5. Receive webhooks
+
+### Set up
+
+1. An administrator opens **Setup > Institution > Webhooks**, enters your address and picks events.
+   It must be `https://` with a valid certificate and reachable from the internet.
+2. The signing secret (`whsec_...`) is shown **once**. Put it in your vault.
+3. A second administrator approves it in **Inbox**. Changing the address or the events is approved
+   the same way; the old ones stay in use until then.
+4. Press **Send test**. The portal shows what your server answered.
+
+### What arrives
+
+```http
+POST /your/path HTTP/1.1
+Content-Type: application/json
+webhook-id: 0b0e9f1c-6a51-4c8e-9a57-0a4bd5c1e6f2
+webhook-timestamp: 1767600000
+webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+
+{"event_id":"0b0e9f1c-...","event_type":"bid.accepted","occurred_at":"2027-01-05T08:00:00+00:00","bid_id":"..."}
+```
+
+### Check that it is from us
+
+This is the open [Standard Webhooks](https://www.standardwebhooks.com) format, so most languages
+have a ready library: give it your secret, the three headers and the **raw** body. By hand:
 
 ```python
-import hmac
-import hashlib
+import base64, hashlib, hmac, time
 
-def verify_ficium_webhook(body: bytes, signature_header: str, signing_secret: str) -> bool:
-    """
-    signature_header is the value of X-Ficium-Signature-256.
-    signing_secret is the value shown when you registered the webhook.
-    """
-    expected = "sha256=" + hmac.new(
-        signing_secret.encode(),
-        body,
-        hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
+def from_ficium(secret: str, headers: dict[str, str], body: bytes) -> bool:
+    sent_at = headers["webhook-timestamp"]
+    if abs(time.time() - int(sent_at)) > 300:           # too old: somebody may be replaying it
+        return False
+    signed = f"{headers['webhook-id']}.{sent_at}.".encode() + body
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    ours = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    return any(hmac.compare_digest(s, f"v1,{ours}") for s in headers["webhook-signature"].split())
 ```
 
 ```javascript
-const crypto = require('crypto');
+const crypto = require("crypto");
 
-function verifyFiciumWebhook(bodyBuffer, signatureHeader, signingSecret) {
-  const expected = 'sha256=' + crypto
-    .createHmac('sha256', signingSecret)
-    .update(bodyBuffer)
-    .digest('hex');
-  return crypto.timingSafeEqual(
-    Buffer.from(expected),
-    Buffer.from(signatureHeader)
-  );
+function fromFicium(secret, headers, body) {            // body: the raw Buffer, not parsed JSON
+  const sentAt = headers["webhook-timestamp"];
+  if (Math.abs(Date.now() / 1000 - Number(sentAt)) > 300) return false;
+  const key = Buffer.from(secret.replace("whsec_", ""), "base64");
+  const ours = "v1," + crypto.createHmac("sha256", key)
+    .update(`${headers["webhook-id"]}.${sentAt}.`).update(body).digest("base64");
+  return headers["webhook-signature"].split(" ").some(
+    (s) => s.length === ours.length && crypto.timingSafeEqual(Buffer.from(s), Buffer.from(ours)));
 }
 ```
 
-### Webhook headers
+The signature header can hold several, separated by spaces: accept the message if one matches.
 
-```
-X-Ficium-Event: bid.accepted
-X-Ficium-Delivery: <uuid>          # unique per delivery attempt
-X-Ficium-Timestamp: 1751366400    # unix epoch — reject if > 5 min old
-X-Ficium-Signature-256: sha256=<hex>
-Content-Type: application/json
-```
+### Answer
 
-### Event catalog
+- Answer any **2xx within 15 seconds**. Store the event first and work on it afterwards.
+- **Ignore a `webhook-id` you already have**: a retry carries the same one.
+- Events can arrive out of order. Trust `occurred_at`, not the order.
 
-Subscribe to any of these when you register a webhook (`event_types`). The list is also
-served by `GET /webhooks/events` (what the portal's Webhooks screen shows) and is defined
-once in `app/core/webhook_events.py`. Every payload starts with `event_id` and `event_type`.
+### When you don't answer
 
-| Group | Events |
+| | |
 |---|---|
-| Marketplace | `request.new`, `request.rejected`, `bid.accepted`, `bid.rejected`, `identity.revealed` |
-| Deals | `pipeline.stage_changed`, `deal.credit_decided`, `deal.booked`, `deal.booking_corrected`, `deal.booking_closed`, `deal.closed` |
-| Approvals | `approval.requested`, `approval.stage.completed`, `approval.sla.breached`, `approval.escalated`, `approval.completed`, `approval.rejected`, `approval.withdrawn`, `approval.expired` |
-| E-signature | `esign.completed`, `esign.declined`, `esign.expired` |
+| We try again | after 5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h and 24 h: 10 attempts in about 3 days |
+| After 30 minutes without success | your administrators get a notification and an email |
+| After 3 days without success | the endpoint is switched off; they are told again |
+| When it answers again | everything that waited is sent at once |
+| While it is switched off or paused | events wait up to 7 days |
 
-**Approval and e-signature events** are sent within about a minute of the change (they
-are read from the approval engine's outbox). Their fields:
+Every attempt is in the portal under **Setup > Institution > Webhooks > Log**, with your server's
+answer, for 90 days.
 
-| Event | Fields after `event_id`, `event_type` |
-|---|---|
-| `approval.requested`, `approval.completed`, `approval.rejected` | `instance_id`, `entity_type`, `entity_id` |
-| `approval.stage.completed` | `instance_id`, `seq`, `outcome` (`approved` / `rejected`) |
-| `approval.sla.breached` | `instance_id`, `stage_id` |
-| `approval.escalated` | `instance_id`, `escalate_to_template_id`, `entity_type`, `entity_id` |
-| `approval.withdrawn` | `instance_id`, `reason`, `actor` |
-| `approval.expired` | `instance_id` |
-| `esign.completed` | `envelope_id`, `entity_type`, `entity_id` |
-| `esign.declined` | `envelope_id`, `entity_type`, `entity_id`, `reason` |
-| `esign.expired` | `envelope_id` |
+### Events
 
-`entity_type` is what was approved or signed (`loan_pipeline` = a deal; `entity_id` is
-then the deal id).
+Each has `event_id`, `event_type` and `occurred_at`, then:
 
-### Event payloads
+| Event | When | Fields |
+|---|---|---|
+| `request.new` | A client posted a request you can bid on | `request_id`, `product_type`, `amount`, `term_months` |
+| `request.rejected` | Your bank declined a request | `request_id`, `reason` |
+| `bid.accepted` | A client accepted your bid | `bid_id`, `request_id`, `loan_id`, `stage_id`, `deal_amount`, `deal_rate` (a fraction), `deal_term_months` |
+| `bid.rejected` | Another bank was chosen, the request closed, or your bid lapsed | `bid_id`, `request_id`, `reason` |
+| `identity.revealed` | The client's details are now in the portal | `bid_id`, `request_id`, `loan_id` |
+| `pipeline.stage_changed` | A stage was completed or waits for approval, whoever moved it | `loan_id`, `stage_id`, `stage_key`, `new_status`, `pipeline_completed`, `next_stage_id`, `note` |
+| `deal.credit_decided` | A credit decision was recorded | `loan_id`, `outcome`, `conditions`, `reason`, `external_reference`, `decided_at`, `deal_status` |
+| `deal.booked`, `deal.booking_corrected` | A booking was recorded or corrected | `loan_id`, `core_reference`, `booked_on`, `disbursed_amount`, `disbursed_on`, `monthly_amount`, `term_months` |
+| `deal.booking_closed` | A booked account ended | `loan_id`, `core_reference`, `closed_on`, `reason` |
+| `deal.closed` | A deal ended without a booking | `loan_id`, `outcome` (`declined` or `withdrawn`), `reason` |
+| `approval.requested`, `approval.completed`, `approval.rejected` | An approval started or ended | `instance_id`, `entity_type`, `entity_id` |
+| `approval.stage.completed` | One step of it ended | `instance_id`, `seq`, `outcome` |
+| `approval.sla.breached` | A step is late | `instance_id`, `stage_id` |
+| `approval.escalated` | A late step moved up | `instance_id`, `escalate_to_template_id`, `entity_type`, `entity_id` |
+| `approval.withdrawn` | The approval was withdrawn | `instance_id`, `reason`, `actor` |
+| `approval.expired` | The approval ran out of time | `instance_id` |
+| `esign.completed`, `esign.declined` | A document was signed by all, or refused | `envelope_id`, `entity_type`, `entity_id`, `reason` (refused) |
+| `esign.expired` | A document was not signed in time | `envelope_id` |
 
-**`bid.accepted`** — fired when a borrower accepts your bid:
-```json
-{
-  "event_id": "uuid",
-  "event_type": "bid.accepted",
-  "bid_id": "uuid",
-  "request_id": "uuid",
-  "loan_id": "uuid",
-  "deal_amount": 250000,
-  "deal_rate": 8.75,
-  "deal_term_months": 60,
-  "institution_id": "uuid"
-}
-```
-
-**`pipeline.stage_changed`** — fired when a stage is advanced (including by your LOS):
-```json
-{
-  "event_id": "uuid",
-  "event_type": "pipeline.stage_changed",
-  "loan_id": "uuid",
-  "stage_id": "uuid",
-  "stage_key": "credit_docs",
-  "previous_status": "in_progress",
-  "new_status": "completed",
-  "pipeline_completed": false,
-  "next_stage_id": "uuid"
-}
-```
-
-**`bid.rejected`** — fired when a bid expires or the request closes without acceptance:
-```json
-{
-  "event_id": "uuid",
-  "event_type": "bid.rejected",
-  "bid_id": "uuid",
-  "request_id": "uuid",
-  "reason": "request_expired"
-}
-```
-
-### Responding to webhooks
-
-Return HTTP 2xx within the timeout (default 30s). Any non-2xx or timeout is treated as a failure. Ficium retries with exponential backoff: 5s → 25s → 125s (3 attempts). After 10 consecutive failures your webhook endpoint is auto-disabled; reset it in the portal.
-
-**Idempotency** — use `X-Ficium-Delivery` as an idempotency key. The same delivery may be retried multiple times.
+Ficium never puts a client's name, contact details or documents in an event. `note`, `conditions` and
+`reason` are your own colleagues' or systems' words.
 
 ---
 
-## 5. Replay protection
+## 6. Before go-live
 
-Check `X-Ficium-Timestamp` on every request. Reject if the timestamp is more than 5 minutes old:
+- [ ] Keys and secrets are in a vault, one key per system
+- [ ] Webhook signatures and timestamps are checked, on the raw body
+- [ ] A repeated `webhook-id` changes nothing
+- [ ] Bids carry an `Idempotency-Key`
+- [ ] `429` and `503` wait for `Retry-After`
+- [ ] The end date of each key is in your calendar
+- [ ] Your logs keep `X-Request-Id`
 
-```python
-import time
-
-def is_timestamp_valid(timestamp_header: str, tolerance_seconds: int = 300) -> bool:
-    try:
-        ts = int(timestamp_header)
-        return abs(time.time() - ts) <= tolerance_seconds
-    except (ValueError, TypeError):
-        return False
-```
-
----
-
-## 6. Error responses
-
-All errors return standard JSON:
-
-```json
-{
-  "detail": "API key missing required scope: bids:write"
-}
-```
-
-| Status | Meaning |
-|--------|---------|
-| `401` | Missing, invalid, expired, or revoked API key |
-| `403` | Key valid but missing required scope |
-| `404` | Resource not found |
-| `409` | Business logic conflict (bid window closed, duplicate bid, stage not in_progress) |
-| `422` | Validation error (missing or invalid fields) |
-| `503` | Upstream DB unavailable (retry with backoff) |
-
----
-
-## 7. Rate limits
-
-No hard rate limits are enforced in the current release. Please keep polling intervals to at least 60 seconds for `/v1/requests`. Use webhooks instead of polling wherever possible.
-
----
-
-## 8. Environments
-
-| Environment | Base URL |
-|-------------|---------|
-| Production | `https://ficium-portal-api-production.up.railway.app` |
-| Sandbox | _(coming soon — contact Ficium)_ |
-
----
-
-## 9. Support
-
-Technical integration support: **kishan.jeebun@ficium.net**
-
-OpenAPI spec: `GET /openapi.json` (machine-readable, importable into Postman/Insomnia)
+Questions: **kishan.jeebun@ficium.net**, with the `X-Request-Id` of the call.
