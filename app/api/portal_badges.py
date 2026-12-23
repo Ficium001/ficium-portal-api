@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..deps import _institution_modules, current_claims, tenant_conn
-from . import approval_engine, approvals, esign, marketplace, pipeline
+from . import approval_engine, approvals, esign, marketplace, pipeline, request_chat
 
 log = structlog.get_logger()
 
@@ -79,6 +79,10 @@ async def badges(
             conn, "open_requests",
             lambda: marketplace.list_requests(product_type=None, conn=conn),
             lambda r: True),  # the list already keeps open, in-window requests
+        "client_messages": await _count(
+            conn, "client_messages",
+            lambda: request_chat.list_threads(waiting=True, claims=claims, conn=conn),
+            lambda r: True),  # threads where the client waits for an answer
         "live_bids": await _count(
             conn, "live_bids",
             lambda: marketplace.list_my_bids(status=None, claims=claims, conn=conn),

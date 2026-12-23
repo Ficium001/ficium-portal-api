@@ -83,19 +83,20 @@ def _handle_request_status_changed(session: Session, envelope: dict[str, Any]) -
 
 
 def _handle_chat_message(session: Session, envelope: dict[str, Any]) -> None:
-    """A borrower's chat message (contract 1.9.1). A structured one must render, with the shared
-    contract renderer, to exactly its body; anything else is dropped (logged), not stored."""
+    """A borrower's chat message (contract 1.9.1). A structured one must have exactly the body the
+    contract gives it; anything else is dropped (logged), not stored. Storing it also tells the
+    bank (one unread notification per thread, db/112)."""
     d = envelope["data"]
     if d.get("sender_side") != "borrower":
         log.warning("chat_message_wrong_side", event_id=envelope.get("id"))
         return
     if d.get("template_code"):
         try:
-            body, _ = fc.render_chat_message(d["template_code"], d.get("params") or {}, "borrower")
+            matches = fc.chat_body_matches(d["template_code"], d.get("params") or {}, "borrower", d.get("body") or "")
         except fc.ContractError as exc:
             log.warning("chat_message_bad_template", event_id=envelope.get("id"), error=str(exc))
             return
-        if body != d.get("body"):
+        if not matches:
             log.warning("chat_message_body_mismatch", event_id=envelope.get("id"))
             return
     session.execute(text("SELECT integration.apply_chat_message(CAST(:e AS jsonb))"), {"e": json.dumps(envelope)})

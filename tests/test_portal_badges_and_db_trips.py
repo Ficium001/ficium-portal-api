@@ -54,11 +54,16 @@ def client(modules: list[str], **lists: Any):
         "envelopes": [{"status": "sent"}, {"status": "completed"}],
         "pending": {"bids": [{"action_status": "pending"}], "internal": []},
         "inbox": [{"my_vote": None}, {"my_vote": "approve"}],
+        "threads": [{"request_id": "r1"}, {"request_id": "r2"}],
     }
     defaults.update(lists)
 
     async def pipes(status: str, claims: Any, conn: Any) -> list:
         return defaults["pipelines"][status]
+
+    async def threads(waiting: bool, claims: Any, conn: Any) -> list:
+        assert waiting is True  # the badge counts only clients waiting for an answer
+        return defaults["threads"]
 
     async def pend(scope: str, conn: Any, claims: Any) -> list:
         v = defaults["pending"]
@@ -74,6 +79,7 @@ def client(modules: list[str], **lists: Any):
              patch("app.api.marketplace.list_requests",
                    AsyncMock(return_value=defaults["requests"])), \
              patch("app.api.marketplace.list_my_bids", AsyncMock(return_value=defaults["bids"])), \
+             patch("app.api.request_chat.list_threads", threads), \
              patch("app.api.pipeline.list_pipelines", pipes), \
              patch("app.api.esign.list_envelopes", AsyncMock(return_value=defaults["envelopes"])), \
              patch("app.api.approvals.list_pending_actions", pend), \
@@ -88,7 +94,8 @@ def test_counts_match_the_list_screens_filters() -> None:
         r = c.get("/portal/badges")
     assert r.status_code == 200, r.text
     assert r.json() == {
-        "open_requests": 2, "live_bids": 1, "active_deals": 3, "awaiting_booking": 1,
+        "open_requests": 2, "client_messages": 2, "live_bids": 1, "active_deals": 3,
+        "awaiting_booking": 1,
         "awaiting_signature": 1, "pending_bid_actions": 1, "pending_internal": 0,
         "awaiting_my_vote": 1,
     }
