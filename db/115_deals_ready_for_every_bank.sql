@@ -9,7 +9,7 @@
 --    were overdue before they began. A deadline now counts from the start of its own stage.
 -- 4. Adding a "custom" stage failed: a check wanted custom_key, which nothing ever wrote.
 
-CREATE FUNCTION pg_temp.patch(p_fn regprocedure, p_from text, p_to text) RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION pg_temp.patch(p_fn regprocedure, p_from text, p_to text) RETURNS void LANGUAGE plpgsql AS $$
 declare d text := pg_get_functiondef(p_fn);
 begin
   if (length(d) - length(replace(d, p_from, ''))) / length(p_from) <> 1 then
