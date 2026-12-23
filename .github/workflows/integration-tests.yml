@@ -1,17 +1,12 @@
 name: integration-tests
 
-# Runs the Ficium security/flow regression suite against both Supabase
-# databases. DSNs are provided as repo secrets (session-pooler / direct
-# connection strings, port 5432 — NOT the transaction pooler, since the tests
-# use SET ROLE inside a transaction).
+# integration        the suites that write: security rules and two golden paths. They run on two
+#                    databases built from code for this run and thrown away after it. No secret,
+#                    no live database. tests/throwaway.py refuses any other database.
+# live-checks        read-only questions about live, with the ci_readonly login (db/119).
+# go-live-readiness  is every live bank ready to bid; daily and on demand.
 #
-# Repository secrets (Doppler github-ci/uat syncs them):
-#   PORTAL_DB_DSN, APP_DB_DSN            role ci_readonly (db/079): read-only checks
-#   PORTAL_DB_TEST_DSN, APP_DB_TEST_DSN  the test suites below, which write rows
-#                                        (rolled back) and SET ROLE. Until these two
-#                                        are set, the suites fall back to the
-#                                        *_DB_DSN pair, which only works while that
-#                                        pair is still the postgres credential.
+# Secrets (Doppler github-ci/uat syncs them): PORTAL_DB_DSN, APP_DB_DSN = ci_readonly.
 
 on:
   push:
@@ -22,18 +17,52 @@ on:
   schedule:
     - cron: "0 6 * * *"     # daily 06:00 UTC regression sweep
 
-# These tests share the live databases (rolled back, but locks are real while they
-# run): two runs at once block each other on the same rows and time out. Queue them.
+permissions:
+  contents: read
+
 concurrency:
-  group: live-db-tests
-  cancel-in-progress: false
+  group: integration-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   integration:
     runs-on: ubuntu-latest
-    environment: ci   # Doppler github-ci syncs the DB secrets into this environment
+    timeout-minutes: 20
+    services:
+      portal:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      app:
+        # Same image as schema-baseline.yml in Ficium001/ficium: it brings the auth, storage,
+        # vault, cron and net schemas the App DB's own objects depend on.
+        image: supabase/postgres:17.6.1.121
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["54321:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -h localhost"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      PORTAL_DB_DSN: postgresql://postgres:ci-only@localhost:5432/postgres
+      APP_DB_DSN: postgresql://supabase_admin:ci-only@localhost:54321/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Client app repository (its database is built from there)
+        # Public today, so the job's own token is enough. If the repositories are made private,
+        # add FICIUM_READ_TOKEN: a fine-grained token, read-only on Contents of Ficium001/ficium.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ficium001/ficium
+          ref: main
+          path: .client-app
+          token: ${{ secrets.FICIUM_READ_TOKEN || github.token }}
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -43,34 +72,54 @@ jobs:
         # The annotate plugin surfaces each failing test on the PR / check run.
         run: pip install -r requirements-dev.txt pytest-github-actions-annotate-failures==0.3.0
 
-      - name: Require DB secrets (never skip silently)
-        # Until 2026-10-19 neither secret existed, so every test in this job
-        # was skipped and the job still reported green: the daily security
-        # sweep had never run. Missing secrets are now a hard failure.
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
+      - name: Build the portal database (every migration, then the standard lists)
         run: |
-          missing=""
-          [ -n "$PORTAL_DB_DSN" ] || missing="$missing PORTAL_DB_DSN"
-          [ -n "$APP_DB_DSN" ]    || missing="$missing APP_DB_DSN"
-          if [ -n "$missing" ]; then
-            echo "::error title=integration::Repository secret(s) not set:$missing. Settings > Secrets and variables > Actions. Session pooler DSN, port 5432."
-            exit 1
-          fi
+          python scripts/migrate.py --apply --fresh
+          psql "$PORTAL_DB_DSN" -q -v ON_ERROR_STOP=1 -f db/reference/reference.sql
 
-      - name: Where the DSNs point (host and port only, no credentials)
-        # The transaction pooler (6543) shares backends between clients without
-        # resetting them; scripts/migrate.py, schema_baseline.py and
-        # check_privileges.py move to the session pooler (5432) on their own.
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
+      - name: Build the client app database (its baseline, then every later migration)
+        working-directory: .client-app
+        run: |
+          latest=$(python -c "import sys; sys.path.insert(0, 'scripts'); import app_schema_baseline as b; print(b.ledger_files()[-1])")
+          python scripts/app_schema_baseline.py build "$APP_DB_DSN" --upto "$latest"
+
+      - name: Security and flow rules
+        run: python scripts/require_ran.py tests/test_integration.py -v --tb=short
+
+      - name: Golden path (one deal end to end, for both ways a bank decides credit)
+        if: ${{ !cancelled() }}
+        run: python scripts/require_ran.py tests/test_golden_path.py -v -s --tb=short
+
+      - name: Golden path, both sides (the client app database's own SQL + this API)
+        if: ${{ !cancelled() }}
+        run: python scripts/require_ran.py tests/test_golden_path_two_sides.py -v -s --tb=short
+
+  live-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci   # Doppler github-ci syncs the DB secrets into this environment
+    env:
+      PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
+      APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - run: pip install -r requirements-dev.txt
+
+      - name: Require DB secrets (never skip silently)
+        # Also prints where they point: host and port only, no credentials. The transaction
+        # pooler (6543) shares backends between clients without resetting them; the scripts
+        # below move to the session pooler (5432) on their own.
         run: |
           python - <<'PY'
           import os, sys
           sys.path.insert(0, "scripts")
           from migrate import describe_dsn
+          missing = [n for n in ("PORTAL_DB_DSN", "APP_DB_DSN") if not os.environ.get(n)]
+          if missing:
+              sys.exit(f"::error title=live-checks::Secret(s) not set: {', '.join(missing)}")
           for name in ("PORTAL_DB_DSN", "APP_DB_DSN"):
               print(f"{name}: {describe_dsn(os.environ[name])}")
           PY
@@ -79,41 +128,13 @@ jobs:
         # Fails if a db/*.sql file was merged but never applied, or edited
         # after it was applied. Closes the class behind the Aug 2026 incident
         # (008/009/010 merged, never run). Read-only.
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
         run: python scripts/migrate.py --check
-
-      - name: Run integration suite
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
-        run: pytest tests/test_integration.py -v --tb=short
-
-      - name: Golden path (one deal end to end on a live bank's setup, rolled back)
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
-        run: |
-          python scripts/require_ran.py tests/test_golden_path.py -v -s --tb=short
-
-      - name: Golden path, both sides (App DB's own SQL + portal API, both rolled back)
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_TEST_DSN || secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_TEST_DSN || secrets.APP_DB_DSN }}
-        # A skip would look green: fail unless the journey actually ran. The one
-        # accepted skip is "no configured bank yet" (fresh database before the
-        # first bank is onboarded); it prints a warning so it stays visible.
-        run: |
-          python scripts/require_ran.py tests/test_golden_path_two_sides.py -v -s --tb=short
 
       - name: API roles hold no owner-level privileges (both DBs)
         # TRUNCATE ignores RLS and Supabase grants it (plus TRIGGER, REFERENCES,
         # MAINTAIN) to anon/authenticated on every new table by default. Removed
-        # Nov 12 2026 (db/049); this keeps it removed. Last step and !cancelled()
-        # so a finding never hides a regression-suite failure, or the reverse.
+        # Nov 12 2026 (db/049); this keeps it removed.
         if: ${{ !cancelled() }}
-        env:
-          PORTAL_DB_DSN: ${{ secrets.PORTAL_DB_DSN }}
-          APP_DB_DSN: ${{ secrets.APP_DB_DSN }}
         run: python scripts/check_privileges.py
 
   go-live-readiness:

@@ -1,52 +1,38 @@
-# Integration Test Setup
+# Integration tests
 
-The test suite in `tests/test_integration.py` uses `SET ROLE` inside a
-transaction to impersonate authenticated users, which requires a **direct /
-session-pooler connection** (port 5432), not the transaction pooler (6543).
-This means it needs the actual Supabase database password.
+`test_integration.py`, `test_golden_path.py` and `test_golden_path_two_sides.py` create banks,
+people and deals. They run on two throwaway databases on your own machine, built from code.
 
-## 1 — Get the passwords
+**Never on live, and never with a live password.** `tests/throwaway.py` stops the run if either
+connection string names another machine.
 
-In Supabase Dashboard, for each project:
-> **Project Settings → Database → Connection String → Session pooler**
-> (or URI tab — copy the URI that includes `aws-0-*.pooler.supabase.com:5432`)
+## Run them
 
-Or just the password under **Project Settings → Database → Database password**.
-
-## 2 — Add GitHub Actions secrets
-
-Go to **GitHub → ficium-portal-api → Settings → Secrets and variables → Actions → New repository secret**.
-
-Add these two secrets:
-
-| Secret name | Value |
-|---|---|
-| `PORTAL_DB_DSN` | `postgresql://postgres.egwobcajdlragubtkpqp:<PASSWORD>@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres` |
-| `APP_DB_DSN` | `postgresql://postgres.wixfhjlsjkiwfvqewvmt:<PASSWORD>@aws-0-ap-south-1.pooler.supabase.com:5432/postgres` |
-
-Replace `<PASSWORD>` with the DB password from each project's dashboard.
-
-## 3 — Run locally
+You need Docker, `psql`, and a checkout of `Ficium001/ficium` next to this one.
 
 ```bash
-export PORTAL_DB_DSN="postgresql://postgres.egwobcajdlragubtkpqp:<PW>@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres"
-export APP_DB_DSN="postgresql://postgres.wixfhjlsjkiwfvqewvmt:<PW>@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
-pip install pytest psycopg2-binary
-pytest tests/test_integration.py -v
+docker run -d --name portal-db -e POSTGRES_PASSWORD=local -p 5432:5432 postgres:17-alpine
+docker run -d --name app-db -e POSTGRES_PASSWORD=local -p 54321:5432 supabase/postgres:17.6.1.121
+
+export PORTAL_DB_DSN=postgresql://postgres:local@localhost:5432/postgres
+export APP_DB_DSN=postgresql://supabase_admin:local@localhost:54321/postgres
+
+python scripts/migrate.py --apply --fresh
+psql "$PORTAL_DB_DSN" -v ON_ERROR_STOP=1 -f db/reference/reference.sql
+
+(cd ../ficium && python scripts/app_schema_baseline.py build "$APP_DB_DSN" \
+  --upto "$(ls supabase/migrations | grep -E '^20[0-9]{12}_' | sort | tail -1 | sed 's/.sql$//')")
+
+make test-integration
+docker rm -f portal-db app-db
 ```
 
-Or use the Makefile shortcut — only requires the passwords:
+## In GitHub
 
-```bash
-make test-integration PORTAL_PW=<portal-password> APP_PW=<app-password>
-```
-
-## 4 — CI schedule
-
-The workflow runs automatically on:
-- Every push / PR to `main`
-- Daily at 06:00 UTC (regression sweep)
-- Manual trigger via GitHub Actions UI
+`.github/workflows/integration-tests.yml` does the same on every pull request, on every push to
+`main` and daily at 06:00 UTC. That job has no secrets. The questions that are about live
+(migrations applied, API roles' rights, banks ready to bid) are separate jobs with a login that
+can only read (`ci_readonly`, db/119).
 
 ## What each test proves
 
@@ -54,7 +40,7 @@ The workflow runs automatically on:
 |---|---|
 | `test_connection_role_does_not_bypass_rls_in_authenticated` | RLS being silently disabled — the most critical regression |
 | `test_member_context_resolves` | The keystone auth function breaking (would break all RLS policies) |
-| `test_member_sees_only_own_tenant` | Cross-tenant data leakage (proven with two live institutions) |
+| `test_member_sees_only_own_tenant` | Cross-tenant data leakage (proven with two test institutions) |
 | `test_catalog_readable_under_authenticated` | The silent deny-all bug that would empty every dropdown |
 | `test_institution_can_submit_own_bid` | Bid submission being broken (was the case before migration 13) |
 | `test_cross_tenant_bid_blocked` | An institution bidding as a different bank |
@@ -67,3 +53,6 @@ The workflow runs automatically on:
 | `test_kyc_settings_locked_to_admin` | The KYC config world-read/write vulnerability (was live before fix) |
 | `test_kyc_settings_visible_to_admin` | Admin being locked out of their own config |
 | `test_client_cannot_create_request_as_another` | Identity spoofing on request creation |
+| `test_no_bank_is_signed_in_on_a_reused_connection` | Service work failing on a connection a bank member used before (db/120) |
+| `test_golden_path` | One deal from request to booking, for a bank that decides credit in its own system and one that uses its own committee |
+| `test_golden_path_two_sides` | The same deal with the client app's own database on the other side |

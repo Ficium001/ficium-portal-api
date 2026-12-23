@@ -11,19 +11,16 @@ Golden path: one deal, end to end, through the real API.
           credit approval through the bank's committee, maker-checker sign-offs)
       -> deal booked in the bank's core system
 
-It runs as a real bank on that bank's live configuration (templates, document
-checklist, credit-approval rules, committee), so it answers "would a real deal at
-this bank go through today?". The bank is GOLDEN_BANK_ID if set, otherwise the
-earliest-approved active bank that has a deal template and a credit-approval
-template. With no such bank the test is skipped, not failed. Nothing persists:
+It runs on a throwaway database, as a new bank with Ficium's standard setup, twice: once
+with credit decided in the bank's own system, once in its own committee. Whether a LIVE
+bank is ready is a different question: tests/test_go_live.py. Nothing persists:
 
   * Every request the API makes uses ONE database connection held inside a
     transaction that is always rolled back. Each API session becomes a savepoint;
     the connection's role/JWT claims are re-applied per statement, so tenant
     sessions still run under RLS and service sessions still run privileged.
   * The people acting (officers, checker, credit officer) are created inside
-    that transaction. Committee approvers are the bank's real committee members,
-    impersonated inside the transaction only.
+    that transaction.
   * Every outbound HTTP call (webhooks, storage, email, the borrower app) is
     intercepted: nothing leaves the test. Outbox rows are uncommitted, so the
     live dispatcher never sees them.
@@ -36,7 +33,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import sys
 import uuid
 from collections.abc import Iterator
@@ -268,7 +264,7 @@ def journey(monkeypatch: pytest.MonkeyPatch) -> Iterator[Journey]:
     j.webhooks = webhook_events
     j_holder["j"] = j
     try:
-        j.bank, j.bank_name = _bank_under_test(j)
+        j.bank, j.bank_name = _new_bank(j)
         yield j
     finally:
         m.app.dependency_overrides.pop(deps.current_claims, None)
@@ -292,30 +288,74 @@ def _replace_everywhere(mp: pytest.MonkeyPatch, swaps: dict[Any, Any]) -> None:
         mp.setattr(mod, attr, new)
 
 
-# Active, configured banks: approved, not suspended or offboarded, with a deal
-# template and a credit-approval template to run the journey through.
-_BANK_SQL = """
-SELECT i.id::text, i.name
-  FROM institution.institution i
- WHERE i.approved AND i.suspended_at IS NULL AND i.offboarded_at IS NULL
-   AND EXISTS (SELECT 1 FROM institution.pipeline_template t WHERE t.institution_id = i.id)
-   AND EXISTS (SELECT 1 FROM institution.approval_template t WHERE t.institution_id = i.id)
-   AND (CAST(:want AS uuid) IS NULL OR i.id = CAST(:want AS uuid))
- ORDER BY i.approved_at NULLS LAST, i.created_at
- LIMIT 1
-"""
+def _new_bank(j: Journey) -> tuple[str, str]:
+    """A bank as it is on its first day: approved, licensed for deals and personal
+    loans, nothing set up by hand. A licensed product brings its standard workflow (db/115)."""
+    bank, name = str(uuid.uuid4()), "Golden Path Bank"
+    j.sql(
+        """INSERT INTO institution.institution
+             (id, name, legal_name, institution_type, country, approved, onboarding_stage,
+              primary_contact_email)
+           VALUES (CAST(:i AS uuid), :n, :n, 'bank', 'MU', true, 'approved', 'golden@zz.mu')""",
+        {"i": bank, "n": name},
+    )
+    j.sql(
+        """INSERT INTO entitlements.institution_entitlement (institution_id, module_code)
+           VALUES (CAST(:i AS uuid), 'DEALS')""",
+        {"i": bank},
+    )
+    j.sql(
+        """INSERT INTO institution.product_config (institution_id, product_id, enabled)
+           SELECT CAST(:i AS uuid), id, true FROM catalog.product WHERE code = 'personal_loan'""",
+        {"i": bank},
+    )
+    # Ficium's commission for this bank: a deal can't be booked without a rate.
+    j.sql(
+        """INSERT INTO billing.commission_rule
+             (institution_id, rate, effective_from, reason, command_id, set_by, approved_by)
+           VALUES (CAST(:i AS uuid), 0.005, current_date - 1, 'Golden path test rate',
+                   gen_random_uuid(), gen_random_uuid(), gen_random_uuid())""",
+        {"i": bank},
+    )
+    return bank, name
 
 
-def _bank_under_test(j: Journey) -> tuple[str, str]:
-    want = os.environ.get("GOLDEN_BANK_ID") or None
-    rows = j.sql(_BANK_SQL, {"want": want})
-    if not rows:
-        pytest.skip(
-            f"bank {want} is not an active, configured bank"
-            if want
-            else "no active bank with a deal template and credit-approval template yet"
-        )
-    return rows[0][0], rows[0][1]
+def _approve_credit_in_house(j: Journey) -> None:
+    """The bank decides credit in its own committee (two people, both must agree) instead of
+    its own credit system."""
+    _person(j, "chair", "bank_officer_approver", member_role="checker")
+    # A seat holds the person's login (auth_user_id), as the portal saves it.
+    j.sql(
+        """UPDATE institution.pipeline_stage_def SET decision_source = 'internal'
+            WHERE institution_id = CAST(:i AS uuid) AND approval_route""",
+        {"i": j.bank},
+    )
+    j.sql(
+        """WITH c AS (
+             INSERT INTO institution.approval_committee
+               (institution_id, name, quorum_type, created_by)
+             VALUES (CAST(:i AS uuid), 'Credit committee', 'unanimous', gen_random_uuid())
+             RETURNING id),
+           seats AS (
+             INSERT INTO institution.committee_member (committee_id, member_id, role, created_by)
+             SELECT c.id, v.m, v.r, gen_random_uuid()
+               FROM c, (VALUES (CAST(:chair AS uuid), 'chair'),
+                               (CAST(:approver AS uuid), 'member')) v(m, r)),
+           t AS (
+             INSERT INTO institution.approval_template
+               (institution_id, name, entity_type, status, created_by, approved_by)
+             VALUES (CAST(:i AS uuid), 'Credit', 'facility', 'active', gen_random_uuid(),
+                     gen_random_uuid())
+             RETURNING id),
+           s AS (
+             INSERT INTO institution.approval_stage_def
+               (template_id, seq, name, stage_type, committee_id, sla_hours)
+             SELECT t.id, 1, 'Credit committee', 'committee', c.id, 48 FROM t, c)
+           INSERT INTO institution.doa_rule
+             (institution_id, entity_type, priority, conditions, template_id, created_by)
+           SELECT CAST(:i AS uuid), 'facility', 9999, '{}'::jsonb, id, gen_random_uuid() FROM t""",
+        {"i": j.bank, **{k: j.people[k]["sub"] for k in ("chair", "approver")}},
+    )
 
 
 def _sqlalchemy_dsn(dsn: str) -> str:
@@ -332,7 +372,8 @@ def ok(r: httpx.Response, step: str, *codes: int) -> Any:
 # --------------------------------------------------------------------------
 # The journey
 # --------------------------------------------------------------------------
-def test_golden_path(journey: Journey) -> None:
+@pytest.mark.parametrize("credit", ["own credit system", "own committee"])
+def test_golden_path(journey: Journey, credit: str) -> None:
     j = journey
     _person(j, "officer", "bank_officer")
     _person(j, "approver", "bank_officer_approver", member_role="checker")
@@ -357,14 +398,8 @@ def test_golden_path(journey: Journey) -> None:
             {"i": j.bank},
         )
 
-    # The bank may bid only on products Ficium licensed to it (db/111). Which ones is a
-    # commercial setting; for this run it is licensed for the product the journey uses.
-    j.sql(
-        """INSERT INTO institution.product_config (institution_id, product_id, enabled)
-           SELECT CAST(:i AS uuid), p.id, true FROM catalog.product p WHERE p.code = 'personal_loan'
-           ON CONFLICT (institution_id, product_id) DO UPDATE SET enabled = true""",
-        {"i": j.bank},
-    )
+    if credit == "own committee":
+        _approve_credit_in_house(j)
 
     # 1 ── Borrower publishes a request (signed contract event) ───────────────
     j.say("1. Borrower publishes a personal loan request")

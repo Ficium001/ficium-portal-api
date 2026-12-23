@@ -96,6 +96,11 @@ def app_side() -> Iterator[AppSide]:
     engine = create_engine(_sqlalchemy_dsn(APP_DSN or ""), pool_size=1, max_overflow=0)
     conn = engine.connect()
     tx = conn.begin()
+    # The key that turns a client into an anonymous id. Every environment has its own.
+    conn.execute(text(
+        """SELECT vault.create_secret(md5(random()::text), 'borrower_anon_key')
+            WHERE NOT EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'borrower_anon_key')"""
+    ))
     try:
         yield AppSide(conn)
     finally:
