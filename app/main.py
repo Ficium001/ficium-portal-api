@@ -27,6 +27,8 @@ from .api.client_contact import router as client_contact_router
 from .api.controls import router as controls_router
 from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
+from .api.deal_report import router as deal_report_router
+from .api.deal_tasks import router as deal_tasks_router
 from .api.doc_templates.router import router as doc_templates_router
 from .api.documents import router as documents_router
 from .api.entitlements import router as entitlements_router
@@ -234,6 +236,8 @@ app.include_router(deal_documents_router)   # document checklist (db/027)
 app.include_router(doc_templates_router)  # document template designer (inst:doctemplates)
 app.include_router(booking_router)        # deal booking hand-off (inst:booking)
 app.include_router(pipeline_router)
+app.include_router(deal_tasks_router)     # tasks given to a colleague by name (db/124)
+app.include_router(deal_report_router)    # the proposal report: where a deal stands
 app.include_router(notifications_router)
 app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)

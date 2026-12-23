@@ -23,8 +23,16 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from ..deps import _institution_modules, current_claims, tenant_conn
-from . import approval_engine, approvals, esign, marketplace, pipeline, request_chat
+from ..deps import _institution_modules, current_claims, may, tenant_conn
+from . import (
+    approval_engine,
+    approvals,
+    deal_tasks,
+    esign,
+    marketplace,
+    pipeline,
+    request_chat,
+)
 
 log = structlog.get_logger()
 
@@ -66,6 +74,11 @@ def badges(
             raise HTTPException(status_code=403)
         return pipeline.list_pipelines(status=status, claims=claims, conn=conn)
 
+    def tasks() -> list[dict]:
+        if not has_pipeline or not may(claims, "inst:pipeline"):
+            raise HTTPException(status_code=403)
+        return deal_tasks.my_open_tasks(conn, claims)
+
     def submitted(r: dict) -> bool:
         return r.get("status") == "submitted"
 
@@ -106,4 +119,5 @@ def badges(
             conn, "awaiting_my_vote",
             lambda: approval_engine.my_inbox(conn=conn, claims=claims),
             lambda r: not r.get("my_vote")),
+        "my_tasks": _count(conn, "my_tasks", tasks, lambda r: True),
     }

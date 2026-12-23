@@ -65,7 +65,8 @@ def client(role: str, cap: dict | None = None):
     s = S(cap)
 
     async def claims() -> dict:
-        return {"sub": "u1", "institution_id": INST, "user_role": role, "email": "a@b.mu"}
+        return {"sub": "u1", "institution_id": INST, "member_id": "m1", "user_role": role,
+                "email": "a@b.mu"}
 
     @contextmanager
     def svc():
@@ -130,9 +131,9 @@ def test_limits_validated(bad: dict) -> None:
         ProductLimitsInput(**bad)
 
 
-def test_notifications_list_scoped_to_institution() -> None:
+def test_notifications_list_scoped_to_institution_and_reader() -> None:
     with client("maker") as (c, s):
         r = c.get("/notifications?limit=20")
     assert r.status_code == 200 and r.json()[0]["title"] == "Deal booked"
     p = next(p for q, p in zip(s.sql, s.params, strict=True) if "portal_notifications" in q)
-    assert p == {"iid": INST, "lim": 20}
+    assert p == {"iid": INST, "me": "m1", "lim": 20}

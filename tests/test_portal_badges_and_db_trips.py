@@ -42,7 +42,8 @@ def client(modules: list[str], **lists: Any):
     conn = Conn()
 
     async def claims() -> dict:
-        return {"sub": "u1", "institution_id": INST, "user_role": "checker"}
+        return {"sub": "u1", "institution_id": INST, "user_role": "checker",
+                "module_permissions": ["inst:pipeline"]}
 
     def tc():
         yield conn
@@ -83,7 +84,8 @@ def client(modules: list[str], **lists: Any):
              patch("app.api.pipeline.list_pipelines", pipes), \
              patch("app.api.esign.list_envelopes", Mock(return_value=defaults["envelopes"])), \
              patch("app.api.approvals.list_pending_actions", pend), \
-             patch("app.api.approval_engine.my_inbox", Mock(return_value=defaults["inbox"])):
+             patch("app.api.approval_engine.my_inbox", Mock(return_value=defaults["inbox"])), \
+             patch("app.api.deal_tasks.my_open_tasks", Mock(return_value=[{"id": 1}])):
             yield TestClient(app, raise_server_exceptions=False), conn
     finally:
         app.dependency_overrides.clear()
@@ -97,7 +99,7 @@ def test_counts_match_the_list_screens_filters() -> None:
         "open_requests": 2, "client_messages": 2, "live_bids": 1, "active_deals": 3,
         "awaiting_booking": 1,
         "awaiting_signature": 1, "pending_bid_actions": 1, "pending_internal": 0,
-        "awaiting_my_vote": 1,
+        "awaiting_my_vote": 1, "my_tasks": 1,
     }
 
 
@@ -105,6 +107,7 @@ def test_unlicensed_pipeline_gives_null_not_a_count() -> None:
     with client([]) as (c, _):
         body = c.get("/portal/badges").json()
     assert body["active_deals"] is None and body["awaiting_booking"] is None
+    assert body["my_tasks"] is None
     assert body["open_requests"] == 2
 
 

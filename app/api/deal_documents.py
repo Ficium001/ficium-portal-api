@@ -161,6 +161,7 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
                    r.id AS requirement_id, r.name, r.description, r.provided_by, r.mandatory,
                    r.position, r.stage_def_id, r.document_type, r.max_age_days,
                    r.credit_decision_id IS NOT NULL AS is_condition,
+                   r.is_active AS still_asked,
                    sd.label AS stage_label, sd.position AS stage_position,
                    psi.status AS stage_status
               FROM marketplace.deal_document dd
@@ -169,7 +170,9 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
               LEFT JOIN marketplace.pipeline_stage_instance psi
                      ON psi.pipeline_id = dd.pipeline_id AND psi.stage_def_id = r.stage_def_id
              WHERE dd.pipeline_id = CAST(:p AS uuid) AND dd.institution_id = CAST(:iid AS uuid)
-               AND (r.is_active OR dd.status <> 'required')
+               -- One taken out of the workflow since the deal began still holds its stage while it is
+               -- required (stage_documents_outstanding), so it stays here to be waived.
+               AND (r.is_active OR r.mandatory OR dd.status <> 'required')
              ORDER BY sd.position NULLS LAST, r.position, r.name
         """), {"p": pipeline_id, "iid": iid}).mappings().all()
     return [dict(r) for r in rows]

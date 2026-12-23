@@ -2,6 +2,8 @@
 # ficium-portal-api — Notifications router
 # =============================================================================
 # Provides read/write access to portal_notifications for institution members.
+# A notice is for everyone at the bank, who share one read mark, or for one person
+# (member_id, db/124): then nobody else can list, count or mark it.
 #
 # The table is written by:
 #   - This API (on pipeline advance, approval events, bid acceptance)
@@ -79,10 +81,10 @@ def list_notifications(
         rows = conn.execute(text("""
             SELECT id, kind, title, body, link, read_at, created_at, metadata
             FROM public.portal_notifications
-            WHERE institution_id = :iid
+            WHERE institution_id = :iid AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
             ORDER BY created_at DESC
             LIMIT :lim
-        """), {"iid": institution_id, "lim": limit}).mappings().all()
+        """), {"iid": institution_id, "me": claims.get("member_id"), "lim": limit}).mappings().all()
         return [dict(r) for r in rows]
 
 
@@ -100,7 +102,8 @@ def unread_count(claims: dict = Depends(current_claims)) -> dict:
             SELECT count(*) AS n
             FROM public.portal_notifications
             WHERE institution_id = :iid AND read_at IS NULL
-        """), {"iid": institution_id}).fetchone()
+              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+        """), {"iid": institution_id, "me": claims.get("member_id")}).fetchone()
         return {"unread": row.n if row else 0}
 
 
@@ -121,7 +124,8 @@ def mark_read(
             UPDATE public.portal_notifications
             SET read_at = now()
             WHERE id = :id AND institution_id = :iid AND read_at IS NULL
-        """), {"id": notification_id, "iid": institution_id})
+              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+        """), {"id": notification_id, "iid": institution_id, "me": claims.get("member_id")})
         conn.commit()
     return {"ok": True}
 
@@ -140,7 +144,8 @@ def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
             UPDATE public.portal_notifications
             SET read_at = now()
             WHERE institution_id = :iid AND read_at IS NULL
+              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
             RETURNING id
-        """), {"iid": institution_id}).fetchall()
+        """), {"iid": institution_id, "me": claims.get("member_id")}).fetchall()
         conn.commit()
         return {"ok": True, "marked": len(rows)}

@@ -1841,6 +1841,31 @@ The queue and the log in one: a row is written with the change it reports, then 
 | `metadata` | jsonb | no | `'{}'` |  |
 | `occurred_at` | timestamptz | no | `now()` | append-only |
 
+### `marketplace.deal_task`
+
+One thing one colleague was asked to do on a deal; asking three people makes three rows (db/124).
+A task never holds a stage up. Triggers close the open ones once their stage is finished, their
+document verified or waived, or the deal declined or withdrawn.
+
+| Column | Type | Null | Default | Key / Notes |
+|---|---|---|---|---|
+| `id` | uuid | no | `gen_random_uuid()` | PK |
+| `institution_id` | uuid | no |  | FK institution.institution |
+| `pipeline_id` | uuid | no |  | FK marketplace.loan_pipeline |
+| `stage_id` | uuid | yes |  | FK marketplace.pipeline_stage_instance; about this stage |
+| `document_id` | uuid | yes |  | FK marketplace.deal_document; about this document or condition. Both NULL: the whole deal |
+| `what` | text | no |  | up to 500 characters |
+| `assignee_id` | uuid | no |  | FK institution.member; who it is with |
+| `asked_by` | uuid | no |  | FK institution.member |
+| `due_on` | date | yes |  | last day, in the bank's time zone |
+| `status` | text | no | `'open'` | open, done, cancelled, closed (by itself) |
+| `answer` | text | yes |  | up to 1000 characters |
+| `closed_by` | uuid | yes |  | FK institution.member; NULL when it closed by itself |
+| `closed_at` | timestamptz | yes |  |  |
+| `late_told_at` | timestamptz | yes |  | both people are told once that it is late |
+| `created_at` | timestamptz | no | `now()` |  |
+| `updated_at` | timestamptz | no | `now()` |  |
+
 ### `marketplace.loan_pipeline`
 
 | Column | Type | Null | Default | Key / Notes |
@@ -2422,6 +2447,7 @@ The queue and the log in one: a row is written with the change it reports, then 
 |---|---|---|---|---|
 | `id` | uuid | no |  | PK |
 | `institution_id` | uuid | no |  |  |
+| `member_id` | uuid | yes |  | FK institution.member; the one person it is for, hidden from everyone else (db/124). NULL: the whole bank, with one shared `read_at` |
 | `kind` | text | no |  |  |
 | `title` | text | no |  |  |
 | `body` | text | yes |  |  |

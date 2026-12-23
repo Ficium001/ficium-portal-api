@@ -222,6 +222,19 @@ and has independent borrower visibility and labelling. Stage status runs
 `pending → active → awaiting_approval → completed`, with `skipped` and `blocked`
 available.
 
+**Tasks** (db/124). Anyone who works on deals can ask one or more colleagues, by
+name, to do something: on the deal, one stage or one document. Each gets a notice
+of their own and an email, which carries no client detail. They answer, or pass it
+on; who asked is told. A task never holds a stage up, closes by itself once its
+stage, document or deal is settled, and is flagged once to both people when it is
+late.
+
+**Proposal report.** Made from the live record whenever it is opened, never typed:
+where the deal stands and what is missing, what was asked and offered, the credit
+decision and its conditions, stages, documents, tasks, signatures and booking. The
+top of the deal page and the PDF come from the same rules (`app/core/deal_report.py`).
+The people deciding a deal's credit can read it without access to Deals.
+
 ### 4.5 Documents and signature
 
 Templates are authored in Word with `{{ field }}` merge tags, uploaded as
@@ -308,7 +321,8 @@ Borrower-side (`public.notifications`, kinds `kyc_verified`, `kyc_rejected`,
 clear-all flow with optimistic update.
 
 Institution-side (`public.portal_notifications`) covers new matching requests,
-bid outcomes, pipeline stage changes, approval requests and SLA breaches.
+bid outcomes, pipeline stage changes, approval requests and SLA breaches. Those go
+to the whole bank and share one read mark; notices about a task go to one person.
 
 Scheduled jobs on the App DB: `expire_overdue_requests()` hourly,
 `notify_expiring_requests()`, `expire_stale_bids()`, `expire_pending_actions()`.
