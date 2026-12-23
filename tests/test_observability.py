@@ -239,11 +239,14 @@ def test_secrets_are_cut_out_wherever_they_appear(capsys) -> None:
     key = "fic_live_" + "9c" * 32
     configure_logging(env="production")
     structlog.get_logger().error("boom", error=f"Failing row contains ({webhook}, {engine})",
-                                 detail={"keys": [key]})
+                                 detail={"keys": [key]},
+                                 exception="IntegrityError: duplicate key\nDETAIL:  Key (email)="
+                                           "(asha@bank.mu) already exists.\n[SQL: INSERT ...]")
     line = capsys.readouterr().out
     configure_logging(env="test")
     assert webhook not in line and engine not in line and key not in line
     assert "whsec_***" in line and "abs_***" in line
+    assert "asha@bank.mu" not in line and "duplicate key" in line and "[SQL: INSERT" in line
     assert "fic_live_9c9c9c9c***" in line       # enough to say which key
 
 

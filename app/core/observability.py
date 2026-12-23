@@ -60,10 +60,13 @@ _LOUD = frozenset({"warning", "error", "critical", "exception"})
 # Secrets by their shape: API keys, webhook and decision-engine signing secrets. Whatever error
 # text or field one ends up in, the log keeps only enough to tell which one it was.
 _SECRET = re.compile(r"(whsec_|abs_|fic_[a-z]+_)([0-9A-Za-z+/]{8})[0-9A-Za-z+/=]{8,}")
+# Postgres quotes the row an error is about: names, emails, amounts.
+_ROW = re.compile(r"DETAIL:[^\n]*")
 
 
 def scrub(value: Any) -> Any:
     if isinstance(value, str):
+        value = _ROW.sub("DETAIL: (left out)", value)
         return _SECRET.sub(
             lambda m: m[1] + (m[2] if m[1].startswith("fic_") else "") + "***", value)
     if isinstance(value, dict):
@@ -87,6 +90,8 @@ def describe_error(exc: BaseException) -> str:
         ("table", diag.table_name), ("column", diag.column_name),
         ("constraint", diag.constraint_name)) if v)
     return f"{diag.message_primary}" + (f" ({where})" if where else "")
+
+
 _MAX_MESSAGE = 500
 _REASON_FIELDS = ("error", "reason", "detail")
 

@@ -333,7 +333,7 @@ def start_test(institution_id: str, webhook_id: str) -> Delivery | None:
     with service_session() as conn:
         row = conn.execute(text("""
             WITH hook AS (
-              SELECT * FROM institution.webhook
+              SELECT id, institution_id, endpoint_url, signing_secret FROM institution.webhook
                WHERE id = CAST(:w AS uuid) AND institution_id = CAST(:i AS uuid) AND mc_status = 'approved'),
             made AS (
               INSERT INTO institution.webhook_delivery (webhook_id, institution_id, event_type, event_id, payload,
