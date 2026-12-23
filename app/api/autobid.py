@@ -45,13 +45,14 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core import autobid_decision, four_eyes, sealed
-from ..core.autobid_engine import reference_rates
+from ..core.autobid_engine import bank_limits, reference_rates
 from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
     RuleValidationError,
     action_rates_pct,
     action_reference_code,
+    facts_at_price,
     matches,
     price_explained,
     rule_products,
@@ -61,6 +62,7 @@ from ..core.autobid_rules import (
     vocabulary,
 )
 from ..core.autobid_templates import TemplateError, starter_rule
+from ..core.counter_offer import BankLimits
 from ..core.db import service_session
 from ..core.entitlements import require_module
 from ..core.problems import Problem
@@ -187,6 +189,16 @@ def _check_product_limits(institution_id: str, predicate: dict[str, Any],
                               {"t": product}).scalar()
             if pid is None:
                 continue
+            if action["amount"]["mode"] == "qualified":
+                limit = bank_limits(svc, institution_id, [pid]).get(str(pid), BankLimits())
+                name = product.replace("_", " ")
+                if not limit.instalments:
+                    raise HTTPException(status_code=422, detail=(
+                        f"The most the client qualifies for only works on loans repaid in instalments, not on {name}."))
+                if not limit.max_share:
+                    raise HTTPException(status_code=422, detail=(
+                        f"Set how much of a client's income repayments may take on {name} first, "
+                        "in Setup › Products."))
             for rate in rates:
                 problem = svc.execute(
                     text("SELECT marketplace.bid_limit_problem("
@@ -578,14 +590,16 @@ def preview_rule(
     )
     with service_session() as svc:
         refs = reference_rates(svc, m.institution_id)
+        limits = bank_limits(svc, m.institution_id, [r["product_id"] for r in rows])
     sample: list[dict[str, Any]] = []
     matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
         facts = build_facts(dict(r))
-        if not matches(body.predicate, facts):
+        limit = limits.get(str(r["product_id"]))
+        if not matches(body.predicate, facts_at_price(body.action, facts, refs, limit)):
             continue
         matched += 1
-        pricing = price_explained(body.action, facts, refs)
+        pricing = price_explained(body.action, facts, refs, limit)
         bid = pricing.bid
         if bid:
             priced_n += 1

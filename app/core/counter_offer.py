@@ -11,6 +11,23 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
+# What the client reads when Autobid offers less.
+REASONS = {
+    "income": "This is the most we can lend on your income and current repayments.",
+    "product": "This is the most we lend for this product.",
+}
+
+
+@dataclass(frozen=True)
+class BankLimits:
+    """One bank's limits for the product asked (institution.product_config)."""
+
+    min_amount: float | None = None
+    max_amount: float | None = None
+    max_share: float | None = None
+    instalments: bool = False
+    """The product is repaid in instalments, so a repayment can be held against income."""
+
 
 @dataclass(frozen=True)
 class Eligible:
@@ -53,6 +70,17 @@ def _existing(facts: dict[str, Any], income: float) -> float:
     return max(known, 0)
 
 
+def repayment_share(
+    *, amount: float, rate: float, term: int, monthly_fees: float, facts: dict[str, Any]
+) -> float | None:
+    """Share of income all repayments take with this loan, interest and monthly fees included."""
+    income = _num(facts.get("gross_monthly_income"))
+    if not income or income <= 0 or term < 1:
+        return None
+    committed = _existing(facts, income) + monthly_fees
+    return round((committed + amount / _factor(rate, term)) / income, 4)
+
+
 def eligible(
     *,
     asked: float,
@@ -70,10 +98,11 @@ def eligible(
     affordable: float | None = None
     asked_share: float | None = None
     if instalments and max_share and income and income > 0:
-        factor = _factor(rate, term)
         committed = _existing(facts, income) + monthly_fees
-        asked_share = round((committed + asked / factor) / income, 4)
-        affordable = max(max_share * income - committed, 0) * factor
+        asked_share = repayment_share(
+            amount=asked, rate=rate, term=term, monthly_fees=monthly_fees, facts=facts
+        )
+        affordable = max(max_share * income - committed, 0) * _factor(rate, term)
     top = min((v for v in (affordable, max_amount) if v is not None), default=None)
     if top is None or top >= asked:
         return None

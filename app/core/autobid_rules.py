@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypeGuard
+
+from .counter_offer import REASONS, BankLimits, eligible, repayment_share
 
 # ---------------------------------------------------------------------------
 # Closed vocabulary: field -> (python types of the value, kind)
@@ -276,7 +278,10 @@ def _mentions(node: dict[str, Any], field: str) -> bool:
 #                                             #   negative) over the bank's current
 #                                             #   reference rate (db/108)
 #     "rate_type": "fixed" | "variable",
-#     "amount": {"mode": "requested" | "fixed" | "pct_of_requested", "value": n},
+#     "amount": {"mode": "requested" | "fixed" | "pct_of_requested" | "qualified",
+#                "value": n},                 # qualified: the most the client qualifies
+#                                             #   for under the bank's limits, at most the
+#                                             #   amount asked (db/123, counter_offer.py)
 #     "term":   {"mode": "requested" | "fixed", "value": n},
 #     "rate_valid_days": 1-90,
 #     "conditions": "text shown to the borrower" (optional, <= 1000)
@@ -403,8 +408,11 @@ def validate_action(action: Any) -> None:
         "requested",
         "fixed",
         "pct_of_requested",
+        "qualified",
     ):
-        raise RuleValidationError("amount.mode must be requested, fixed or pct_of_requested")
+        raise RuleValidationError(
+            "amount.mode must be requested, fixed, pct_of_requested or qualified"
+        )
     if amount["mode"] == "fixed" and not (_is_num(amount.get("value")) and amount["value"] > 0):
         raise RuleValidationError("amount.value must be above 0")
     if amount["mode"] == "pct_of_requested" and not (
@@ -545,6 +553,12 @@ class PricedBid:
     term_months: int
     rate_valid_days: int
     conditions: str | None
+    # Why the amount is below what was asked. The client reads it.
+    counter_reason: str | None = None
+
+    def suggested(self) -> dict[str, Any]:
+        """The bid as a bank's own decision engine receives it (docs/AUTOBID_DECISION_API.md)."""
+        return {k: v for k, v in self.__dict__.items() if k != "counter_reason"}
 
 
 @dataclass(frozen=True)
@@ -596,12 +610,83 @@ def price_explained(
     action: dict[str, Any],
     facts: dict[str, Any],
     reference_rates: Mapping[str, float] | None = None,
+    limits: BankLimits | None = None,
 ) -> Pricing:
     """The bid this action makes for these facts, with the reason for the rate."""
     offer = _offer(action, facts)
     if isinstance(offer, str):
         return Pricing(None, offer)
-    amount, term = offer
+    if action["amount"]["mode"] == "qualified":
+        return _price_qualified(action, facts, reference_rates, limits or BankLimits(), *offer)
+    return _price_at(action, facts, reference_rates, *offer)
+
+
+def _price_qualified(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    reference_rates: Mapping[str, float] | None,
+    limits: BankLimits,
+    asked: float,
+    term: int,
+) -> Pricing:
+    """The most the client qualifies for. With nothing to judge them by there is no bid,
+    never the full amount."""
+    if not limits.instalments:
+        return Pricing(None, "only a loan repaid in instalments can be matched to income",
+                       declined=True)
+    if not limits.max_share:
+        return Pricing(None, "your bank has no repayment limit for this product", declined=True)
+    if not facts.get("gross_monthly_income"):
+        return Pricing(None, "the client's income isn't known", declined=True)
+    amount, by = asked, "product"
+    if limits.max_amount is not None:
+        amount = min(amount, limits.max_amount)
+    # The rate can change with the amount (rate grid), and the amount with the rate. The amount
+    # only goes down, and the last one is checked at its own rate.
+    while True:
+        priced = _price_at(action, facts, reference_rates, amount, term)
+        if priced.bid is None:
+            return priced
+        found = eligible(asked=amount, rate=priced.bid.rate_pct / 100, term=term, monthly_fees=0,
+                         facts=facts, **asdict(limits))
+        if found is None:
+            break
+        if found.amount is None:
+            return Pricing(None, "no amount fits your limits for this client", declined=True,
+                           trace=priced.trace)
+        amount, by = found.amount, found.limited_by
+    if amount >= asked:
+        return priced
+    return Pricing(replace(priced.bid, counter_reason=REASONS[by]),
+                   trace={**priced.trace, "asked": asked, "limited_by": by})
+
+
+def facts_at_price(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    reference_rates: Mapping[str, float] | None = None,
+    limits: BankLimits | None = None,
+) -> dict[str, Any]:
+    """The facts a rule is matched on. The debt ratio after the loan is the one this rule's own
+    offer gives, interest included: the figure that comes with the request is worked out before
+    anyone has named a rate, so it leaves the interest out and reads too low."""
+    if not (limits and limits.instalments):
+        return facts
+    bid = price_explained(action, facts, reference_rates, limits).bid
+    if bid is None:
+        return facts
+    share = repayment_share(amount=bid.amount, rate=bid.rate_pct / 100, term=bid.term_months,
+                            monthly_fees=0, facts=facts)
+    return facts if share is None else {**facts, "dsr_post_pct": round(share * 100, 1)}
+
+
+def _price_at(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    reference_rates: Mapping[str, float] | None,
+    amount: float,
+    term: int,
+) -> Pricing:
     tier = facts.get("risk_tier")
     trace: dict[str, Any] = {}
 
@@ -672,6 +757,8 @@ class CandidateRule:
     priority: int
     approved_at: datetime
     predicate: dict[str, Any]
+    # This rule's own facts (facts_at_price); None: the request's.
+    facts: dict[str, Any] | None = None
 
 
 def select_winning_rule(
@@ -679,7 +766,9 @@ def select_winning_rule(
 ) -> CandidateRule | None:
     """Among matching candidates, lowest priority number wins; ties by oldest
     approved_at, then rule_id for a total order."""
-    matching = [c for c in candidates if matches(c.predicate, facts)]
+    matching = [
+        c for c in candidates if matches(c.predicate, facts if c.facts is None else c.facts)
+    ]
     if not matching:
         return None
     return min(matching, key=lambda c: (c.priority, c.approved_at, c.rule_id))

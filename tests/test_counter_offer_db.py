@@ -37,6 +37,9 @@ def test_the_bank_sees_what_the_client_qualifies_for(f: Flow) -> None:
     # The database's own repayment for that amount stays inside the bank's limit.
     lower = f.http.post("/marketplace/quote", json=_terms(f, amount_offered=e["amount"])).json()
     assert (4_000 + lower["terms"]["quote"]["monthly_total"]) / 25_000 <= 0.4
+    share = (4_000 + lower["terms"]["quote"]["monthly_total"]) / 25_000
+    assert lower["repayment_share"] == pytest.approx(share, abs=1e-4)
+    assert q["repayment_share"] == e["asked_share"]
     assert any("counter-offer" in x for x in lower["warnings"])
     said = f.http.post("/marketplace/quote", json=_terms(f, amount_offered=e["amount"], counter_reason=WHY)).json()
     assert not any("counter-offer" in x for x in said["warnings"])
