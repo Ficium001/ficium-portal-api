@@ -90,7 +90,10 @@ _PEOPLE = f"""
 
 
 def _people(conn: Session, iid: str, me: str) -> list[dict[str, Any]]:
-    return [dict(r) for r in conn.execute(text(_PEOPLE), {"iid": iid, "me": me}).mappings()]
+    # Put together from constants above; what people send travels in the parameters.
+    # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+    rows = conn.execute(text(_PEOPLE), {"iid": iid, "me": me}).mappings()
+    return [dict(r) for r in rows]
 
 
 def _must_be_able(conn: Session, iid: str, me: str, asked: list[UUID]) -> None:
