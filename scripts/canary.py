@@ -167,11 +167,11 @@ def portal_outbox_backlog() -> tuple[str, str]:
                        count(*) FILTER (WHERE status = 'dead'
                                           AND created_at > now() - interval '7 days'),
                        max(last_error) FILTER (WHERE delivered_at IS NULL)
-                  FROM integration.outbox
+                  FROM ops.check_outbox
             """)
             stuck, dead, err = cur.fetchone()
     except psycopg2.errors.InsufficientPrivilege:
-        return "WARN", "canary role cannot read integration.outbox on the Portal DB"
+        return "WARN", "canary role cannot read ops.check_outbox on the Portal DB"
     if stuck or dead:
         return (
             "FAIL",
@@ -258,7 +258,7 @@ def cron_failures() -> tuple[str, str]:
 def stale_windows() -> tuple[str, str]:
     with _connect("PORTAL_DB_DSN") as conn, conn.cursor() as cur:
         cur.execute("""
-            SELECT count(*) FROM marketplace.request
+            SELECT count(*) FROM ops.check_request
              WHERE status = 'bidding' AND bid_window_closes_at < now() - interval '2 hours'
         """)
         (n,) = cur.fetchone()

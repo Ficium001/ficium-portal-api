@@ -20,12 +20,8 @@ def test_every_live_bank_can_bid_today() -> None:
     try:
         cur = conn.cursor()
         cur.execute(
-            """SELECT i.name, c.missing_docs, c.waived_until
-                 FROM institution.institution i
-                 JOIN institution.compliance c ON c.institution_id = i.id
-                WHERE i.approved AND i.suspended_at IS NULL AND i.offboarded_at IS NULL
-                  AND NOT c.can_bid
-                ORDER BY i.name"""
+            """SELECT name, missing_docs, waived_until FROM ops.check_live_bank
+                WHERE NOT can_bid ORDER BY name"""
         )
         blocked = cur.fetchall()
         assert not blocked, "Banks that cannot bid (upload the documents or grant a "\
