@@ -4,7 +4,7 @@ Packages installed from this folder instead of an index.
 
 | File | From | Why |
 |---|---|---|
-| `ficium_contract-1.12.0-py3-none-any.whl` | `Ficium001/ficium-integration`, release 1.12.0 (`83a3e4a`, branch `feat/chat-readable-and-by-product`; tag on merge) | The repository is private, so the archive URL used before returned 404 to CI and to the image build. A committed wheel needs no token in CI, on Railway or on-prem, and builds offline. |
+| `ficium_contract-1.13.0-py3-none-any.whl` | `Ficium001/ficium-integration`, release 1.13.0 (`e16090c`, branch `feat/client-name-on-request`; tag on merge) | The repository is private, so the archive URL used before returned 404 to CI and to the image build. A committed wheel needs no token in CI, on Railway or on-prem, and builds offline. |
 
 `SHA256SUMS` is checked by the Docker build (`cd vendor && sha256sum -c SHA256SUMS`) and by
 `tests/test_vendor.py`, so a changed wheel cannot ship unnoticed.

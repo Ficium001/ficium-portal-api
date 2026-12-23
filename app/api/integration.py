@@ -55,8 +55,15 @@ def _handle_request_published(session: Session, envelope: dict[str, Any]) -> boo
     # Contract 1.11.0: did the borrower agree to be named to banks that bid with their name?
     # Absent means no. Set on every publish, so withdrawing consent before bids arrive sticks.
     session.execute(
-        text("UPDATE marketplace.request SET named_bidder_consent = :c WHERE id = CAST(:r AS uuid)"),
+        text("UPDATE marketplace.request SET named_bidder_consent = :c "
+             "WHERE id = CAST(:r AS uuid)"),
         {"c": envelope["data"].get("named_bidder_consent") is True, "r": envelope["aggregate_id"]},
+    )
+    # Contract 1.13.0: the items Ficium lets banks see from posting and the client agreed to.
+    # Absent means anonymous; what was here is replaced either way.
+    session.execute(
+        text("SELECT marketplace.set_request_client(CAST(:r AS uuid), CAST(:d AS jsonb))"),
+        {"r": envelope["aggregate_id"], "d": json.dumps(envelope["data"].get("client_details") or {})},
     )
     return is_new
 

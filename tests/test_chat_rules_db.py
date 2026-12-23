@@ -334,3 +334,116 @@ def test_only_client_messages_are_applied(w: World) -> None:
     w.offer(w.a)
     w.refused("borrower messages only", w.q, "SELECT integration.apply_chat_message(%s::jsonb)",
               json.dumps({"data": {"sender_side": "institution"}}))
+
+
+# ── anonymity switches (db/113) ──────────────────────────────────────────────
+
+
+def _placed(w: World, bank: str) -> tuple[str, str]:
+    """(bid id, how it shows the bank): only the two disclosure triggers run, not the bidding rules."""
+    w.q("ALTER TABLE marketplace.bid DISABLE TRIGGER USER")
+    w.q("ALTER TABLE marketplace.bid ENABLE TRIGGER bid_set_disclosure")
+    w.q("ALTER TABLE marketplace.bid ENABLE TRIGGER bid_set_disclosure_platform")
+    bid = str(uuid.uuid4())
+    return bid, w.q("""INSERT INTO marketplace.bid (id, request_id, institution_id, rate, rate_type, amount_offered, term_months, status, submitted_via)
+                       VALUES (%s,%s,%s,0.05,'fixed',1500000,240,'draft','portal') RETURNING disclosure""", bid, w.request, bank)
+
+
+def test_bank_anonymity_follows_the_switch_and_placed_bids_keep_their_mode(w: World) -> None:
+    def new_bid_shows(bank: str) -> str:
+        w.q("SAVEPOINT bid")
+        mode = _placed(w, bank)[1]
+        w.q("ROLLBACK TO SAVEPOINT bid")
+        return mode
+
+    w.q("UPDATE institution.institution SET bid_disclosure = 'anonymous' WHERE id = %s", w.a)
+    assert (new_bid_shows(w.a), new_bid_shows(w.b)) == ("anonymous", "named")  # on: each bank's own mode
+    w.q("SAVEPOINT placed")
+    placed = _placed(w, w.a)[0]
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+    w.q("UPDATE marketplace.bid SET rate = 0.06 WHERE id = %s", placed)
+    assert w.q("SELECT disclosure FROM marketplace.bid WHERE id = %s", placed) == "anonymous"
+    w.q("ROLLBACK TO SAVEPOINT placed")
+
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+    assert new_bid_shows(w.a) == "named"
+    w.q("UPDATE marketplace.setting SET anonymous_bids_allowed = true")
+    assert new_bid_shows(w.a) == "anonymous"  # the bank's own mode was kept
+
+
+def test_a_bank_cannot_touch_the_switch(w: World) -> None:
+    w.q("SET LOCAL ROLE authenticated")
+    assert w.q("SELECT anonymous_bids_allowed FROM marketplace.setting") is True
+    w.refused("permission denied", w.q, "UPDATE marketplace.setting SET anonymous_bids_allowed = false")
+
+
+def _as_bank(w: World, who: str, sql: str, *args: Any) -> Any:
+    w.q("SAVEPOINT r")
+    w.q("SELECT set_config('request.jwt.claims', %s, true)", json.dumps({"sub": w.sub[who], "role": "authenticated"}))
+    w.q("SET LOCAL ROLE authenticated")
+    out = w.rows(sql, *args)
+    w.q("ROLLBACK TO SAVEPOINT r")
+    return out
+
+
+def _details(w: World, **items: str) -> None:
+    w.q("SELECT marketplace.set_request_client(%s, %s::jsonb)", w.request, json.dumps(items))
+
+
+def test_client_details_are_replaced_on_every_publish_and_shown_to_bank_users(w: World) -> None:
+    read = "SELECT full_name, phone FROM marketplace.request_client WHERE request_id = %s"
+    w.offer(w.a)
+    w.client_says(w.a)
+    assert _as_bank(w, "asha", read, w.request) == [] and w.threads("asha")[0]["client_name"] is None
+    _details(w, full_name="Sam Sample", phone="+230 5000 0000")
+    assert _as_bank(w, "asha", read, w.request) == [{"full_name": "Sam Sample", "phone": "+230 5000 0000"}]
+    assert w.threads("asha")[0]["client_name"] == "Sam Sample"
+    _details(w, phone="+230 5000 0000")  # a name is not required
+    assert _as_bank(w, "asha", read, w.request) == [{"full_name": None, "phone": "+230 5000 0000"}]
+    _details(w)
+    assert _as_bank(w, "asha", read, w.request) == []
+
+
+def test_client_details_are_read_only_for_banks_and_closed_to_ci(w: World) -> None:
+    _details(w, full_name="Sam Sample")
+    visible = "SELECT (SELECT count(*) FROM marketplace.request) AS r, (SELECT count(*) FROM marketplace.request_client) AS c"
+    w.offer(w.a)
+    # A bank that may see the request (db/111: it bid, or offers the product) sees the details; another sees neither.
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
+    assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
+    # Bidding closed, the client still choosing: only a bank with a live offer keeps them.
+    with w.triggers_off():
+        w.q("UPDATE marketplace.request SET status = 'closed' WHERE id = %s", w.request)
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
+    assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
+    w.q("UPDATE marketplace.bid SET status = 'withdrawn', withdraw_reason = 'x' WHERE request_id = %s", w.request)
+    assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 0}]
+    assert w.q("SELECT has_table_privilege('ci_readonly', 'marketplace.request_client', 'SELECT')") is False
+    assert w.q("SELECT has_table_privilege('authenticated', 'marketplace.request_client', 'INSERT,UPDATE,DELETE')") is False
+
+
+@pytest.mark.parametrize("ended", ["accepted", "cancelled", "expired", "withdrawn"])
+def test_client_details_go_when_the_request_ends(w: World, ended: str) -> None:
+    w.q("ALTER TABLE marketplace.request DISABLE TRIGGER USER")
+    w.q("ALTER TABLE marketplace.request ENABLE TRIGGER request_drop_client")
+    _details(w, full_name="Sam Sample")
+    count = "SELECT count(*) FROM marketplace.request_client"
+    w.q("UPDATE marketplace.request SET status = 'closed' WHERE id = %s", w.request)
+    assert w.q(count) == 1
+    w.q("UPDATE marketplace.request SET status = %s WHERE id = %s", ended, w.request)
+    assert w.q(count) == 0
+    _details(w, full_name="Sam Sample")  # published again, late
+    assert w.q(count) == 0
+
+
+def test_two_requests_of_one_client_cannot_be_matched(w: World) -> None:
+    """A named request must not tell a bank who posted the client's anonymous ones."""
+    ids = [str(uuid.uuid4()) for _ in range(2)]
+    w.q("ALTER TABLE marketplace.request DISABLE TRIGGER USER")
+    w.q("ALTER TABLE marketplace.request ENABLE TRIGGER request_own_reference")
+    for rid in ids:
+        w.new_request(rid, w.home, ref="lasting")
+    refs = w.rows("SELECT id::text AS id, consumer_ref FROM marketplace.request WHERE id::text = ANY(%s)", ids)
+    assert {r["id"]: r["consumer_ref"] for r in refs} == {i: i[:8] for i in ids}
+    w.q("UPDATE marketplace.request SET consumer_ref = 'lasting' WHERE id = %s", ids[0])
+    assert w.q("SELECT consumer_ref FROM marketplace.request WHERE id = %s", ids[0]) == ids[0][:8]

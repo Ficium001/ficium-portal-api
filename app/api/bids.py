@@ -186,9 +186,13 @@ def _submit(
 _BID_SQL = """
     SELECT mb.*, lp.id AS pipeline_id,
            EXISTS (SELECT 1 FROM marketplace.identity_disclosure d
-                    WHERE d.request_id = mb.request_id) AS identity_disclosed
+                    WHERE d.request_id = mb.request_id)
+           -- Items shared from posting (db/113): visible while the request runs.
+           OR rc.request_id IS NOT NULL AS identity_disclosed,
+           rc.full_name AS client_name
       FROM marketplace.my_bids mb
       LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = mb.id
+      LEFT JOIN marketplace.request_client rc ON rc.request_id = mb.request_id
 """
 _STAGE = {
     "live": "mb.status IN ('submitted', 'under_review')",
@@ -197,12 +201,13 @@ _STAGE = {
 }
 
 _TO_PRICE_SQL = """
-    SELECT r.id AS request_id, r.consumer_ref, p.code AS product_code, p.label AS product_label, p.pricing,
+    SELECT r.id AS request_id, r.consumer_ref, rc.full_name AS client_name, p.code AS product_code, p.label AS product_label, p.pricing,
            r.amount, r.currency, r.term_months, r.params ->> 'max_rate' AS max_rate, r.ficium_risk_tier,
            r.bid_window_closes_at, r.created_at,
            (pc.product_id IS NOT NULL) AS licensed
       FROM marketplace.request r
       JOIN catalog.product p ON p.id = r.product_id
+      LEFT JOIN marketplace.request_client rc ON rc.request_id = r.id
       LEFT JOIN institution.product_config pc
              ON pc.product_id = r.product_id AND pc.enabled AND pc.institution_id = CAST(:iid AS uuid)
      WHERE r.status = 'bidding' AND r.bid_window_opens_at <= now() AND r.bid_window_closes_at > now()
@@ -221,12 +226,13 @@ _AWAITING_SQL = """
     SELECT a.id AS action_id, a.category, a.label, a.resource_label, a.change -> 'rows' AS changes,
            a.payload, a.created_at, a.expires_at, m.full_name AS maker_name, a.maker_role,
            (m.auth_user_id = CAST(:sub AS uuid)) AS is_mine,
-           r.id AS request_id, b.id AS bid_id, r.consumer_ref, p.label AS product_label, p.pricing,
+           r.id AS request_id, b.id AS bid_id, r.consumer_ref, rc.full_name AS client_name, p.label AS product_label, p.pricing,
            r.currency, least(a.expires_at, r.bid_window_closes_at) AS decide_by, r.bid_window_closes_at
       FROM governance.action a
       LEFT JOIN institution.member m ON m.id = a.maker_id
       LEFT JOIN marketplace.bid b ON b.id::text = a.payload ->> 'bid_id'
       JOIN marketplace.request r ON r.id::text = coalesce(a.payload ->> 'request_id', b.request_id::text)
+      LEFT JOIN marketplace.request_client rc ON rc.request_id = r.id
       JOIN catalog.product p ON p.id = r.product_id
      WHERE a.category IN ('bid.submit', 'bid.improve', 'bid.withdraw')
        AND a.status = 'pending' AND a.expires_at > now()

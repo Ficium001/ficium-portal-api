@@ -69,7 +69,10 @@ async def get_my_institution(
                     primary_contact_phone,
                     created_at,
                     updated_at,
-                    bid_disclosure
+                    -- What borrowers see on this bank's next bid: Ficium's switch for every bank
+                    -- (db/113) comes before the bank's own mode.
+                    CASE WHEN (SELECT s.anonymous_bids_allowed FROM marketplace.setting s)
+                         THEN bid_disclosure ELSE 'named' END AS bid_disclosure
                 FROM institution.institution
                 WHERE id = :id
             """),

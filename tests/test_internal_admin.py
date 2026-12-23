@@ -913,3 +913,43 @@ def test_bid_disclosure_validation(args: dict, code: int) -> None:
         r = call(c, "commands", cmd("institution.set_bid_disclosure", args))
     assert r.status_code == code, r.text
     assert conn.mode == "named" and conn.actions() == []
+
+
+# ── anonymous bids, every bank (db/113) ───────────────────────────────────────
+
+
+class SwitchConn(InstConn):
+    allowed = True
+
+    def execute(self, stmt: Any, params: dict | None = None) -> _Res:
+        q, p = str(stmt), params or {}
+        if "SELECT anonymous_bids_allowed" in q:
+            return _Res([SimpleNamespace(anonymous_bids_allowed=self.allowed)])
+        if "UPDATE marketplace.setting" in q:
+            self.allowed = p["a"]
+            return _Res([])
+        return super().execute(stmt, params)
+
+
+def _switch(allowed: Any = False, reason: str = "Clients should see who is bidding") -> dict:
+    return {"allowed": allowed, "reason": reason}
+
+
+def test_anonymous_bids_switch_is_four_eyes_and_audited() -> None:
+    conn = SwitchConn(approved=True, stage="approved")
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("institution.set_anonymous_bids", _switch(), maker=CHECKER))
+        assert r.status_code == 403 and r.json()["error"] == "four_eyes" and conn.allowed is True
+        r = call(c, "commands", cmd("institution.set_anonymous_bids", _switch()))
+    assert r.status_code == 200, r.text
+    assert conn.allowed is False and conn.actions() == ["marketplace.anonymous_bids_set"]
+
+
+@pytest.mark.parametrize(
+    "args,code", [(_switch("no"), 422), (_switch(reason="short"), 422), (_switch(True), 409)])
+def test_anonymous_bids_switch_validation(args: dict, code: int) -> None:
+    conn = SwitchConn(approved=True, stage="approved")
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("institution.set_anonymous_bids", args))
+    assert r.status_code == code, r.text
+    assert conn.allowed is True and conn.actions() == []
