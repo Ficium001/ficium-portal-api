@@ -13,7 +13,8 @@ access_requests.list, commission.rules, commission.statement, commission.preview
 document.review, document.register, access_request.review (one person); waiver.grant,
 waiver.revoke, institution.approve, institution.suspend, entitlement.set,
 institution.provision, institution.invite_admin, doc_type.set, four_eyes.lock,
-four_eyes.unlock (four-eyes). four_eyes.controls (query) lists one bank's controls.
+four_eyes.unlock, institution.set_products (four-eyes). four_eyes.controls and
+institution.products (queries) list one bank's controls and products.
 
 Every call must pass BOTH checks, so neither a leaked signing key nor a stolen
 staff token is enough on its own:
@@ -68,7 +69,7 @@ ACTOR_HEADER = "X-Ficium-Actor"
 FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
-    "institution.set_bid_disclosure", "institution.set_anonymous_bids",
+    "institution.set_bid_disclosure", "institution.set_anonymous_bids", "institution.set_products",
     "four_eyes.lock", "four_eyes.unlock",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
@@ -318,6 +319,9 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
                   LEFT JOIN institution.system_group g ON g.id = m.group_id
                  WHERE m.institution_id = i.id AND m.active AND m.deactivated_at IS NULL
                    AND (m.role = 'admin' OR g.slug = 'institution_admin')) AS active_admins,
+               (SELECT count(*) FROM institution.product_config pc
+                  JOIN catalog.product p ON p.id = pc.product_id AND p.active
+                 WHERE pc.institution_id = i.id AND pc.enabled) AS products_on,
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
                           'module_code', e.module_code, 'status', e.status, 'plan_tier', e.plan_tier,
                           'valid_to', e.valid_to) ORDER BY e.module_code)
@@ -891,6 +895,90 @@ def _c_institution_set_anonymous_bids(conn: Session, args: dict, ctx: dict) -> d
     return {"anonymous_bids_allowed": allowed}
 
 
+# ── Products a bank may bid on (institution.product_config.enabled) ─────────────
+
+PRODUCT_CODE = re.compile(r"[a-z][a-z0-9_]{1,59}")
+MAX_PRODUCTS = 100
+
+
+def _q_institution_products(conn: Session, args: dict, actor: str) -> list[dict]:
+    """Every product, and whether this bank may bid on it. A product no longer offered is
+    listed only while the bank still has it on, so that it can be switched off."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    _institution_row(conn, iid)
+    return [dict(r) for r in conn.execute(text("""
+        SELECT p.code, p.label, p.pricing, p.active, coalesce(pc.enabled, false) AS enabled,
+               (pc.min_rate IS NOT NULL OR pc.max_rate IS NOT NULL OR pc.min_amount IS NOT NULL
+                OR pc.max_amount IS NOT NULL OR pc.min_term_months IS NOT NULL
+                OR pc.max_term_months IS NOT NULL) AS has_limits,
+               (SELECT count(*) FROM marketplace.bid b JOIN marketplace.request r ON r.id = b.request_id
+                 WHERE b.institution_id = CAST(:iid AS uuid) AND r.product_id = p.id
+                   AND b.status IN ('submitted', 'under_review')) AS live_offers
+          FROM catalog.product p
+          JOIN catalog.product_family f ON f.id = p.family_id
+          LEFT JOIN institution.product_config pc
+                 ON pc.product_id = p.id AND pc.institution_id = CAST(:iid AS uuid)
+         WHERE p.active OR pc.enabled
+         ORDER BY f.sort_order, p.sort_order, p.label
+    """), {"iid": iid}).mappings().all()]
+
+
+def _codes(args: dict, field: str) -> list[str]:
+    v = args.get(field) or []
+    if not isinstance(v, list) or len(v) > MAX_PRODUCTS or not all(
+            isinstance(c, str) and PRODUCT_CODE.fullmatch(c) for c in v):
+        raise ChannelError(422, "invalid_field", f"{field} must be a list of product codes")
+    if len(set(v)) != len(v):
+        raise ChannelError(422, "invalid_field", f"{field} lists a product twice")
+    return sorted(v)
+
+
+def _c_institution_set_products(conn: Session, args: dict, ctx: dict) -> dict:
+    """Switch products on or off for one bank, several at once. Four-eyes.
+
+    Off stops new and improved offers on every channel (marketplace.bid_market_problem) and
+    keeps the bank's own limits for when it comes back. Offers already made stand: the client
+    was shown them and can still accept.
+    """
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    on, off = _codes(args, "enable"), _codes(args, "disable")
+    if not on and not off:
+        raise ChannelError(422, "invalid_field", "Choose at least one product to change")
+    if set(on) & set(off):
+        raise ChannelError(422, "invalid_field", "A product can't be switched on and off together")
+    reason = _reason(args.get("reason"))
+    # One change per bank at a time, so the check below holds until the write.
+    if conn.execute(text("SELECT 1 FROM institution.institution WHERE id = CAST(:iid AS uuid) FOR UPDATE"),
+                    {"iid": iid}).first() is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    known = {r["code"]: r for r in conn.execute(text("""
+        SELECT p.id, p.code, p.label, p.active, coalesce(pc.enabled, false) AS enabled
+          FROM catalog.product p
+          LEFT JOIN institution.product_config pc
+                 ON pc.product_id = p.id AND pc.institution_id = CAST(:iid AS uuid)
+         WHERE p.code = ANY (:codes)
+    """), {"iid": iid, "codes": on + off}).mappings()}
+    for code in on + off:
+        p = known.get(code)
+        if p is None:
+            raise ChannelError(404, "not_found", f"Unknown product {code}.")
+        if p["enabled"] == (code in on):
+            raise ChannelError(409, "unchanged",
+                               f"{p['label']} is already {'on' if p['enabled'] else 'off'} for this bank.")
+        if code in on and not p["active"]:
+            raise ChannelError(409, "product_retired", f"{p['label']} is no longer offered on Ficium.")
+    for code in on + off:
+        conn.execute(text("""
+            INSERT INTO institution.product_config (institution_id, product_id, enabled)
+            VALUES (CAST(:iid AS uuid), :pid, :on)
+            ON CONFLICT (institution_id, product_id) DO UPDATE SET enabled = EXCLUDED.enabled
+        """), {"iid": iid, "pid": known[code]["id"], "on": code in on})
+    _audit(conn, ctx["checker"], "institution.products_set", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "switched_on": on, "switched_off": off})
+    return {"institution_id": iid, "switched_on": on, "switched_off": off}
+
+
 # ── Four-eyes locks per bank (db/109) ───────────────────────────────────────────
 
 
@@ -1242,6 +1330,7 @@ SYNC_QUERIES["commission.preview"] = _q_commission_preview
 SYNC_QUERIES["four_eyes.controls"] = _q_four_eyes_controls
 SYNC_QUERIES["marketplace.settings"] = _q_marketplace_settings
 SYNC_QUERIES["markets.list"] = _q_markets_list
+SYNC_QUERIES["institution.products"] = _q_institution_products
 
 
 def _c_commission_set(conn: Session, args: dict, ctx: dict) -> dict:
@@ -1666,6 +1755,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "entitlement.set": _c_entitlement_set,
     "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
     "institution.set_anonymous_bids": _c_institution_set_anonymous_bids,
+    "institution.set_products": _c_institution_set_products,
     "four_eyes.lock": _c_four_eyes_lock,
     "four_eyes.unlock": _c_four_eyes_unlock,
     "commission.set": _c_commission_set,

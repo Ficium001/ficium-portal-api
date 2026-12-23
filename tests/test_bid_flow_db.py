@@ -18,13 +18,21 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 
 from app import deps  # noqa: E402
 from app.api import approvals, bids  # noqa: E402
-from app.api.internal_admin import ChannelError, _c_market_set, _q_markets_list  # noqa: E402
+from app.api.internal_admin import (  # noqa: E402
+    ChannelError,
+    _c_institution_set_products,
+    _c_market_set,
+    _q_institution_products,
+    _q_institutions_list,
+    _q_markets_list,
+)
 from app.api.v1 import marketplace as v1  # noqa: E402
 from app.core.live import require_live, require_live_api  # noqa: E402
 from app.main import app  # noqa: E402
@@ -220,3 +228,55 @@ def test_a_country_names_its_own_apr_and_old_offers_keep_theirs(f: Flow) -> None
     new = w.q("SELECT fee_structure -> 'quote' FROM marketplace.bid WHERE id = %s", bid)
     assert new["apr_label"] == "Effective annual cost" and new["apr"] > old["apr"]
     w.refused(lambda: w.q("UPDATE catalog.market_rule SET apr_label = 'x' WHERE country = 'MU'"), "apr_label")
+
+
+def test_ficium_switches_products_on_and_off_for_a_bank(f: Flow) -> None:
+    w = f.w
+    code = w.q("SELECT p.code FROM catalog.product p JOIN marketplace.request r ON r.product_id = p.id LIMIT 1")
+    other = "test_other_loan"
+    w.q("INSERT INTO catalog.product (family_id, code, label, pricing) "
+        "SELECT family_id, %s, 'Other Loan', pricing FROM catalog.product WHERE code = %s", other, code)
+    bid = str(w.place())
+    w.q("UPDATE institution.product_config SET max_rate = 0.5")
+    ctx = {"checker": str(uuid.uuid4()), "maker": str(uuid.uuid4()), "command_id": str(uuid.uuid4())}
+    args = {"institution_id": w.bank, "enable": [other], "disable": [code], "reason": "Agreed in the pilot terms"}
+
+    def state(s: Session) -> dict[str, Any]:
+        return {p["code"]: p for p in _q_institution_products(s, {"institution_id": w.bank}, "x")}
+
+    with f.role("portal_service", None) as s:
+        was = state(s)
+        assert was[code]["enabled"] and was[code]["live_offers"] == 1 and not was[other]["enabled"]
+        for bad in ({"enable": [], "disable": []}, {"enable": [code], "disable": [code]}, {"enable": ["Home Loan"]},
+                    {"enable": "home_loan"}, {"enable": [other, other]}, {"enable": ["no_such_product"]},
+                    {"enable": [code], "disable": []}, {"reason": "short"}, {"institution_id": str(uuid.uuid4())}):
+            with pytest.raises(ChannelError):
+                _c_institution_set_products(s, {**args, **bad}, ctx)
+        assert state(s) == was, "a refused change must change nothing"
+        _c_institution_set_products(s, args, ctx)
+        now = state(s)
+        assert now[other]["enabled"] and not now[code]["enabled"]
+        assert now[code]["has_limits"], "the bank's own limits are kept"
+        bank = next(i for i in _q_institutions_list(s, {}, "x") if str(i["institution_id"]) == w.bank)
+        assert bank["products_on"] == sum(p["enabled"] for p in now.values())
+        s.commit()
+
+    # The client was shown the offer, so it stands; it can no longer be improved.
+    assert w.q("SELECT status FROM marketplace.bid WHERE id = %s", bid) == "submitted"
+    w.four_eyes("bid.improve", False)
+    w.refused(lambda: w.submit({"bid_id": bid, "rate": 0.05}, "bid.improve"), "not licensed")
+    assert w.q("SELECT metadata -> 'switched_off' ->> 0 FROM audit.event WHERE action = 'institution.products_set'") == code
+
+
+def test_a_bank_cannot_license_itself(f: Flow) -> None:
+    w = f.w
+    member = next(iter(f.modules))
+    for sql in ("UPDATE institution.product_config SET enabled = true",
+                "DELETE FROM institution.product_config",
+                "INSERT INTO institution.product_config (institution_id, product_id) "
+                "SELECT institution.current_institution_id(), id FROM catalog.product"):
+        with pytest.raises(DBAPIError, match="permission denied"), f.role("authenticated", f.claims(member)) as s:
+            s.execute(text(sql))
+    with f.role("authenticated", f.claims(member)) as s:
+        assert s.execute(text("SELECT count(*) FROM institution.product_config")).scalar_one() == w.q(
+            "SELECT count(*) FROM institution.product_config WHERE institution_id = %s", w.bank)
