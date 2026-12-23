@@ -15,7 +15,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.autobid import _DEFAULTS, validate_config
-from app.core import autobid_decision
+from app.core import autobid_decision, sealed
 from app.core.autobid_decision import parse_answer, sign
 from app.core.autobid_engine import active_rules, caps_allow, pick_rule
 from app.core.autobid_facts import build_facts, request_object
@@ -147,7 +147,7 @@ def test_ask_signs_and_parses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.Client, "post", fake_post)
     a = autobid_decision.ask(
         "https://engine.bank.example/decide",
-        "k",
+        sealed.seal("k", sealed.engine_owner("iid")),
         2000,
         "iid",
         request_object(ROW),
@@ -165,6 +165,11 @@ def test_ask_signs_and_parses(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def _ask() -> autobid_decision.EngineAnswer:
+    secret = sealed.seal("k", sealed.engine_owner("i"))
+    return autobid_decision.ask("https://e.example", secret, 1000, "i", request_object(ROW), None)
+
+
 def test_ask_non_2xx_and_timeouts_are_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(autobid_decision, "validate_webhook_url", lambda url: None)
     monkeypatch.setattr(
@@ -173,7 +178,7 @@ def test_ask_non_2xx_and_timeouts_are_unavailable(monkeypatch: pytest.MonkeyPatc
         lambda self, url, **k: httpx.Response(503, request=httpx.Request("POST", url)),
     )
     assert (
-        autobid_decision.ask("https://e.example", "k", 1000, "i", request_object(ROW), None).reason
+        _ask().reason
         == "HTTP 503"
     )
 
@@ -181,7 +186,7 @@ def test_ask_non_2xx_and_timeouts_are_unavailable(monkeypatch: pytest.MonkeyPatc
         raise httpx.ReadTimeout("slow")
 
     monkeypatch.setattr(httpx.Client, "post", boom)
-    a = autobid_decision.ask("https://e.example", "k", 1000, "i", request_object(ROW), None)
+    a = _ask()
     assert a.decision == "unavailable" and "ReadTimeout" in (a.reason or "")
 
 

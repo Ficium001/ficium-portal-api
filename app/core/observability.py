@@ -47,6 +47,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 
+from . import call_log
 from .client_ip import client_ip
 from .config import settings
 from .ratelimit import flooded, too_many_requests
@@ -353,6 +354,7 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
                 "http_request", status=status, duration_ms=round(elapsed * 1000, 2),
                 client_ip=client_ip(request), **getattr(request.state, "log", {}),
             )
+            call_log.record(request, status, elapsed)
 
 
 def metrics_endpoint(request: Request) -> PlainTextResponse:

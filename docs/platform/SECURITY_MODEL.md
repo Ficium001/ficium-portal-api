@@ -146,6 +146,12 @@ change an in-flight decision.
 | `identity.login_event` | Login outcomes with geo | RLS |
 | `client_vault_access_log` | Every vault document view/download | RLS |
 
+A bank's API calls are in `institution.api_call` for 90 days: time, key, address, path,
+status and error code, never a body. Bank sessions can read their own; nobody can change it.
+
+What needs approval is on `audit.event` twice: when it is asked for (`<category>.requested`)
+and when it is decided.
+
 Captured per event: actor id, type, role, email, IP, user agent, resource type
 and id, before/after state, outcome, and a correlation `request_id`.
 
@@ -179,13 +185,20 @@ intermediate event is detectable.
 What only has to be recognised is stored as a hash: `password_hash`, `token_hash`,
 `code_hash`, `key_hash` (API keys), `refresh_token_hash`, `checksum_sha256`.
 
-**Two secrets have to be used, so they are stored readable**: the signing secret of
+**Two secrets have to be used, so they are stored encrypted**: the signing secret of
 each webhook (`institution.webhook.signing_secret`) and of each bank's decision
 engine (`autobid.institution_config.engine_signing_secret`). No bank session may
 read those columns, and they are shown once, to the administrator who created them.
-They are not encrypted beyond the disk encryption of the database: anyone who can
-read the database as the service could sign as Ficium. Encrypting them with a key
-kept outside the database is planned together with their rotation.
+They are encrypted with AES-256-GCM under `SECRETS_KEY`, which is held in Doppler and
+never in the database, and each is bound to its bank (`app/core/sealed.py`). The
+database refuses one that is not encrypted (db/121). A copy of the database therefore
+holds no usable secret; the running service can still read them, as it must.
+
+**Replacing.** API keys: a replacement is approved by a second administrator and both
+work for 1 to 30 days. Webhook secrets: both sign for 0 to 30 days; one administrator,
+audited. `SECRETS_KEY`: put the new one first, restart, and the service re-encrypts
+everything; then remove the old one.
+
 The sync secret and callback URL live in the Supabase vault, not in application
 configuration.
 

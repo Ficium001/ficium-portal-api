@@ -242,6 +242,8 @@ Administrators only. A second administrator approves in the Inbox (`/approvals/{
 | `GET` | `/api-keys` | — | API keys with their state (hashes never returned) |
 | `GET` | `/api-keys/scopes` | — | What a key can be allowed to do |
 | `POST` | `/api-keys` | — | Ask for a key; the answer holds the key, once |
+| `POST` | `/api-keys/{key_id}/replace` | — | Ask for a key that takes over; both work for a while once approved |
+| `GET` | `/api-keys/calls` | — | Every call made with the bank's keys: search, newest first |
 | `POST` | `/api-keys/{key_id}/revoke` | — | Stop a key now, or withdraw a request |
 
 ### `app/api/webhooks.py`
@@ -256,6 +258,9 @@ Administrators only; new endpoints and changes are approved like keys.
 | `PUT` | `/webhooks/{webhook_id}` | — | Ask to change the name, address or events |
 | `POST` | `/webhooks/{webhook_id}/pause` | — | Stop sending; events wait |
 | `POST` | `/webhooks/{webhook_id}/resume` | — | Send again, starting with what waited |
+| `POST` | `/webhooks/{webhook_id}/secret` | — | New signing secret, once; the old one also signs for a while |
+| `POST` | `/webhooks/{webhook_id}/secret/end-old` | — | Stop signing with the old one |
+| `POST` | `/webhooks/{webhook_id}/resend` | — | Send again: one event, or all that were not delivered |
 | `POST` | `/webhooks/{webhook_id}/test` | — | Send a test event and show the answer |
 | `GET` | `/webhooks/{webhook_id}/deliveries` | — | Every attempt, with the receiver's answer |
 | `DELETE` | `/webhooks/{webhook_id}` | — | Delete an endpoint |

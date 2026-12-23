@@ -37,9 +37,10 @@ import structlog
 from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import Response
 
 from .db import service_session
+from .problems import problem_response
 
 log = structlog.get_logger()
 
@@ -366,13 +367,10 @@ class ApiTrafficMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if paused(channel):
             record(channel, BLOCKED)
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "channel_paused",
-                    "detail": "This part of the service is paused by Ficium. Try again shortly.",
-                },
-                headers={"Retry-After": RETRY_AFTER_S, "Cache-Control": "no-store"},
+            return problem_response(
+                request, 503, "channel_paused",
+                "This part of the service is paused by Ficium. Try again shortly.",
+                {"Retry-After": RETRY_AFTER_S, "Cache-Control": "no-store"},
             )
         started = time.perf_counter()
         try:

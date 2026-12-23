@@ -86,3 +86,10 @@ def test_the_numbers_are_the_real_ones() -> None:
     assert f"After {webhooks.SWITCH_OFF_AFTER} without success" in GUIDE
     assert f"wait up to {webhooks.KEEP_WAITING}" in GUIDE and f"for {webhooks.KEEP_LOG}." in GUIDE
     assert f"{ratelimit.CALLER_LIMIT.amount} calls a minute" in GUIDE
+
+
+def test_the_guide_lists_every_error_code() -> None:
+    """The table is the code's own list, word for word."""
+    from app.core.problems import BANK_CODES
+    rows = dict(re.findall(r"^\| `(\w+)` \| (\d{3} \| .*) \|$", GUIDE, re.M))
+    assert {k: v.replace(" | ", ". ", 1) for k, v in rows.items() if k in BANK_CODES} == BANK_CODES

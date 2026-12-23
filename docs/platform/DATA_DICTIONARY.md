@@ -38,8 +38,8 @@ App DB → Portal DB, through the sync described in `ARCHITECTURE.md`.
 4. **Currency** defaults to `MUR`; the Portal DB enforces it through
    `catalog.currency`, the App DB stores it as free text.
 5. **Tokens, API keys and passwords are stored as hashes** (`*_hash`). Two secrets
-   Ficium signs with are stored readable by the service only: `webhook.signing_secret`
-   and `autobid.institution_config.engine_signing_secret` (`SECURITY_MODEL.md` §8).
+   Ficium signs with are stored encrypted: `webhook.signing_secret` and
+   `autobid.institution_config.engine_signing_secret` (`SECURITY_MODEL.md` §8).
 6. **Audit tables are append-only.** `marketplace.bid_event` and `audit.event`
    have `block_mutation` triggers; the rest are protected by RLS with no
    UPDATE/DELETE policy.
@@ -1181,7 +1181,8 @@ Recording these so they are decisions rather than surprises.
 
 ### `institution.api_key`
 
-Written only through `institution.request_api_key`, `approve_action` and `revoke_api_key` (db/116).
+Written only through `institution.request_api_key`, `replace_api_key`, `approve_action` and
+`revoke_api_key` (db/116, db/121).
 
 | Column | Type | Null | Default | Key / Notes |
 |---|---|---|---|---|
@@ -1204,6 +1205,29 @@ Written only through `institution.request_api_key`, `approve_action` and `revoke
 | `revoked_at` | timestamptz | yes |  |  |
 | `revoked_by` | uuid | yes |  | FK institution.member |
 | `created_at` | timestamptz | no | `now()` |  |
+| `replaces` | uuid | yes |  | FK institution.api_key: the key it takes over from |
+| `overlap_days` | smallint | yes |  | How long that one keeps working after approval |
+| `expiry_notice` | smallint | yes |  | 30 or 7: the last warning sent |
+
+### `institution.api_call`
+
+Every call made with a bank's key, refused ones included. Written in batches by
+`app/core/call_log.py`, kept 90 days. No body, no query string.
+
+| Column | Type | Null | Default | Key / Notes |
+|---|---|---|---|---|
+| `id` | bigint | no | identity | PK |
+| `institution_id` | uuid | no |  | FK institution.institution |
+| `api_key_id` | uuid | no |  | FK institution.api_key |
+| `at` | timestamptz | no |  |  |
+| `request_id` | text | no |  | The `X-Request-Id` of the answer |
+| `method` | text | no |  |  |
+| `path` | text | no |  |  |
+| `status` | smallint | no |  |  |
+| `duration_ms` | integer | no |  |  |
+| `client_ip` | inet | yes |  |  |
+| `error` | text | yes |  | The code the caller got |
+| `message` | text | yes |  | And its sentence |
 
 ### `institution.approval_action`
 
@@ -1667,7 +1691,7 @@ Written only through `institution.request_api_key`, `approve_action` and `revoke
 ### `institution.webhook`
 
 Written only through `institution.request_webhook`, `request_webhook_change`, `set_webhook_active`
-and `delete_webhook` (db/116), and by the sender (`app/core/webhooks.py`).
+`replace_webhook_secret`, `end_previous_webhook_secret` and `delete_webhook` (db/116, db/121), and by the sender (`app/core/webhooks.py`).
 
 | Column | Type | Null | Default | Key / Notes |
 |---|---|---|---|---|
@@ -1675,7 +1699,10 @@ and `delete_webhook` (db/116), and by the sender (`app/core/webhooks.py`).
 | `institution_id` | uuid | no |  | FK institution.institution |
 | `label` | text | no |  |  |
 | `endpoint_url` | text | no |  | Checked when set and at every send |
-| `signing_secret` | text | no |  | Readable by the service only |
+| `signing_secret` | text | no |  | Encrypted (`app/core/sealed.py`) |
+| `secret_set_at` | timestamptz | no | `now()` |  |
+| `previous_secret` | text | yes |  | Encrypted; also signs until the next column |
+| `previous_secret_until` | timestamptz | yes |  |  |
 | `event_types` | jsonb | no | `'[]'` |  |
 | `mc_status` | text | no | `'pending_approval'` |  |
 | `rejection_note` | text | yes |  |  |
@@ -1709,6 +1736,7 @@ The queue and the log in one: a row is written with the change it reports, then 
 | `response_body` | text | yes |  | First 1,000 characters |
 | `next_retry_at` | timestamptz | yes |  |  |
 | `claimed_until` | timestamptz | yes |  | A sender has it until then |
+| `resent_at` | timestamptz | yes |  | An administrator asked for it again |
 | `delivered_at` | timestamptz | yes |  |  |
 | `created_at` | timestamptz | no | `now()` |  |
 

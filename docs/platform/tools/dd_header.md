@@ -38,8 +38,8 @@ App DB → Portal DB, through the sync described in `ARCHITECTURE.md`.
 4. **Currency** defaults to `MUR`; the Portal DB enforces it through
    `catalog.currency`, the App DB stores it as free text.
 5. **Tokens, API keys and passwords are stored as hashes** (`*_hash`). Two secrets
-   Ficium signs with are stored readable by the service only: `webhook.signing_secret`
-   and `autobid.institution_config.engine_signing_secret` (`SECURITY_MODEL.md` §8).
+   Ficium signs with are stored encrypted: `webhook.signing_secret` and
+   `autobid.institution_config.engine_signing_secret` (`SECURITY_MODEL.md` §8).
 6. **Audit tables are append-only.** `marketplace.bid_event` and `audit.event`
    have `block_mutation` triggers; the rest are protected by RLS with no
    UPDATE/DELETE policy.
