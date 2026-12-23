@@ -422,7 +422,8 @@ def _took(s: Row, now: datetime) -> str:
 def _stages(r: Record, year: int) -> Section:
     rows: Cells = []
     for s in r.stages:
-        people = [f"Sent by {s['submitted_by']}"] if s["submitted_by"] else []
+        alone = s["status"] == "completed" and not s["approved_by"]
+        people = [f"{'Done' if alone else 'Sent'} by {s['submitted_by']}"] if s["submitted_by"] else []
         if s["approved_by"]:
             people.append(f"approved by {s['approved_by']}")
         rows.append([f"{s['label']}{f'\n{s["notes"].strip()}' if (s['notes'] or '').strip() else ''}",

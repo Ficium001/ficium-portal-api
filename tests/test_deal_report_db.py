@@ -73,7 +73,7 @@ def test_a_deal_from_its_first_stage_to_its_booking(r: Flow) -> None:
     assert _standing(r, pid)["headline"].endswith("The booking still has to be recorded.")
     said = _pdf(r, pid, w.maker)
     for words in ("Test Bank", "Home Loan, ref ", "Stage 6 of 6", "Pay in the salary (settled)", "Referred back", "Reference CR-7",
-                  "Sent by Nam, approved by Sha", " for Nam."):
+                  "Done by Nam", "Sent by Nam, approved by Sha", " for Nam."):
         assert words in said, f"{words!r} not in {said}"
     assert w.q("SELECT count(*) FROM audit.event WHERE action = 'deal.report_made' AND resource_id = %s", pid) == 1
 
