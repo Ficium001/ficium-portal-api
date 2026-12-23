@@ -1,6 +1,7 @@
 # Ficium — Security Model
 
-_Last verified 1 August 2026. Companion to `ARCHITECTURE.md`._
+_Last verified 1 August 2026; machine access, webhooks, rate limits and stored secrets (§3, §5, §7, §8)
+23 December 2026. Companion to `ARCHITECTURE.md`._
 
 This document states the controls that exist and, equally, the ones that do not.
 It is written to be handed to a penetration tester or a bank's third-party risk
@@ -16,7 +17,8 @@ team without further translation.
 | Bank browser → portal API | HTTPS | RS256 JWT from `ficium-auth` |
 | Portal API → either DB | Service session | **Bypasses RLS** — see §4 |
 | App DB → portal API | `net.http_post` | Secret stored in Supabase vault |
-| Portal API → institution endpoint | Outbound webhook | HMAC-SHA256, SSRF validation |
+| Bank system → portal API | HTTPS, `/v1` | API key, scopes per key |
+| Portal API → institution endpoint | Outbound webhook | HMAC-SHA256 over id, time and body; the address is checked at every send |
 
 ## 2. Data classification
 
@@ -46,10 +48,13 @@ allowlists exist in `auth_portal.ip_allowlist`.
 The portal previously suffered an auth refresh loop; it is now guarded by a
 singleton in-flight promise plus a circuit breaker.
 
-**Machine** — `fic_live_<64 hex>` API keys stored as HMAC, never retrievable
-after creation. Key creation is itself maker-checker: a key is inactive until a
-second person approves it. Keys carry scopes, an optional expiry, and
-`last_used_at` / `last_used_ip` for detection.
+**Machine** — `fic_live_<64 hex>` API keys (256 random bits). Only the SHA-256
+hash is stored, so a key is never retrievable after creation. Administrators only
+may ask for one, and a second administrator approves it; until then it does not
+work. Keys carry scopes, end after a year at most, stop at the next call when
+revoked or when the bank is suspended, and record `last_used_at` / `last_used_ip`.
+Every refused key is logged with the reason. A key opens `/v1` only; a person's
+sign-in does not open `/v1`.
 
 ## 4. Authorisation
 
@@ -114,7 +119,7 @@ before RLS was evaluated. `ALTER DEFAULT PRIVILEGES` is now set for that schema.
 
 Applies to: institution approval and suspension, module entitlement changes,
 group creation and permission changes, user provisioning and role changes, API
-key creation, webhook changes, SLA changes, document template publication,
+key creation, new webhooks and changes to one (address, events), SLA changes, document template publication,
 auto-bid rule activation, and — where licensed — bid submission.
 
 `checker_id` must differ from `maker_id`. Actions expire after 7 days.
@@ -152,20 +157,35 @@ intermediate event is detectable.
 - **CSP** — `script-src 'self'`, no `unsafe-eval`. (An `eval` console error
   observed in the field came from a browser extension's `ContentScript.js`, not
   app code.)
-- **SSRF** — `app/core/ssrf.py` validates webhook endpoint URLs at registration.
-- **Rate limiting** — `app/core/ratelimit.py`; pre-auth NIC scanning is
+- **SSRF** — `app/core/ssrf.py` checks a webhook address when it is registered and
+  again at every send, and connects to the very address it checked, so a name that
+  changes in between leads nowhere. No redirects are followed.
+- **Rate limiting** — `app/core/ratelimit.py`: 600 calls a minute for each API key
+  and each signed-in person, counted after the credential is verified, under a limit
+  per real address; tighter on sensitive routes. Counters are in memory, so they
+  hold for one instance. Pre-auth NIC scanning is
   IP-rate-limited via `kyc_scan_attempts` with a hashed IP.
 - **Response headers** — `app/core/response_headers.py`.
 - **Role constants** — `INSTITUTION_ADMIN_ROLES` centralised in
   `app/core/roles.py` after five API files were found missing the guard.
 - **Idempotency** — `marketplace.request.idempotency_key` and
   `marketplace.bid.idempotency_key` prevent double-write on retry.
-- **Observability** — `app/core/observability.py`.
+- **Observability** — `app/core/observability.py`. Every answer carries a request
+  id, repeated in the log line and in the body of a 500. Secrets are cut out of the
+  log, and database errors are logged without the row they are about.
 
 ## 8. Secrets and key management
 
-Nothing sensitive is stored in plaintext: `password_hash`, `token_hash`,
-`code_hash`, `key_hmac`, `secret_hash`, `refresh_token_hash`, `checksum_sha256`.
+What only has to be recognised is stored as a hash: `password_hash`, `token_hash`,
+`code_hash`, `key_hash` (API keys), `refresh_token_hash`, `checksum_sha256`.
+
+**Two secrets have to be used, so they are stored readable**: the signing secret of
+each webhook (`institution.webhook.signing_secret`) and of each bank's decision
+engine (`autobid.institution_config.engine_signing_secret`). No bank session may
+read those columns, and they are shown once, to the administrator who created them.
+They are not encrypted beyond the disk encryption of the database: anyone who can
+read the database as the service could sign as Ficium. Encrypting them with a key
+kept outside the database is planned together with their rotation.
 The sync secret and callback URL live in the Supabase vault, not in application
 configuration.
 

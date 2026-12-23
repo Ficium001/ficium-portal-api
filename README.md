@@ -1,6 +1,6 @@
 # ficium-portal-api
 
-Portable data API for the Ficium Portal and the Ficium App marketplace. Verifies ficium-auth RS256 tokens **and institution API keys**, enforces RLS, handles the full marketplace lifecycle (bids, pipeline, webhooks), and serves as the server-to-server bridge between the App and Portal.
+Portable data API for the Ficium Portal and the Ficium App marketplace. Verifies the sign-ins of bank users **and the API keys of bank systems**, enforces RLS, handles the full marketplace lifecycle (bids, pipeline, webhooks), and serves as the server-to-server bridge between the App and Portal.
 
 Built with FastAPI. Deployed on Railway (`ficium-portal-api-production.up.railway.app`).
 
@@ -18,7 +18,7 @@ As of July 2026 the API is also the **institution integration layer** — bank L
 
 ## Authentication
 
-Two auth paths are accepted. Every request carries `Authorization: Bearer <token>`:
+Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a key opens nothing else:
 
 | Auth type | Token format | Who uses it | Resolved by |
 |-----------|-------------|-------------|-------------|
@@ -27,7 +27,7 @@ Two auth paths are accepted. Every request carries `Authorization: Bearer <token
 
 **Portal users** (JWT): see `app/core/security.py` — JWKS fetched from ficium-auth, `kid` matched, RS256 + `iss`/`aud`/`exp` verified. Claims injected into DB session via `tenant_session()`.
 
-**API keys** (machine): see `app/core/api_keys.py` — key hashed with SHA-256, looked up in `institution.api_key`. Checked for `active=true`, `mc_status='approved'`, not expired, not revoked. Scopes enforced per endpoint. `last_used_at` updated on each call.
+**API keys** (bank systems, `/v1` only): see `app/core/api_keys.py`. Looked up by SHA-256 hash; approved, not expired, not revoked, bank not suspended. One scope per route (`app/core/scopes.py`). Every refusal is logged with its reason.
 
 **Service-to-service** (`/public/*`): `X-Service-Secret` header (constant-time `hmac.compare_digest`). Used by the Ficium App Vercel backend only.
 
@@ -59,39 +59,23 @@ Two auth paths are accepted. Every request carries `Authorization: Bearer <token
 | `GET`  | `/notifications` | Institution notifications |
 | `GET`  | `/audit` | Audit events |
 
-### API Key Management — Portal users (Bearer: RS256 JWT)
+### API keys and webhooks — administrators of a bank
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| `GET`  | `/api-keys` | List institution API keys |
-| `POST` | `/api-keys` | Request new key (maker-checker) |
-| `PUT`  | `/api-keys/{id}/approve` | Approve pending key (checker) |
-| `POST` | `/api-keys/{id}/revoke` | Revoke active key |
-| `DELETE` | `/api-keys/{id}` | Delete pending/revoked key |
+`/api-keys` and `/webhooks` (Setup > Institution in the portal). A second administrator approves each new key, each new endpoint and each change to one, in the Inbox. Routes: `docs/platform/API_REFERENCE.md`.
 
-### Webhook Management — Portal users (Bearer: RS256 JWT)
+### `/v1` — bank systems, with an API key
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| `GET`  | `/webhooks` | List registered webhooks |
-| `POST` | `/webhooks` | Register new webhook endpoint |
-| `PUT`  | `/webhooks/{id}` | Update webhook config |
-| `DELETE` | `/webhooks/{id}` | Delete webhook |
-| `POST` | `/webhooks/{id}/test` | Fire test ping event |
-| `GET`  | `/webhooks/{id}/deliveries` | Delivery log (paginated) |
-| `POST` | `/webhooks/{id}/reset-failures` | Clear failure count, re-enable |
+| Method | Path | Scope | Purpose |
+|--------|------|-------|---------|
+| `GET`  | `/v1/requests` | `marketplace:read` | Open requests this bank can bid on |
+| `GET`  | `/v1/bids` | `bids:read` | The bank's own bids |
+| `POST` | `/v1/bids`, `/v1/bids/{id}/improve` | `bids:write` | Place or improve a bid, under the bank's four-eyes switch |
+| `PUT`  | `/v1/pipeline/{loan_id}/stages/{stage_id}/advance` | `pipeline:write` | Complete a deal stage |
+| `POST` | `/v1/pipeline/{loan_id}/credit-decision` | `pipeline:write` | Record a credit decision |
+| `POST`, `PUT` | `/v1/pipeline/{loan_id}/booking` (and `/closure`) | `pipeline:write` | Record, correct or close a booking |
+| `GET`  | `/v1/analytics/summary` | `analytics:read` | Totals |
 
-### /v1/ Public API — Institution API keys OR portal JWT
-
-All endpoints accept `fic_live_*` API keys with the appropriate scope, or a portal RS256 JWT.
-
-| Method | Path | Scope required | Purpose |
-|--------|------|---------------|---------|
-| `GET`  | `/v1/requests` | `marketplace:read` | Browse open marketplace requests |
-| `GET`  | `/v1/bids` | `bids:read` | List institution's own bids |
-| `POST` | `/v1/bids` | `bids:write` | Submit bid from LOS |
-| `PUT`  | `/v1/pipeline/{loan_id}/stages/{stage_id}/advance` | `pipeline:write` | Advance pipeline stage from LOS |
-| `GET`  | `/v1/analytics/summary` | `analytics:read` | Performance metrics |
+Reference for banks: `/v1/docs` and `/v1/openapi.json` on any environment (open). The full reference of every route, `/docs`, is served in development only.
 
 ### Public / Service-to-service (X-Service-Secret header)
 
@@ -122,46 +106,11 @@ Full model in **[SECURITY.md](./SECURITY.md)**. In brief:
 
 ---
 
-## API Key scopes
+## Webhooks
 
-| Scope | What it permits |
-|-------|----------------|
-| `marketplace:read` | Browse open requests |
-| `bids:read` | View own bids |
-| `bids:write` | Submit bids |
-| `pipeline:read` | View pipeline status |
-| `pipeline:write` | Advance pipeline stages |
-| `analytics:read` | Pull performance metrics |
-| `documents:write` | Upload pipeline documents |
-| `webhooks:manage` | Register/update webhooks |
+`app/core/webhooks.py` sends, `app/core/webhook_events.py` is the one list of events. An event is a row in `institution.webhook_delivery`, written by `queue_event()` in the same transaction as the change it reports, so it can neither be lost nor announce something that was rolled back. A worker in each replica sends it: the [Standard Webhooks](https://www.standardwebhooks.com) format, 10 attempts over about three days, the bank told after 30 minutes without success.
 
-Keys require maker-checker approval (`mc_status = 'approved'`) before they are active. Raw key value is shown once at creation — store it securely.
-
----
-
-## Webhook events
-
-When a key business event occurs, Ficium fires a signed HTTP POST to all institution webhooks subscribed to that event type.
-
-| Event type | Fired when |
-|-----------|-----------|
-| `request.new` | New borrower request posted (eligibility match) |
-| `bid.accepted` | Borrower accepted the institution's bid |
-| `bid.rejected` | Bid expired or request closed without acceptance |
-| `pipeline.stage_changed` | Pipeline stage advanced or completed |
-| `identity.revealed` | Phase 2 borrower identity made available |
-
-**Signature verification** — every delivery includes:
-```
-X-Ficium-Event: bid.accepted
-X-Ficium-Delivery: <uuid>
-X-Ficium-Timestamp: <unix epoch>
-X-Ficium-Signature-256: sha256=<hmac-sha256 hex>
-```
-
-Verify: `HMAC-SHA256(signing_secret, request_body) == signature`. Signing secret is shown once at webhook registration.
-
-**Retry policy** — exponential backoff: 5s, 25s, 125s (3 attempts max by default). Webhook auto-disabled after 10 consecutive failures. Reset via `POST /webhooks/{id}/reset-failures`.
+To send a new event: add it to the catalogue, call `queue_event(conn, institution_id, "...", {...})` with a service session **before** the commit, and describe it in `docs/API-INTEGRATION-GUIDE.md` (a test compares the three).
 
 ---
 
@@ -178,7 +127,7 @@ POST /v1/bids  (API key path — institution LOS)
   → validate request open + bid window active
   → enforce product_config compliance gate
   → INSERT marketplace.bid, status=submitted
-  → fire webhook: bid.accepted (confirmation to LOS)
+  → 201 live, or 202 while a second person in the bank must approve it
 
 POST /marketplace/bids  (portal JWT path — human operator)
   → governance.submit_for_approval(action='bid.submit')
@@ -197,14 +146,14 @@ POST /public/requests/{id}/accept-bid  (s2s from Vercel)
       request → accepted + winning_bid_id
       bid_acceptance (PII stored on Portal DB)
       pipeline auto-created from institution template
-  → fire webhook: bid.accepted (to winning institution)
+  → queue webhook: bid.accepted, identity.revealed (winning institution)
   → returns institution contact + bid financials
 
 PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance  (API key — LOS)
   → verify pipeline + stage ownership
-  → stage: in_progress → completed
+  → stage: active → completed (or awaiting_approval)
   → activate next stage, or complete pipeline if last
-  → fire webhook: pipeline.stage_changed
+  → queue webhook: pipeline.stage_changed (also when a person moves the stage)
 
 Maintenance loop (in-process, app/maintenance.py; needs MAINTENANCE_CLOSE_EXPIRED_ENABLED=true)
   → marketplace.close_expired_windows()  (advisory lock: one closer across replicas)
@@ -225,13 +174,13 @@ cp .env.example .env   # fill in DATABASE_URL, AUTH_*, INTEGRATION_*, etc.
 uvicorn app.main:app --reload --port 8000
 ```
 
-OpenAPI docs available at `http://localhost:8000/docs` once running.
+Every route: `http://localhost:8000/docs` (with `ENV=development`). The bank API: `/v1/docs`.
 
 ### Tests
 
 ```bash
-pytest                             # unit tests
-pytest tests/test_integration.py  # integration (needs live DB)
+pytest                             # without a database: the *_db.py tests are skipped
+BID_RULES_DSN=postgresql://postgres:...@localhost:5432/bidrules pytest   # with one, as in CI
 ```
 
 CI runs ruff + mypy + pytest on every push.
@@ -249,6 +198,10 @@ CI runs ruff + mypy + pytest on every push.
 | `ALLOWED_ORIGINS` | Yes | Comma-separated CORS origins |
 | `ALLOWED_ORIGIN_REGEX` | No | Regex for preview deployments |
 | `DEPLOYMENT_MODEL` | No | `saas` / `client_cloud` / `on_prem` (default: `saas`) |
+| `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them |
+| `TRUST_CF_CONNECTING_IP` | In production | `true` only where Cloudflare is the one way in. Without it signing evidence and per-address limits see the tunnel, not the caller |
+| `METRICS_TOKEN` | No | Bearer token for `GET /metrics`. Empty: closed |
+| `WEBHOOK_QUEUE_ENABLED` | No | `false` stops this process from sending webhooks; events wait (default `true`) |
 
 **Connection rules:**
 - Use the **transaction pooler (port 6543)**, not direct (5432)
@@ -263,10 +216,11 @@ CI runs ruff + mypy + pytest on every push.
 ```
 app/
   api/
-    api_keys.py         API key CRUD (list, create, approve, revoke, delete)
-    webhooks.py         Webhook CRUD + delivery log + test ping
+    api_keys.py         A bank's API keys: list, request, revoke
+    webhooks.py         A bank's webhooks: list, request, change, pause, test, log
     v1/
-      marketplace.py    /v1/ public API (requests, bids, pipeline, analytics)
+      marketplace.py    The bank API, /v1 (requests, bids, deals, analytics)
+      docs.py           Its reference: /v1/docs, /v1/openapi.json
     institutions.py     Institution profile
     members.py          Member + group queries
     groups.py           Group management
@@ -285,9 +239,10 @@ app/
     config.py           Pydantic settings (env vars)
     db.py               tenant_session / service_session / app_service_session
     security.py         RS256 JWT verification (JWKS cache)
-    api_keys.py         API key SHA-256 verification + key generation
-    webhooks.py         Webhook dispatcher (HMAC signing, retry, delivery log)
-  deps.py               current_claims / api_key_claims / api_or_jwt_claims / require_scope
+    api_keys.py         Verifying and making API keys (scopes.py: what they can do)
+    webhooks.py         The webhook queue and its sender (webhook_events.py: the events)
+    client_ip.py        The caller's real address; ratelimit.py: limits per key, person, address
+  deps.py               Who is calling: current_claims (people), api_key_claims (systems)
   main.py               App + router wiring
 db/
   000_auth_shim.sql     auth.uid()/jwt()/role() (non-Supabase only)
