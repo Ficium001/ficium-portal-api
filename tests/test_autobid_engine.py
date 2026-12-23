@@ -349,6 +349,7 @@ def _decide_with(monkeypatch: pytest.MonkeyPatch, action: dict[str, Any],
     monkeypatch.setattr(eng, "service_session", fake_session)
     monkeypatch.setattr(eng, "_can_bid", lambda conn, iid: (True, []))
     monkeypatch.setattr(eng, "reference_rates", lambda conn, iid: refs)
+    monkeypatch.setattr(eng, "bank_limits", lambda conn, iid, products: {})
     monkeypatch.setattr(eng, "_rule_usage_today", lambda conn, iid, rid: (0, 0.0))
     monkeypatch.setattr(eng, "_act", fake_act)
     cfg = {"institution_id": "inst-1", "decision_mode": "rules", "approval_mode": "pre_approved",

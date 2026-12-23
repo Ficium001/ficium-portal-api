@@ -26,7 +26,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core.bidding import refusal
-from ..core.counter_offer import eligible
+from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
@@ -612,7 +612,22 @@ def quote(
         "terms": terms,
         "accept_by": min(dates["ends"], dates["last"]) if terms is not None else None,
         "eligible": _eligible(body, req, limits, terms),
+        "repayment_share": _share(body, req, terms),
     }
+
+
+def _share(body: QuoteBody, req: Any, terms: Any) -> float | None:
+    """Share of the client's income all repayments take with this offer."""
+    q = (terms or {}).get("quote") or {}
+    if q.get("pricing") != "instalment_loan":
+        return None
+    return repayment_share(
+        amount=body.amount_offered,
+        rate=body.rate,
+        term=body.term_months,
+        monthly_fees=float(q.get("monthly_fees") or 0),
+        facts=req["metadata"] or {},
+    )
 
 
 def _eligible(body: QuoteBody, req: Any, limits: Any, terms: Any) -> dict[str, Any] | None:

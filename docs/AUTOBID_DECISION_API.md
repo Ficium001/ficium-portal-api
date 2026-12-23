@@ -63,6 +63,10 @@ means Ficium does not know it. Possible keys: `product`, `amount`, `term_months`
 `collateral_type`, `ltv_pct`, `risk_appetite`, `investment_horizon`,
 `liquidity_pref`, `target_amount`, `monthly_contribution`.
 
+`dsr_post_pct` is the client's debt ratio with this loan. With *Rules, then your engine* it is worked
+out at your winning rule's price, interest included. In every other case nobody has named a rate yet,
+so it leaves the interest out and is lower than the real ratio: work it out again at your own rate.
+
 With *Rules, then your engine*, `rule` is
 `{"id", "version", "name", "suggested_bid": {"rate_pct", "rate_type", "amount", "term_months", "rate_valid_days", "conditions"}}`.
 

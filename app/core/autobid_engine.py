@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -40,9 +41,16 @@ from sqlalchemy.orm import Session
 
 from . import autobid_decision
 from .autobid_facts import load_request, request_object
-from .autobid_rules import CandidateRule, PricedBid, price_explained, select_winning_rule
+from .autobid_rules import (
+    CandidateRule,
+    PricedBid,
+    facts_at_price,
+    price_explained,
+    select_winning_rule,
+)
 from .bidding import BidInput, BidPlacementError, place_bid
 from .config import settings
+from .counter_offer import BankLimits
 from .db import service_session
 from .entitlements import record_usage
 
@@ -139,7 +147,39 @@ def active_rules(rows: list[dict[str, Any]], now: datetime) -> list[dict[str, An
     return out
 
 
-def pick_rule(rows: list[dict[str, Any]], facts: dict[str, Any]) -> dict[str, Any] | None:
+def bank_limits(
+    conn: Session, institution_id: str, products: Iterable[Any]
+) -> dict[str, BankLimits]:
+    """The bank's own limits by product id, for the products it is licensed for."""
+    rows = conn.execute(
+        text("""
+        SELECT pc.product_id::text AS id, pc.min_amount, pc.max_amount,
+               pc.max_repayment_share, p.pricing
+          FROM institution.product_config pc JOIN catalog.product p ON p.id = pc.product_id
+         WHERE pc.institution_id = CAST(:iid AS uuid) AND pc.enabled
+           AND pc.product_id = ANY (CAST(:ids AS uuid[]))
+    """),
+        {"iid": institution_id, "ids": sorted({str(p) for p in products})},
+    ).mappings().all()
+
+    def num(v: Any) -> float | None:
+        return float(v) if v is not None else None
+
+    return {
+        r["id"]: BankLimits(
+            num(r["min_amount"]), num(r["max_amount"]), num(r["max_repayment_share"]),
+            r["pricing"] == "instalment_loan",
+        )
+        for r in rows
+    }
+
+
+def pick_rule(
+    rows: list[dict[str, Any]],
+    facts: dict[str, Any],
+    refs: dict[str, float] | None = None,
+    limits: BankLimits | None = None,
+) -> dict[str, Any] | None:
     by_version = {str(r["rule_version_id"]): r for r in rows}
     cands = [
         CandidateRule(
@@ -148,6 +188,7 @@ def pick_rule(rows: list[dict[str, Any]], facts: dict[str, Any]) -> dict[str, An
             int(r["priority"]),
             r["approved_at"],
             r["predicate"],
+            facts_at_price(r["action"], facts, refs, limits) if limits else None,
         )
         for r in rows
     ]
@@ -314,11 +355,13 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
             [dict(r) for r in conn.execute(text(_RULES_SQL), {"iid": iid}).mappings().all()], now
         )
         refs = reference_rates(conn, iid) if rules else {}
+        pid = str(req.get("product_id"))
+        limits = bank_limits(conn, iid, [pid]).get(pid) if rules else None
 
     rule: dict[str, Any] | None = None
     priced: PricedBid | None = None
     if cfg["decision_mode"] in ("rules", "rules_then_external"):
-        rule = pick_rule(rules, facts)
+        rule = pick_rule(rules, facts, refs, limits)
         if rule is None:
             return Outcome(iid, "no_match", detail={**base, "rules_checked": len(rules)})
         ids: dict[str, Any] = {
@@ -326,7 +369,9 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
             "rule_version_id": str(rule["rule_version_id"]),
         }
         g = rule["guardrails"]
-        pricing = price_explained(rule["action"], facts, refs)
+        pricing = price_explained(rule["action"], facts, refs, limits)
+        # What the bank's own engine is sent next: the ratio at the winning rule's price.
+        obj = {**obj, "facts": facts_at_price(rule["action"], facts, refs, limits)}
         if pricing.trace:
             base["pricing"] = pricing.trace
         priced = pricing.bid
@@ -357,7 +402,7 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
                 "id": str(rule["rule_id"]),
                 "version": rule["version_no"],
                 "name": rule["name"],
-                "suggested_bid": priced.__dict__,
+                "suggested_bid": priced.suggested(),
             }
         answer = autobid_decision.ask(
             cfg["engine_url"],
@@ -434,6 +479,8 @@ def _act(
         conditions: dict[str, Any] = {"autobid": True}
         if priced.conditions:
             conditions["text"] = priced.conditions
+        if priced.counter_reason:
+            conditions["counter_reason"] = priced.counter_reason
         if cfg["approval_mode"] == "pre_approved":
             try:
                 result = place_bid(
