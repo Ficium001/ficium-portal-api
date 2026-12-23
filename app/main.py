@@ -25,6 +25,7 @@ from .api.benefits import router as benefits_router
 from .api.bids import router as bids_router
 from .api.booking import router as booking_router
 from .api.catalog import router as catalog_router
+from .api.client_contact import router as client_contact_router
 from .api.controls import router as controls_router
 from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
@@ -208,6 +209,7 @@ app.include_router(booking_router)        # deal booking hand-off (inst:booking)
 app.include_router(pipeline_router)
 app.include_router(notifications_router)
 app.include_router(product_limits_router)
+app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management

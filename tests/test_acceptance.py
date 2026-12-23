@@ -32,6 +32,7 @@ RESULT = {  # the real shape marketplace.accept_bid() returns (checked on the li
     "rate_type": "fixed",
     "amount_offered": 3000000.0,
     "term_months": 240,
+    "contact_within_business_days": 3,
 }
 
 
