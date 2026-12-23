@@ -2,7 +2,8 @@
 Nightly reconciliation: do the borrower app (App DB) and the bank portal (portal DB)
 agree about every request, bid and deal?
 
-Read-only on both databases. Flags only drift that misleads someone:
+Read-only on both databases (on the portal: ops.check_*, db/119). Flags only drift that
+misleads someone:
 
   R1  request exists on one side only
   R2  accepted on one side, not the other
@@ -129,16 +130,14 @@ def main() -> int:
         "deal_progress": _rows(app_dsn, "SELECT request_id::text FROM integration.deal_progress"),
     }
     portal = {
-        "requests": _rows(portal_dsn, "SELECT id::text, status::text FROM marketplace.request"),
+        "requests": _rows(portal_dsn, "SELECT id::text, status FROM ops.check_request"),
         "bids": _rows(
             portal_dsn,
-            "SELECT b.id::text, b.request_id::text, b.status::text, "
-            "coalesce(i.modules, '[]'::jsonb) ? 'pipeline' AS deal_licensed "
-            "FROM marketplace.bid b JOIN institution.institution i ON i.id = b.institution_id",
+            "SELECT id::text, request_id::text, status, deal_licensed FROM ops.check_bid",
         ),
         "pipelines": _rows(
             portal_dsn,
-            "SELECT request_id::text, bid_id::text, status::text FROM marketplace.loan_pipeline",
+            "SELECT request_id::text, bid_id::text, status FROM ops.check_deal",
         ),
     }
     ack_file = Path(__file__).with_name("reconcile_acknowledged.json")
