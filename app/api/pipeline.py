@@ -2,13 +2,14 @@
 # ficium-portal-api — Pipeline module API
 # Prefix: /pipelines  (institution-facing, JWT-authenticated)
 #
-# Endpoints:
-#   GET  /pipelines               — list institution's pipelines
-#   GET  /pipelines/{id}          — pipeline detail + stages + Phase 2 reveal
-#   POST /pipelines/{id}/stages/{stage_id}/advance   — mark stage complete / submit for approval
-#   POST /pipelines/{id}/stages/{stage_id}/approve   — checker approves (maker-checker stages)
-#   POST /pipelines/{id}/close                         — decline (bank) or withdraw (borrower), with reason
-#   POST /pipelines/{id}/credit-decision               — record a decision made in the bank's own system
+# Endpoints, and the access each one takes (deps.require_permission):
+#   GET  /pipelines               — list institution's pipelines           inst:pipeline or inst:doctemplates
+#   GET  /pipelines/{id}          — pipeline detail + stages + Phase 2 reveal          inst:pipeline
+#   POST /pipelines/{id}/stages/{stage_id}/advance   — mark stage complete / submit for approval   inst:pipeline
+#   POST /pipelines/{id}/stages/{stage_id}/approve   — checker approves (maker-checker stages)     inst:pipeline
+#   POST /pipelines/{id}/close                         — decline (bank) or withdraw (borrower), with reason   inst:pipeline
+#   POST /pipelines/{id}/credit-decision               — record a decision made in the bank's own system   inst:approvals
+# Every POST also refuses view-only members.
 #
 # Credit approval (db/026): a stage with approval_route=true is decided by the
 # approval engine, not by a checker click. Submitting it routes the facility
@@ -31,6 +32,7 @@ from decimal import Decimal
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core import doa, four_eyes
@@ -43,19 +45,21 @@ from ..core.credit_decision import (
 )
 from ..core.db import service_session
 from ..core.webhooks import queue_event
-from ..deps import current_claims, require_module, tenant_conn
+from ..deps import current_claims, refuse_viewer, require_module, require_permission, tenant_conn
 from .notifications import _write_notification
 
 log = structlog.get_logger()
 
 # Every route below requires the institution to be licensed for the
 # "pipeline" module (institution.institution.modules) — a pricing/
-# entitlement gate, separate from per-user group RBAC.
+# entitlement gate. Each route then asks for the person's own access.
 router = APIRouter(
     prefix="/pipelines",
     tags=["pipeline"],
     dependencies=[Depends(require_module("pipeline"))],
 )
+_READS = [Depends(require_permission("inst:pipeline"))]
+_WRITES = [Depends(require_permission("inst:pipeline", write=True))]
 
 
 def _documents_outstanding(conn, pipeline_id: str, stage_id: str) -> int:
@@ -68,13 +72,43 @@ def _documents_outstanding(conn, pipeline_id: str, stage_id: str) -> int:
 
 
 def documents_gate(conn, pipeline_id: str, stage_id: str) -> None:
+    """A stage is not finished while a required paper is open. The conditions of the credit
+    decision are such papers (db/122), and are named."""
     n = _documents_outstanding(conn, pipeline_id, stage_id)
-    if n:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{n} required document{'s' if n > 1 else ''} for this stage "
-                   f"{'are' if n > 1 else 'is'} not verified or waived yet. See the Documents tab.",
-        )
+    if not n:
+        return
+    conditions: list[str] = conn.execute(text("""
+        SELECT array_agg(r.name ORDER BY r.position)
+          FROM marketplace.pipeline_stage_instance psi
+          JOIN marketplace.deal_document dd ON dd.pipeline_id = psi.pipeline_id
+          JOIN institution.doc_requirement r ON r.id = dd.requirement_id
+         WHERE psi.id = CAST(:sid AS uuid) AND r.stage_def_id = psi.stage_def_id
+           AND r.credit_decision_id IS NOT NULL AND dd.status NOT IN ('verified', 'waived')
+    """), {"sid": stage_id}).scalar_one() or []
+    said = []
+    if papers := n - len(conditions):
+        said.append(f"{papers} required document{'s' if papers > 1 else ''} for this stage "
+                    f"{'are' if papers > 1 else 'is'} not verified or waived yet.")
+    if conditions:
+        said.append(f"Open condition{'s' if len(conditions) > 1 else ''} of the credit approval: "
+                    f"{'; '.join(conditions)}.")
+    raise HTTPException(status_code=409, detail=" ".join([*said, "See the Documents tab."]))
+
+
+def complete_deal(conn, pipeline_id: str) -> None:
+    """The last stage is done. The database has the last word on open conditions (db/122)."""
+    try:
+        conn.execute(text("""
+            UPDATE marketplace.loan_pipeline
+            SET status = 'completed', completed_at = now(), updated_at = now()
+            WHERE id = :pid
+        """), {"pid": pipeline_id})
+    except DBAPIError as exc:
+        conn.rollback()
+        if "DEAL_CONDITIONS_OPEN" in str(exc):
+            raise HTTPException(status_code=409, detail=(
+                "The credit approval still has open conditions. See the Documents tab.")) from exc
+        raise
 
 
 def _rows(result) -> list[dict]:  return [dict(r._mapping) for r in result.fetchall()]
@@ -84,7 +118,8 @@ def _one(result)  -> dict | None:
 
 
 # ── GET /pipelines ─────────────────────────────────────────────────────────────
-@router.get("")
+# Also read by the people who issue letters from Document templates: they pick the deal here.
+@router.get("", dependencies=[Depends(require_permission("inst:pipeline", "inst:doctemplates"))])
 def list_pipelines(
     status: str = Query(default="active"),
     claims: dict = Depends(current_claims),
@@ -146,7 +181,7 @@ def list_pipelines(
 
 
 # ── GET /pipelines/{id} ────────────────────────────────────────────────────────
-@router.get("/{pipeline_id}")
+@router.get("/{pipeline_id}", dependencies=_READS)
 def get_pipeline(
     pipeline_id: str,
     claims: dict = Depends(current_claims),
@@ -271,7 +306,7 @@ def queue_stage_changed(
 
 
 # ── POST /pipelines/{id}/stages/{stage_id}/advance ────────────────────────────
-@router.post("/{pipeline_id}/stages/{stage_id}/advance")
+@router.post("/{pipeline_id}/stages/{stage_id}/advance", dependencies=_WRITES)
 def advance_stage(
     pipeline_id: str,
     stage_id:    str,
@@ -360,7 +395,7 @@ def advance_stage(
 
 
 # ── POST /pipelines/{id}/stages/{stage_id}/approve ────────────────────────────
-@router.post("/{pipeline_id}/stages/{stage_id}/approve")
+@router.post("/{pipeline_id}/stages/{stage_id}/approve", dependencies=_WRITES)
 def approve_stage(
     pipeline_id: str,
     stage_id:    str,
@@ -399,6 +434,7 @@ def approve_stage(
         if stage["status"] != "awaiting_approval":
             raise HTTPException(status_code=409,
                 detail=f"Stage is '{stage['status']}', not awaiting approval.")
+        documents_gate(conn, pipeline_id, stage_id)   # a paper can be reopened while it waits
         # Four-eyes: the approver differs from the submitter, unless the bank switched
         # "Approve a deal stage" off in Setup › Controls (db/109).
         alone = bool(stage["submitted_by"]) and str(stage["submitted_by"]) == str(member_id)
@@ -480,11 +516,7 @@ def _complete_stage(
         return {"status": "advanced", "next_stage_id": next_stage["id"], "pipeline_id": pipeline_id}
     else:
         # All stages done — close pipeline
-        conn.execute(text("""
-            UPDATE marketplace.loan_pipeline
-            SET status = 'completed', completed_at = now(), updated_at = now()
-            WHERE id = :pid
-        """), {"pid": pipeline_id})
+        complete_deal(conn, pipeline_id)
         queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed", pipeline_completed=True, note=notes)
         conn.commit()
 
@@ -517,7 +549,9 @@ def _submit_for_credit_approval(
         SELECT lp.deal_amount, lp.deal_rate, lp.deal_term_months,
                UPPER(LEFT(lp.consumer_id::text, 8)) AS consumer_ref,
                cp.code AS product_code, cp.label AS product_label,
-               COALESCE(cp.currency, 'MUR') AS currency,
+               COALESCE(r.currency, cp.currency, 'MUR') AS currency,
+               COALESCE(r.metadata ->> 'risk_tier', r.ficium_risk_tier) AS risk_tier,
+               r.params ->> 'collateral_type' AS collateral_type,
                ba.full_name AS borrower_name
         FROM marketplace.loan_pipeline lp
         LEFT JOIN marketplace.request r ON r.id = lp.request_id
@@ -527,11 +561,11 @@ def _submit_for_credit_approval(
         WHERE lp.id = :pid
     """), {"pid": pipeline_id})) or {}
 
-    params = doa.EntityParams(
-        entity_type="facility",
+    secured = doa.is_secured(deal.get("product_code"), deal.get("collateral_type"))
+    params = doa.facility(
         amount=Decimal(str(deal["deal_amount"])) if deal.get("deal_amount") is not None else None,
-        currency=deal.get("currency"), risk_tier=None,
-        product_type=deal.get("product_code"), secured=None,
+        currency=deal.get("currency"), risk_tier=deal.get("risk_tier"),
+        product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
     )
     try:
@@ -549,6 +583,8 @@ def _submit_for_credit_approval(
         "rate": float(deal["deal_rate"]) if deal.get("deal_rate") is not None else None,
         "term_months": deal.get("deal_term_months"),
         "currency": deal.get("currency"),
+        "risk_tier": deal.get("risk_tier"),
+        "secured": secured,
         "product_code": deal.get("product_code"),
         "product_label": deal.get("product_label"),
         "borrower_name": deal.get("borrower_name"),
@@ -608,7 +644,7 @@ _CLOSE_ERRORS: dict[str, tuple[int, str]] = {
 }
 
 
-@router.post("/{pipeline_id}/close")
+@router.post("/{pipeline_id}/close", dependencies=_WRITES)
 def close_deal(
     pipeline_id: str,
     body:        dict = Body(...),
@@ -684,6 +720,7 @@ def record_credit_decision(
     if not has_decision_permission(list(row.modules) if row and row.modules else [],
                                    claims.get("user_role")):
         raise HTTPException(status_code=403, detail="Requires 'inst:approvals'.")
+    refuse_viewer(claims)
     with service_session() as svc:
         return record_decision(
             svc, institution_id=str(institution_id), pipeline_id=pipeline_id, body=body,

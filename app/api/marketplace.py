@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from ..core.db import service_session
 from ..core.live import require_live
 from ..core.webhooks import queue_event
-from ..deps import current_claims, tenant_conn
+from ..deps import current_claims, require_permission, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["marketplace"])
 
@@ -222,7 +222,11 @@ def withdraw_bid(
     return {"action_id": str(row.id), "status": "withdrawn" if executed else "pending_approval"}
 
 
-@router.get("/bids/{bid_id}/reveal")
+# Who the client is: for the people who price, approve or handle the offer, nobody else.
+_CLIENT = [Depends(require_permission("inst:bids", "inst:marketplace", "inst:bid_approval", "inst:pipeline"))]
+
+
+@router.get("/bids/{bid_id}/reveal", dependencies=_CLIENT)
 def get_bid_reveal(
     bid_id: str,
     claims: dict = Depends(current_claims),
@@ -265,7 +269,7 @@ def get_bid_reveal(
 
 
 # ── GET /marketplace/requests/{request_id}/identity ─────────────────────────
-@router.get("/requests/{request_id}/identity")
+@router.get("/requests/{request_id}/identity", dependencies=_CLIENT)
 def get_disclosed_identity(
     request_id: str,
     claims: dict = Depends(current_claims),

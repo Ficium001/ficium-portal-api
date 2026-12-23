@@ -14,20 +14,32 @@
 # All state transitions run inside SECURITY DEFINER functions installed by
 # db/007_approval_engine.sql; this router resolves DoA routing, shapes
 # responses, and maps engine error codes to HTTP.
+#
+# Who approves credit is changed by two administrators (db/122): adding a rule,
+# seating someone on a committee or taking them off it, and letting someone decide
+# for a colleague are requests (core/four_eyes.submit) that another administrator
+# approves in the Inbox, unless the bank switched that control off. A chain is
+# still activated by a second administrator (activate_template). What changes no
+# approval by itself, and what only takes a right away, is done at once by one
+# person: a new, empty committee; a draft chain; ending cover. All of it is audited.
 # =============================================================================
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import Row, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core import doa, four_eyes
+from ..core import doa, four_eyes, offer_gate
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
@@ -135,7 +147,48 @@ def _row(r) -> dict:
     return dict(r._mapping)
 
 
+def _request_change(conn: Session, claims: dict, category: str, resource_type: str,
+                    resource_id: str | None, payload: dict[str, Any]) -> dict:
+    """Ask for a change to who approves credit (db/122). A second administrator approves it,
+    or it takes effect now if the bank switched that control off."""
+    _require_admin(claims)
+    _institution_id(claims)
+    try:
+        sent = four_eyes.submit(conn, category, resource_type, resource_id, payload)
+    except DBAPIError as exc:
+        conn.rollback()
+        msg = str(getattr(exc, "orig", exc))
+        if "APPROVAL_REFUSED: " in msg:
+            raise HTTPException(
+                status_code=409, detail=msg.split("APPROVAL_REFUSED: ", 1)[1].split("\n")[0],
+            ) from exc
+        raise
+    conn.commit()
+    return {"status": sent.status, "pending": not sent.executed, "action_id": sent.action_id}
+
+
+def _record(conn: Session, claims: dict, action: str, resource_type: str, resource_id: Any,
+            label: str | None = None) -> None:
+    """The audit entry of a step one person takes alone, saved with the step."""
+    conn.execute(text("""
+        INSERT INTO audit.event (actor_id, actor_type, actor_email, actor_role, institution_id,
+                                 action, resource_type, resource_id, resource_label, outcome)
+        VALUES (CAST(:uid AS uuid), 'member', :email, :role, CAST(:iid AS uuid),
+                :action, :rtype, CAST(:rid AS uuid), :label, 'success')
+    """), {"uid": claims["sub"], "email": claims.get("email"), "role": claims.get("user_role"),
+           "iid": _institution_id(claims), "action": action, "rtype": resource_type,
+           "rid": str(resource_id), "label": label})
+
+
 # ── Committees ────────────────────────────────────────────────────────────────
+
+class CommitteeSeat(BaseModel):
+    member_id: UUID
+    role: Literal["chair", "vice_chair", "member", "secretary", "observer"] = "member"
+    is_voting: bool = True
+    valid_from: date | None = None
+    valid_to: date | None = None
+
 
 @router.get("/committees")
 def list_committees(
@@ -175,53 +228,32 @@ def create_committee(
         "quorum_type": body["quorum_type"], "quorum_value": body.get("quorum_value"),
         "tie_break": body.get("tie_break"), "allow_abstain": body.get("allow_abstain"),
     }).fetchone()
+    committee = str(_row_or_500(row).id)
+    _record(conn, claims, "approval.committee_created", "approval_committee", committee, body["name"])
     conn.commit()
-    return {"id": str(_row_or_500(row).id)}
+    return {"id": committee}
 
 
 @router.post("/committees/{committee_id}/members")
 def add_committee_member(
-    committee_id: str,
-    body: dict = Body(...),
+    committee_id: UUID,
+    body: CommitteeSeat = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
-    _require_admin(claims)
-    row = conn.execute(text("""
-        INSERT INTO institution.committee_member
-          (committee_id, member_id, role, is_voting, valid_from, valid_to, created_by)
-        SELECT :cid, :member_id, COALESCE(:role, 'member'),
-               COALESCE(:is_voting, true),
-               COALESCE(:valid_from, current_date)::date, :valid_to, :uid
-        WHERE EXISTS (SELECT 1 FROM institution.approval_committee WHERE id = :cid)
-        RETURNING id
-    """), {
-        "cid": committee_id, "uid": claims["sub"],
-        "member_id": body["member_id"], "role": body.get("role"),
-        "is_voting": body.get("is_voting"),
-        "valid_from": body.get("valid_from"), "valid_to": body.get("valid_to"),
-    }).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Committee not found.")
-    conn.commit()
-    return {"id": str(row.id)}
+    return _request_change(conn, claims, "approval.member_add", "approval_committee", str(committee_id), {
+        "committee_id": str(committee_id), **body.model_dump(mode="json", exclude_none=True)})
 
 
 @router.delete("/committees/{committee_id}/members/{member_row_id}")
 def end_committee_membership(
-    committee_id: str,
-    member_row_id: str,
+    committee_id: UUID,
+    member_row_id: UUID,
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
-    _require_admin(claims)
-    conn.execute(text("""
-        UPDATE institution.committee_member
-        SET valid_to = current_date
-        WHERE id = :mid AND committee_id = :cid
-    """), {"mid": member_row_id, "cid": committee_id})
-    conn.commit()
-    return {"ok": True}
+    return _request_change(conn, claims, "approval.member_end", "approval_committee", str(committee_id),
+                           {"committee_id": str(committee_id), "seat_id": str(member_row_id)})
 
 
 # ── Delegations ────────────────────────────────────────────────────────────────
@@ -273,38 +305,28 @@ def create_delegation(
     if vt <= vf:
         raise HTTPException(status_code=422, detail="valid_to must be after valid_from.")
 
-    row = conn.execute(text("""
-        INSERT INTO institution.approval_delegation
-          (institution_id, from_member, to_member, scope, reason,
-           valid_from, valid_to, approved_by)
-        VALUES
-          (:iid, :from_member, :to_member, COALESCE(:scope, 'all'), :reason,
-           :valid_from, :valid_to, :uid)
-        RETURNING id
-    """), {
-        "iid": _institution_id(claims), "uid": claims["sub"],
-        "from_member": from_member, "to_member": to_member,
-        "scope": body.get("scope"), "reason": reason,
-        "valid_from": valid_from, "valid_to": valid_to,
-    }).fetchone()
-    conn.commit()
-    return {"id": str(_row_or_500(row).id)}
+    return _request_change(conn, claims, "approval.cover_add", "approval_delegation", None, {
+        "from_member": str(from_member), "to_member": str(to_member),
+        "scope": body.get("scope") or "all", "reason": reason,
+        "valid_from": vf.isoformat(), "valid_to": vt.isoformat(),
+    })
 
 
 @router.delete("/delegations/{delegation_id}")
-def revoke_delegation(
-    delegation_id: str,
-    conn: Session = Depends(tenant_conn),
-    claims: dict = Depends(get_claims),
-) -> dict:
-    """Ends a delegation immediately by pulling valid_to back to now."""
+def revoke_delegation(delegation_id: UUID, claims: dict = Depends(get_claims)) -> dict:
+    """Ends a delegation immediately by pulling valid_to back to now. It only takes a right
+    away, so one administrator is enough. The service writes it: a bank session no longer may."""
     _require_admin(claims)
-    conn.execute(text("""
-        UPDATE institution.approval_delegation
-        SET valid_to = LEAST(valid_to, now())
-        WHERE id = :did
-    """), {"did": delegation_id})
-    conn.commit()
+    with service_session() as svc:
+        ended = svc.execute(text("""
+            UPDATE institution.approval_delegation
+            SET valid_to = GREATEST(now(), valid_from + interval '1 microsecond')
+            WHERE id = CAST(:did AS uuid) AND institution_id = CAST(:iid AS uuid) AND valid_to > now()
+            RETURNING id
+        """), {"did": str(delegation_id), "iid": _institution_id(claims)}).fetchone()
+        if ended is not None:
+            _record(svc, claims, "approval.cover_ended", "approval_delegation", delegation_id)
+        svc.commit()
     return {"ok": True}
 
 
@@ -366,6 +388,7 @@ def create_template(
             "sla_hours": s.get("sla_hours"), "on_sla_breach": s.get("on_sla_breach"),
             "escalate_to_template_id": s.get("escalate_to_template_id"),
         })
+    _record(conn, claims, "approval.template_created", "approval_template", tpl.id, body["name"])
     conn.commit()
     return {"id": str(tpl.id), "status": "draft"}
 
@@ -390,6 +413,7 @@ def activate_template(
             UPDATE institution.approval_template
             SET status = 'pending_activation' WHERE id = :tid
         """), {"tid": template_id})
+        _record(conn, claims, "approval.template_submitted", "approval_template", template_id)
         conn.commit()
         return {"status": "pending_activation"}
     if tpl.status == "pending_activation":
@@ -408,12 +432,40 @@ def activate_template(
             UPDATE institution.approval_template
             SET status = 'active', approved_by = :uid WHERE id = :tid
         """), {"tid": template_id, "uid": claims["sub"]})
+        _record(conn, claims, "approval.template_activated", "approval_template", template_id)
         conn.commit()
         return {"status": "active"}
     raise HTTPException(status_code=409, detail=f"Template is {tpl.status}.")
 
 
 # ── DoA rules + simulator ─────────────────────────────────────────────────────
+
+class RuleConditions(BaseModel):
+    """What core/doa.py understands. A condition it does not know would be ignored, and the rule
+    would then cover everything, so one is refused here."""
+    model_config = ConfigDict(extra="forbid")
+
+    amount_min: int | float | None = Field(default=None, ge=0)
+    amount_max: int | float | None = Field(default=None, ge=0)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    risk_tiers: list[Literal["A", "B", "C", "D"]] | None = None
+    product_types: list[str] | None = None
+    secured: bool | None = None
+    tenor_months_max: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _in_order(self) -> RuleConditions:
+        if self.amount_min is not None and self.amount_max is not None and self.amount_min > self.amount_max:
+            raise ValueError("The lowest amount is above the highest.")
+        return self
+
+
+class RuleInput(BaseModel):
+    entity_type: str
+    priority: int = Field(ge=1, le=9999, description="Lowest number first. 9999: the catch-all.")
+    conditions: RuleConditions = Field(default_factory=RuleConditions)
+    template_id: UUID
+
 
 def _load_rules(conn: Session, entity_type: str) -> list[doa.DoaRule]:
     rows = conn.execute(text("""
@@ -433,15 +485,16 @@ def _load_rules(conn: Session, entity_type: str) -> list[doa.DoaRule]:
 
 
 def _params_from(body: dict) -> doa.EntityParams:
-    from decimal import Decimal
     amount = body.get("amount")
-    return doa.EntityParams(
-        entity_type=body["entity_type"],
-        amount=Decimal(str(amount)) if amount is not None else None,
-        currency=body.get("currency"), risk_tier=body.get("risk_tier"),
-        product_type=body.get("product_type"), secured=body.get("secured"),
-        tenor_months=body.get("tenor_months"),
-    )
+    figures: dict[str, Any] = {
+        "amount": Decimal(str(amount)) if amount is not None else None,
+        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"),
+        "product_type": body.get("product_type"), "secured": body.get("secured"),
+        "tenor_months": body.get("tenor_months"),
+    }
+    if body["entity_type"] == "facility":      # read exactly as a real deal is
+        return doa.facility(**figures)
+    return doa.EntityParams(entity_type=body["entity_type"], **figures)
 
 
 @router.get("/doa-rules")
@@ -463,28 +516,12 @@ def list_doa_rules(
 
 @router.post("/doa-rules")
 def create_doa_rule(
-    body: dict = Body(...),
+    body: RuleInput = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
-    _require_admin(claims)
-    priority = int(body["priority"])
-    if not (1 <= priority <= 9999):
-        raise HTTPException(status_code=422, detail="Priority must be 1..9999.")
-    row = conn.execute(text("""
-        INSERT INTO institution.doa_rule
-          (institution_id, entity_type, priority, conditions, template_id, created_by)
-        VALUES (:iid, :entity_type, :priority, CAST(:conditions AS jsonb),
-                :template_id, :uid)
-        RETURNING id
-    """), {
-        "iid": _institution_id(claims), "uid": claims["sub"],
-        "entity_type": body["entity_type"], "priority": priority,
-        "conditions": json.dumps(body.get("conditions") or {}),
-        "template_id": body["template_id"],
-    }).fetchone()
-    conn.commit()
-    return {"id": str(_row_or_500(row).id)}
+    return _request_change(conn, claims, "approval.rule_add", "doa_rule", None,
+                           body.model_dump(mode="json", exclude_none=True))
 
 
 @router.post("/doa-rules/simulate")
@@ -525,7 +562,14 @@ def route_entity(
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
+    """For things that have no page of their own yet. The caller gives the figures, so a deal is
+    refused: its own figures decide who approves it (pipeline.py), and its approval opens the
+    offer letter (offer_gate.py)."""
     _require_module(claims)
+    if body["entity_type"] == "facility" or offer_gate.is_deal(
+            conn, _institution_id(claims), body["entity_id"]):
+        raise HTTPException(status_code=422,
+                            detail="Send a deal for credit approval from the deal itself.")
     params = body.get("params") or {"entity_type": body["entity_type"]}
     params["entity_type"] = body["entity_type"]
     try:

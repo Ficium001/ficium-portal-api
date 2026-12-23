@@ -50,7 +50,7 @@ from ..core.storage import storage_download as _storage_download
 from ..core.storage import storage_signed_url as _storage_signed_url
 from ..core.storage import storage_upload as _storage_upload
 from ..deps import current_claims as get_claims
-from ..deps import service_conn, tenant_conn
+from ..deps import refuse_viewer, service_conn, tenant_conn
 
 
 def _row_or_500(row: Row[Any] | None, context: str) -> Row[Any]:
@@ -168,6 +168,7 @@ def create_envelope(
     Approval gate enforced in institution.esign_create_envelope().
     """
     _require_module(claims)
+    refuse_viewer(claims)
     iid = claims["institution_id"]
 
     # The server, not the client's label, decides whether approval is needed:

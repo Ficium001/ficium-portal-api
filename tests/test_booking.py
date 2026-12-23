@@ -275,7 +275,8 @@ def _portal(modules: list[str], fn_result: Any = None):
     session = FakeSession(fn_result=fn_result, modules=modules)
 
     async def claims() -> dict[str, Any]:
-        return {"sub": USER, "institution_id": INST, "user_role": "maker", "email": "a@b.mu"}
+        return {"sub": USER, "institution_id": INST, "user_role": "maker", "email": "a@b.mu",
+                "module_permissions": modules}
 
     def conn(claims: Any = None):
         yield session

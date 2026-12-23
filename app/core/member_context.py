@@ -10,6 +10,7 @@ at each request (ficium-identity docs/CUTOVER.md, section 4):
                     check accepts, so access then comes from module permissions only.
                     A Keycloak token can never yield super_admin or staff roles.
          module_permissions: the member's custom group, else their system group.
+         member_role: maker | checker | viewer | api_operator. A viewer reads, never writes.
 
 Result: one claims shape for every endpoint. And a member removed or moved to another
 group loses access on their next request, not when their token expires.
@@ -28,6 +29,7 @@ _SQL = text("""
            m.institution_id::text AS institution_id,
            (m.is_primary_admin OR COALESCE(sg.slug, '') = 'institution_admin') AS is_admin,
            COALESCE(cg.module_permissions, sg.module_permissions, '{}'::text[]) AS modules,
+           COALESCE(m.member_role, 'maker') AS member_role,
            i.keycloak_realm
       FROM institution.member m
       JOIN institution.institution i ON i.id = m.institution_id
@@ -56,12 +58,14 @@ def member_claims(claims: dict[str, Any]) -> dict[str, Any]:
     if claims.get("idp") == "keycloak" and claims.get("realm") != m["keycloak_realm"]:
         raise NotAMember("This login is not from your bank's sign-in.")
     out = {k: v for k, v in claims.items()
-           if k not in ("institution_id", "member_id", "user_role", "module_permissions")}
+           if k not in ("institution_id", "member_id", "user_role", "module_permissions",
+                        "member_role")}
     out.update({
         "institution_id":     m["institution_id"],
         "member_id":          m["member_id"],
         "user_role":          "institution_admin" if m["is_admin"] else "member",
         "module_permissions": list(m["modules"] or []),
+        "member_role":        m["member_role"],
         "role":               "authenticated",   # Postgres role for RLS
     })
     return out

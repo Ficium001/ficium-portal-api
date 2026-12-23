@@ -108,6 +108,7 @@ def test_a_won_home_loan_runs_to_payout(d: Flow, credit: str) -> None:
                     (w.checker, ["inst:pipeline", "inst:bid_approval"])):
         w.q('UPDATE institution."group" g SET module_permissions = %s FROM institution.member m '
             "WHERE m.id = %s AND g.id = m.custom_group_id", mods, m)
+        d.modules[m] = mods
     pid = _win(d)
 
     def deal() -> dict[str, Any]:

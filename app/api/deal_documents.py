@@ -1,7 +1,7 @@
 # =============================================================================
 # ficium-portal-api — Document checklist (db/027)
 #
-# Deal side (inst:pipeline):
+# Deal side (inst:pipeline; a view-only member can read, not act):
 #   GET  /pipelines/{id}/documents                       checklist for the deal
 #   POST /pipelines/{id}/documents/{doc}/upload-url      signed upload URL
 #   POST /pipelines/{id}/documents/{doc}/receive         register the uploaded file
@@ -9,6 +9,8 @@
 #   POST /pipelines/{id}/documents/{doc}/reject          send back, with a note
 #   POST /pipelines/{id}/documents/{doc}/waive           not needed, with a reason
 #   GET  /pipelines/{id}/documents/{doc}/file            signed download URL
+# The conditions of the deal's credit decision are on this list too (is_condition,
+# db/122): required on the payout stage, and waived only with inst:approvals.
 #
 # Configuration (inst:settings):
 #   GET|POST       /pipelines/templates/{tid}/documents
@@ -32,9 +34,12 @@ from sqlalchemy.orm import Session
 from ..core.aio import run_async
 from ..core.db import service_session
 from ..core.storage import storage_signed_upload_url, storage_signed_url
-from ..deps import current_claims, require_module
+from ..deps import current_claims, may, require_module, require_permission
+from .pipeline import queue_stage_changed
 
 router = APIRouter(tags=["documents-checklist"], dependencies=[Depends(require_module("pipeline"))])
+_READS = [Depends(require_permission("inst:pipeline"))]
+_WRITES = [Depends(require_permission("inst:pipeline", write=True))]
 
 MAX_BYTES = 20 * 1024 * 1024
 DOCUMENT_TYPES = frozenset({
@@ -99,7 +104,10 @@ def _deal(conn: Session, iid: str, pid: str) -> None:
 
 def _doc(conn: Session, iid: str, pid: str, doc_id: str) -> dict[str, Any]:
     row = conn.execute(text("""
-        SELECT id, status, storage_path, file_name FROM marketplace.deal_document
+        SELECT id, status, storage_path, file_name,
+               EXISTS (SELECT 1 FROM institution.doc_requirement r
+                        WHERE r.id = requirement_id AND r.credit_decision_id IS NOT NULL) AS is_condition
+          FROM marketplace.deal_document
          WHERE id = CAST(:d AS uuid) AND pipeline_id = CAST(:pid AS uuid)
            AND institution_id = CAST(:iid AS uuid)
     """), {"d": doc_id, "pid": pid, "iid": iid}).mappings().first()
@@ -133,7 +141,7 @@ def _is_own_file(path: str, iid: str, pid: str, doc_id: str) -> bool:
 
 
 # ── Deal checklist ────────────────────────────────────────────────────────────
-@router.get("/pipelines/{pipeline_id}/documents")
+@router.get("/pipelines/{pipeline_id}/documents", dependencies=_READS)
 def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)) -> list[dict]:
     iid, _ = _ctx(claims)
     with service_session() as conn:
@@ -152,6 +160,7 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
                      AS reviewed_by_name,
                    r.id AS requirement_id, r.name, r.description, r.provided_by, r.mandatory,
                    r.position, r.stage_def_id, r.document_type, r.max_age_days,
+                   r.credit_decision_id IS NOT NULL AS is_condition,
                    sd.label AS stage_label, sd.position AS stage_position,
                    psi.status AS stage_status
               FROM marketplace.deal_document dd
@@ -166,7 +175,7 @@ def list_deal_documents(pipeline_id: str, claims: dict = Depends(current_claims)
     return [dict(r) for r in rows]
 
 
-@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/upload-url")
+@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/upload-url", dependencies=_WRITES)
 def deal_document_upload_url(
     pipeline_id: str, doc_id: str, body: dict = Body(...), claims: dict = Depends(current_claims),
 ) -> dict:
@@ -188,7 +197,11 @@ def deal_document_upload_url(
 def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -> dict:
     iid, uid = _ctx(claims)
     with service_session() as conn:
-        _doc(conn, iid, pipeline_id, doc_id)
+        doc = _doc(conn, iid, pipeline_id, doc_id)
+        if action == "waive" and doc.get("is_condition") and not may(claims, "inst:approvals"):
+            raise HTTPException(status_code=403, detail=(
+                "This is a condition of the credit approval. Only someone with access to "
+                "Credit decisions can waive it."))
         if action == "receive":
             path = str(body.get("storage_path") or "")
             if not _is_own_file(path, iid, pipeline_id, doc_id):
@@ -221,35 +234,40 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
                "iid": iid, "action": f"deal_document.{action}", "d": doc_id,
                "meta": json.dumps({"pipeline_id": pipeline_id, "note": body.get("note"),
                                    "file_name": body.get("file_name")})})
+        if result.get("deal_completed"):     # it was the last open condition (db/122)
+            stage_id = conn.execute(text("""
+                SELECT current_stage_id::text FROM marketplace.loan_pipeline WHERE id = CAST(:p AS uuid)
+            """), {"p": pipeline_id}).scalar_one()
+            queue_stage_changed(conn, iid, pipeline_id, stage_id, "completed", pipeline_completed=True)
         conn.commit()
     return dict(result)
 
 
-@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/receive")
+@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/receive", dependencies=_WRITES)
 def receive_document(pipeline_id: str, doc_id: str, body: dict = Body(...),
                      claims: dict = Depends(current_claims)) -> dict:
     return _act(pipeline_id, doc_id, claims, "receive", body)
 
 
-@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/verify")
+@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/verify", dependencies=_WRITES)
 def verify_document(pipeline_id: str, doc_id: str, body: dict = Body(default={}),
                     claims: dict = Depends(current_claims)) -> dict:
     return _act(pipeline_id, doc_id, claims, "verify", body)
 
 
-@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/reject")
+@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/reject", dependencies=_WRITES)
 def reject_document(pipeline_id: str, doc_id: str, body: dict = Body(...),
                     claims: dict = Depends(current_claims)) -> dict:
     return _act(pipeline_id, doc_id, claims, "reject", body)
 
 
-@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/waive")
+@router.post("/pipelines/{pipeline_id}/documents/{doc_id}/waive", dependencies=_WRITES)
 def waive_document(pipeline_id: str, doc_id: str, body: dict = Body(...),
                    claims: dict = Depends(current_claims)) -> dict:
     return _act(pipeline_id, doc_id, claims, "waive", body)
 
 
-@router.get("/pipelines/{pipeline_id}/documents/{doc_id}/file")
+@router.get("/pipelines/{pipeline_id}/documents/{doc_id}/file", dependencies=_READS)
 def document_file(pipeline_id: str, doc_id: str,
                         claims: dict = Depends(current_claims)) -> dict:
     iid, _ = _ctx(claims)
@@ -328,6 +346,7 @@ def list_requirements(template_id: str, claims: dict = Depends(current_claims)) 
         rows = conn.execute(text(f"""
             SELECT {_REQ_COLS} FROM institution.doc_requirement
              WHERE template_id = CAST(:t AS uuid) AND institution_id = CAST(:iid AS uuid) AND is_active
+               AND credit_decision_id IS NULL   -- a deal's own conditions are not the workflow's
              ORDER BY position, name
         """), {"t": template_id, "iid": iid}).mappings().all()
     return [dict(r) for r in rows]
@@ -375,7 +394,7 @@ def update_requirement(template_id: str, req_id: str, body: dict = Body(...),
         row = conn.execute(text(f"""
             UPDATE institution.doc_requirement SET {sets}, updated_at = now()
              WHERE id = CAST(:rid AS uuid) AND template_id = CAST(:t AS uuid)
-               AND institution_id = CAST(:iid AS uuid)
+               AND institution_id = CAST(:iid AS uuid) AND credit_decision_id IS NULL
             RETURNING {_REQ_COLS}
         """), {"rid": req_id, "t": template_id, "iid": iid, **v}).mappings().first()
         if not row:
@@ -393,7 +412,7 @@ def remove_requirement(template_id: str, req_id: str, claims: dict = Depends(cur
         res = conn.execute(text("""
             UPDATE institution.doc_requirement SET is_active = false, updated_at = now()
              WHERE id = CAST(:rid AS uuid) AND template_id = CAST(:t AS uuid)
-               AND institution_id = CAST(:iid AS uuid)
+               AND institution_id = CAST(:iid AS uuid) AND credit_decision_id IS NULL
         """), {"rid": req_id, "t": template_id, "iid": iid})
         if getattr(res, "rowcount", 1) == 0:
             raise HTTPException(status_code=404, detail="Document requirement not found.")

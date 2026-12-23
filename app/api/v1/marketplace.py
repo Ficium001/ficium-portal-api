@@ -42,7 +42,7 @@ from ...core.live import require_live_api
 from ...core.ratelimit import limiter
 from ...deps import api_key_claims, require_scope
 from ..bids import FeeStructure, ImproveBody
-from ..pipeline import documents_gate, queue_stage_changed
+from ..pipeline import complete_deal, documents_gate, queue_stage_changed
 
 router = APIRouter(prefix="/v1", tags=["Bank API"])
 
@@ -384,14 +384,7 @@ def advance_pipeline_stage(
 
         # If no next stage, complete the pipeline
         if next_stage is None:
-            conn.execute(
-                text("""
-                    UPDATE marketplace.loan_pipeline
-                    SET status = 'completed', completed_at = now(), updated_at = now()
-                    WHERE id = CAST(:lid AS uuid)
-                """),
-                {"lid": deal},
-            )
+            complete_deal(conn, deal)
             pipeline_done = True
         else:
             conn.execute(

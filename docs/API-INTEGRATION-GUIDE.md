@@ -199,7 +199,8 @@ stage with required documents cannot be completed until they are verified there.
 ```
 
 `outcome` is `approved`, `approved_with_conditions` (send `conditions`), `referred_back` or
-`declined` (send `reason`).
+`declined` (send `reason`). Each condition becomes a required document on the payout stage, so
+that stage answers `409`, naming what is open, until your staff verify or waive it in the portal.
 
 ```json
 {"core_reference": "LN-000817", "booked_on": "2027-01-20", "disbursed_amount": 250000}

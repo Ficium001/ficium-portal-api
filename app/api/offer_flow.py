@@ -23,7 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..core import offer_gate
-from ..deps import current_claims, require_module, tenant_conn
+from ..deps import current_claims, refuse_viewer, require_module, tenant_conn
 from . import esign
 from .doc_templates.router import generate_document
 from .doc_templates.schemas import GenerateRequest
@@ -121,6 +121,7 @@ def send_offer(
 ) -> dict:
     """body: { template_id, countersigner_member_id, expires_hours? }"""
     esign._require_module(claims)
+    refuse_viewer(claims)
     iid, pid = _iid(claims), str(pipeline_id)
 
     state = _readiness(conn, iid, pid)
