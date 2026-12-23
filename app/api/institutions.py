@@ -7,7 +7,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 
-from ..deps import current_claims
+from ..deps import _institution_modules, current_claims
 
 router = APIRouter(prefix="/institutions", tags=["institutions"])
 
@@ -56,7 +56,6 @@ async def get_my_institution(
                       WHERE r.code = institution.regulator) AS regulator_name,
                     website,
                     deployment_model,
-                    institution.licensed_modules(id) AS modules,
                     onboarding_stage,
                     compliance_status,
                     compliance_notes,
@@ -106,7 +105,8 @@ async def get_my_institution(
         "regulator_name":        r["regulator_name"],
         "website":               r["website"],
         "deployment_model":      r["deployment_model"],
-        "modules":               r["modules"] if isinstance(r["modules"], list) else [],
+        # Read as the service: a bank session may not call institution.licensed_modules (db/115).
+        "modules":               _institution_modules(str(institution_id)),
         "onboarding_stage":      r["onboarding_stage"],
         "compliance_status":     r["compliance_status"],
         "compliance_notes":      r["compliance_notes"],
