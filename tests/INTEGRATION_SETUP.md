@@ -22,6 +22,7 @@ psql "$PORTAL_DB_DSN" -v ON_ERROR_STOP=1 -f db/reference/reference.sql
 
 (cd ../ficium && python scripts/app_schema_baseline.py build "$APP_DB_DSN" \
   --upto "$(ls supabase/migrations | grep -E '^20[0-9]{12}_' | sort | tail -1 | sed 's/.sql$//')")
+psql "$APP_DB_DSN" -v ON_ERROR_STOP=1 -f tests/sql/supabase_auth_functions.sql
 
 make test-integration
 docker rm -f portal-db app-db

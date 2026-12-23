@@ -715,6 +715,8 @@ class TestAppConsumerIsolation:
             me, other = ids[0], (ids[1] if len(ids) > 1 else str(uuid.uuid4()))
             become_authenticated(cur, sub=me, user_role="client",
                                  app_metadata={"role": "client"})
+            # Signed in for real: with nobody signed in, the refusal below would prove nothing.
+            assert str(scalar(cur, "SELECT auth.uid()")) == me
             with pytest.raises(psycopg2.Error):
                 cur.execute("""
                     INSERT INTO public.requests (id, client_id, product_type, amount, status)

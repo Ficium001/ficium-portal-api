@@ -82,6 +82,7 @@ jobs:
         run: |
           latest=$(python -c "import sys; sys.path.insert(0, 'scripts'); import app_schema_baseline as b; print(b.ledger_files()[-1])")
           python scripts/app_schema_baseline.py build "$APP_DB_DSN" --upto "$latest"
+          psql "$APP_DB_DSN" -q -v ON_ERROR_STOP=1 -f ../tests/sql/supabase_auth_functions.sql
 
       - name: Security and flow rules
         run: python scripts/require_ran.py tests/test_integration.py -v --tb=short
