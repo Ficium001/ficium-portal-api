@@ -83,7 +83,7 @@ class Fake:
     def execute(self, stmt: Any, params: Any = None) -> _R:
         q = str(stmt)
         self.sql.append(q)
-        if "FROM institution.institution" in q:
+        if "institution.licensed_modules" in q:
             return _R({"modules": ["pipeline"]})
         if ("FROM marketplace.deal_document" in q and "deal_document_act" not in q
                 and "SELECT id, status" in q):

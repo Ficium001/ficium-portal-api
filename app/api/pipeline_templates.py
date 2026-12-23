@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.db import service_session
@@ -458,9 +459,15 @@ async def delete_stage(
         if not row:
             raise HTTPException(status_code=404, detail="Stage not found.")
 
-        sconn.execute(text(
-            "DELETE FROM institution.pipeline_stage_def WHERE id = :sid"
-        ), {"sid": stage_id})
+        try:
+            sconn.execute(text(
+                "DELETE FROM institution.pipeline_stage_def WHERE id = :sid"
+            ), {"sid": stage_id})
+        except IntegrityError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409,
+                detail="Deals already use this stage, so it can't be deleted. Rename it, or "
+                       "switch this workflow off and create a new one.") from exc
 
         # Renumber remaining stages to stay contiguous
         sconn.execute(text("""

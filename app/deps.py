@@ -169,7 +169,7 @@ def _institution_modules(institution_id: str) -> list[str]:
         return hit[1]
     with service_session() as conn:
         row = conn.execute(
-            text("SELECT modules FROM institution.institution WHERE id = :iid"),
+            text("SELECT institution.licensed_modules(CAST(:iid AS uuid)) AS modules"),
             {"iid": institution_id},
         ).fetchone()
     modules = list(row.modules) if row and row.modules else []

@@ -71,7 +71,7 @@ class Session:
         q = str(stmt)
         self.sql.append(q)
         self.params.append(params)
-        if "FROM institution.institution" in q:          # require_module('pipeline')
+        if "institution.licensed_modules" in q:          # require_module('pipeline')
             return _Res([_Row(modules=["pipeline"])])
         if "SELECT lp.id, lp.status" in q:
             return _Res([_Row(id=DEAL, status="active", current_stage_id="s1")])

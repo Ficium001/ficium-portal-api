@@ -99,10 +99,12 @@ def f(monkeypatch: pytest.MonkeyPatch) -> Iterator[Flow]:
 
         @contextlib.contextmanager
         def service() -> Iterator[Session]:
-            back = conn.execute(text("SELECT current_user")).scalar()
+            back, who = conn.execute(text(
+                "SELECT current_user, coalesce(current_setting('request.jwt.claims', true), '{}')")).one()
             with flow.role("portal_service", None) as s:
                 yield s
                 s.commit()
+            conn.execute(text("SELECT set_config('request.jwt.claims', :c, false)"), {"c": who})
             conn.execute(text(f"SET ROLE {back}"))
 
         for m in (bids, approvals):

@@ -84,7 +84,7 @@ class FakeSession:
             return _Result(scalar=self.fn_result)
         if "booking_fee_inputs" in q:
             return _Result(scalar=self.fee_inputs)
-        if "FROM institution.institution" in q:  # require_module("pipeline") licence check
+        if "institution.licensed_modules" in q:  # require_module("pipeline") licence check
             return _Result(first=_Row(modules=["pipeline"]))
         if "modules" in q:  # member's group permissions
             return _Result(first=_Row(modules=self.modules or []))
