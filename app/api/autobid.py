@@ -288,6 +288,7 @@ def _get_rule(conn: Session, iid: str, rule_id: str, *, lock: bool = False) -> d
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
             text("""
         SELECT id, institution_id, name, description, status, priority, current_version_id,
+               live_version_id, paused,
                created_by, created_at, updated_at
           FROM autobid.rule
          WHERE id = CAST(:rid AS uuid) AND institution_id = CAST(:iid AS uuid)
@@ -323,16 +324,6 @@ def _current_version(conn: Session, version_id: Any) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def _approved_version(conn: Session, rule_id: str, version_no: int) -> dict[str, Any] | None:
-    """The last version somebody approved before this one: what a change is compared with."""
-    before = conn.execute(text("""
-        SELECT id FROM autobid.rule_version
-         WHERE rule_id = CAST(:rid AS uuid) AND approved_at IS NOT NULL AND version_no < :no
-         ORDER BY version_no DESC LIMIT 1
-    """), {"rid": rule_id, "no": version_no}).scalar()
-    return _current_version(conn, before) if before else None
-
-
 def _to_decide(conn: Session, m: Member, rule_id: str, seen: uuid.UUID) -> dict[str, Any]:
     """The version waiting for a decision, which must be the one this person read: a colleague can
     make and submit another while it is open on their screen. The rule stays locked until the
@@ -356,6 +347,16 @@ def _set_status(conn: Session, rule_id: str, status: str) -> None:
         ),
         {"s": status, "rid": rule_id},
     )
+
+
+def _set_paused(conn: Session, rule_id: str, paused: bool) -> None:
+    """`status` says so only when it is about the version that bids, not one in the making."""
+    conn.execute(text("""
+        UPDATE autobid.rule SET paused = :p, updated_at = now(),
+               status = CASE WHEN status IN ('active', 'paused')
+                             THEN CASE WHEN :p THEN 'paused' ELSE 'active' END ELSE status END
+         WHERE id = CAST(:r AS uuid)
+    """), {"p": paused, "r": rule_id})
 
 
 @router.post("/rules", status_code=201)
@@ -432,11 +433,11 @@ def new_version(
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    """Next immutable version; the rule drops to draft until the new version is approved."""
+    """Next immutable version, in draft. The approved one keeps bidding until this one is approved."""
     m = _member(conn, claims)
     _validate_payload(body.predicate, body.action, body.guardrails)
     _check_product_limits(m.institution_id, body.predicate, body.action)
-    rule = _get_rule(conn, m.institution_id, rule_id)
+    rule = _get_rule(conn, m.institution_id, rule_id, lock=True)
     if rule["status"] == "retired":
         raise HTTPException(status_code=409, detail="Rule is retired.")
     version = (
@@ -521,7 +522,13 @@ def approve_rule(
     """),
         {"mid": m.id, "vid": str(v["id"])},
     )
-    _set_status(conn, rule_id, "active")
+    # From here on this version bids. A rule somebody paused stays paused: starting it again is a
+    # decision of its own.
+    status = conn.execute(text("""
+        UPDATE autobid.rule SET live_version_id = CAST(:v AS uuid), updated_at = now(),
+               status = CASE WHEN paused THEN 'paused' ELSE 'active' END
+         WHERE id = CAST(:r AS uuid) RETURNING status
+    """), {"v": str(v["id"]), "r": rule_id}).scalar_one()
     conn.commit()
     _audit(
         m,
@@ -534,7 +541,7 @@ def approve_rule(
         four_eyes.record_single_control(m.institution_id, "autobid.rule_approve", "autobid_rule",
                                         rule_id, m.claims.get("sub"), m.claims.get("user_role"),
                                         {"version_no": v["version_no"]})
-    return {"rule_id": rule_id, "status": "active"}
+    return {"rule_id": rule_id, "status": status}
 
 
 @router.post("/rules/{rule_id}/reject")
@@ -568,12 +575,13 @@ def pause_rule(
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    """KILL SWITCH: one person, instant. Stopping risk never waits for a second pair of eyes."""
+    """KILL SWITCH: one person, instant, also while a new version is being written or approved.
+    Stopping risk never waits for a second pair of eyes."""
     m = _member(conn, claims)
-    rule = _get_rule(conn, m.institution_id, rule_id)
-    if rule["status"] != "active":
-        raise HTTPException(status_code=409, detail=f"Rule is {rule['status']}, not active.")
-    _set_status(conn, rule_id, "paused")
+    rule = _get_rule(conn, m.institution_id, rule_id, lock=True)
+    if rule["paused"] or rule["live_version_id"] is None or rule["status"] == "retired":
+        raise HTTPException(status_code=409, detail="This rule is not bidding.")
+    _set_paused(conn, rule_id, True)
     conn.commit()
     _audit(m, "autobid.rule_paused", "autobid_rule", rule_id, {})
     return {"rule_id": rule_id, "status": "paused"}
@@ -585,15 +593,41 @@ def resume_rule(
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    """Resume a paused rule: same version, already approved by two people."""
+    """Resume a paused rule: the version that bids was approved by two people."""
     m = _member(conn, claims)
-    rule = _get_rule(conn, m.institution_id, rule_id)
-    if rule["status"] != "paused":
-        raise HTTPException(status_code=409, detail=f"Rule is {rule['status']}, not paused.")
-    _set_status(conn, rule_id, "active")
+    rule = _get_rule(conn, m.institution_id, rule_id, lock=True)
+    if not rule["paused"] or rule["status"] == "retired":
+        raise HTTPException(status_code=409, detail="This rule is not paused.")
+    _set_paused(conn, rule_id, False)
     conn.commit()
     _audit(m, "autobid.rule_resumed", "autobid_rule", rule_id, {})
     return {"rule_id": rule_id, "status": "active"}
+
+
+@router.post("/rules/{rule_id}/discard")
+def discard_version(
+    rule_id: str,
+    conn: Session = Depends(tenant_conn),
+    claims: dict[str, Any] = Depends(current_claims),
+) -> dict[str, Any]:
+    """Drop the version being written, waiting or rejected, and keep the approved one. What bids
+    does not change, so it takes one person."""
+    m = _member(conn, claims)
+    rule = _get_rule(conn, m.institution_id, rule_id, lock=True)
+    if rule["live_version_id"] is None:
+        raise HTTPException(status_code=409, detail="No version of this rule was approved yet. Retire it instead.")
+    if rule["status"] not in ("draft", "pending_approval", "rejected"):
+        raise HTTPException(status_code=409, detail="There is no new version to discard.")
+    dropped = _current_version(conn, rule["current_version_id"])
+    status = conn.execute(text("""
+        UPDATE autobid.rule SET current_version_id = live_version_id, updated_at = now(),
+               status = CASE WHEN paused THEN 'paused' ELSE 'active' END
+         WHERE id = CAST(:r AS uuid) RETURNING status
+    """), {"r": rule_id}).scalar_one()
+    conn.commit()
+    _audit(m, "autobid.rule_version_discarded", "autobid_rule", rule_id,
+           {"version_no": dropped["version_no"] if dropped else None})
+    return {"rule_id": rule_id, "status": status}
 
 
 @router.post("/rules/{rule_id}/retire")
@@ -750,10 +784,13 @@ def list_rules(
             text("""
         SELECT r.id, r.name, r.description, r.status, r.priority, r.created_at, r.updated_at,
                v.version_no AS current_version_no, v.submitted_by, v.approved_at,
+               r.paused, l.version_no AS live_version_no,
+               (r.live_version_id IS NOT NULL AND NOT r.paused AND r.status <> 'retired') AS bidding,
                ms.full_name AS submitted_by_name, ma.full_name AS approved_by_name,
                v.action, v.guardrails, v.predicate
           FROM autobid.rule r
           LEFT JOIN autobid.rule_version v ON v.id = r.current_version_id
+          LEFT JOIN autobid.rule_version l ON l.id = r.live_version_id
           LEFT JOIN institution.member ms ON ms.id = v.submitted_by
           LEFT JOIN institution.member ma ON ma.id = v.approved_by
          WHERE r.institution_id = CAST(:iid AS uuid)
@@ -796,8 +833,9 @@ def get_rule(
     return {
         "rule": rule,
         "current_version": version,
-        # What it replaces, so the approver reads only what differs. None for a new rule.
-        "approved_version": _approved_version(conn, rule_id, version["version_no"]) if version else None,
+        # The version that bids, when it is another one: what a change replaces. None for a new rule.
+        "approved_version": (_current_version(conn, rule["live_version_id"])
+                             if rule["live_version_id"] not in (None, rule["current_version_id"]) else None),
         "mine": mine,
         "can_approve": m.may_approve and not mine,
     }
@@ -946,7 +984,8 @@ def get_config(
     )
     active_rules = conn.execute(
         text(
-            "SELECT count(*) FROM autobid.rule WHERE institution_id = CAST(:iid AS uuid) AND status = 'active'"
+            "SELECT count(*) FROM autobid.rule WHERE institution_id = CAST(:iid AS uuid) "
+            "AND live_version_id IS NOT NULL AND NOT paused AND status <> 'retired'"
         ),
         {"iid": m.institution_id},
     ).scalar()

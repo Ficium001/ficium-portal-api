@@ -96,7 +96,7 @@ def run(f: Flow, monkeypatch: pytest.MonkeyPatch) -> Any:
                       "VALUES (%s, %s, 1, %s, %s, %s, %s, %s, now()) RETURNING id", rule, w.bank,
                       json.dumps({"field": "amount", "op": "gte", "value": 1}), json.dumps(action),
                       json.dumps({"max_bids_per_day": 10, "max_amount_per_day": 1e9}), w.maker, w.checker)
-        w.q("UPDATE autobid.rule SET current_version_id = %s WHERE id = %s", version, rule)
+        w.q("UPDATE autobid.rule SET current_version_id = %s, live_version_id = %s WHERE id = %s", version, version, rule)
         with eng.service_session() as s:
             req = eng.load_request(s, w.request)
         assert req

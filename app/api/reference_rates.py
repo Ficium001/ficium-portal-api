@@ -56,10 +56,10 @@ def list_reference_rates(claims: dict = Depends(current_claims)) -> list[dict]:
         rows = conn.execute(text("""
             SELECT r.code, r.label, r.rate_pct, r.is_active, r.effective_from, r.updated_at,
                    (SELECT count(*) FROM autobid.rule ar
-                      JOIN autobid.rule_version v ON v.id = ar.current_version_id
-                     WHERE ar.institution_id = r.institution_id
-                       AND ar.status IN ('active', 'paused', 'pending_approval', 'draft')
-                       AND v.action -> 'reference' ->> 'code' = r.code) AS rules_using
+                     WHERE ar.institution_id = r.institution_id AND ar.status <> 'retired'
+                       AND EXISTS (SELECT 1 FROM autobid.rule_version v
+                                    WHERE v.id IN (ar.current_version_id, ar.live_version_id)
+                                      AND v.action -> 'reference' ->> 'code' = r.code)) AS rules_using
               FROM institution.reference_rate r
              WHERE r.institution_id = CAST(:iid AS uuid)
              ORDER BY r.code
@@ -91,9 +91,9 @@ def rules_pushed_outside_limits(
     rules = conn.execute(text("""
         SELECT ar.name, v.predicate, v.action
           FROM autobid.rule ar
-          JOIN autobid.rule_version v ON v.id = ar.current_version_id
+          JOIN autobid.rule_version v ON v.id = ar.live_version_id
          WHERE ar.institution_id = CAST(:iid AS uuid)
-           AND ar.status IN ('active', 'paused')
+           AND ar.status <> 'retired'
            AND v.action -> 'reference' ->> 'code' = :code
          ORDER BY ar.priority, ar.name
     """), {"iid": institution_id, "code": code}).mappings().all()

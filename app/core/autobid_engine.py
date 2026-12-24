@@ -107,8 +107,8 @@ _RULES_SQL = """
     SELECT r.id AS rule_id, r.name, r.priority, v.id AS rule_version_id, v.version_no,
            v.predicate, v.action, v.guardrails, v.approved_at, v.submitted_by
       FROM autobid.rule r
-      JOIN autobid.rule_version v ON v.id = r.current_version_id
-     WHERE r.institution_id = CAST(:iid AS uuid) AND r.status = 'active'
+      JOIN autobid.rule_version v ON v.id = r.live_version_id
+     WHERE r.institution_id = CAST(:iid AS uuid) AND NOT r.paused AND r.status <> 'retired'
        AND v.approved_at IS NOT NULL
 """
 
