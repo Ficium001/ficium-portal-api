@@ -50,6 +50,9 @@ from sqlalchemy.orm import Session
 from . import api_traffic, bank_alerts, sealed
 from .bank_alerts import Alert
 from .db import service_session
+from .onprem import keep
+from .onprem.filling import fill
+from .onprem.queue import BankStoreError
 from .ssrf import WebhookUrlError, public_target
 
 log = structlog.get_logger()
@@ -77,7 +80,9 @@ _dns = ThreadPoolExecutor(8, thread_name_prefix="webhook-dns")
 
 def queue_event(conn: Session, institution_id: str, event_type: str, data: dict[str, Any]) -> int:
     """Store one event for the bank, in the caller's transaction (a service session). Returns how
-    many endpoints will get it. Event types: core/webhook_events.py."""
+    many endpoints will get it. Event types: core/webhook_events.py. An on-premise bank's own copy of
+    the deal is brought up to date with it."""
+    keep.deal(conn, institution_id, data.get("loan_id"))
     return int(conn.execute(
         text("SELECT institution.queue_webhook_event(CAST(:i AS uuid), :t, CAST(:d AS jsonb))"),
         {"i": str(institution_id), "t": event_type, "d": json.dumps(data, default=str)}).scalar_one())
@@ -298,9 +303,26 @@ def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> 
                                    {"webhook_id": d.webhook_id})
 
 
+def _postpone(d: Delivery) -> None:
+    """Not the endpoint's fault, so it counts neither as an attempt nor against the endpoint."""
+    with service_session() as conn:
+        conn.execute(text("""
+            UPDATE institution.webhook_delivery
+               SET claimed_until = NULL, attempts = attempts - 1, next_retry_at = now() + interval '1 minute'
+             WHERE id = CAST(:id AS uuid) AND attempts = :n AND status IN ('pending', 'retrying')
+        """), {"id": d.id, "n": d.attempts})
+
+
 async def deliver(client: httpx.AsyncClient, d: Delivery) -> Answer:
+    try:
+        # What an on-premise bank keeps itself is put in here, on the way to its own endpoint.
+        payload = await fill(d.payload, d.institution_id, "webhook")
+    except BankStoreError as e:
+        await asyncio.to_thread(_postpone, d)
+        log.warning("webhook_postponed", webhook_id=d.webhook_id, event_id=d.event_id, reason=e.code)
+        return Answer(False, None, e.said, 0)
     answer = await post_event(client, d.endpoint_url, d.secrets(), d.event_id,
-                              encode(d.event_id, d.event_type, d.occurred_at, d.payload))
+                              encode(d.event_id, d.event_type, d.occurred_at, payload))
     alert = await asyncio.to_thread(finish, d, answer)
     log.info("webhook_sent", webhook_id=d.webhook_id, event_id=d.event_id, event_type=d.event_type,
              ok=answer.ok, http_status=answer.status, attempt=d.attempts, ms=answer.ms)

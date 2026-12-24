@@ -34,7 +34,9 @@ from .samples import LANGUAGES
 from .spec import GROUPS
 
 HERE = Path(__file__).with_name("site")
-GUIDE = Path(__file__).resolve().parents[3] / "docs/API-INTEGRATION-GUIDE.md"
+REPO = Path(__file__).resolve().parents[3]          # in the image too: Dockerfile copies what is read from here
+GUIDE = REPO / "docs/API-INTEGRATION-GUIDE.md"
+CONNECTOR = (REPO / "connector/README.md", REPO / "connector/compose.yaml")
 ROOT = "/v1/docs"
 # Any call can give these; a call's own page lists only what is particular to it.
 ALWAYS = ("missing_api_key", "invalid_api_key", "api_key_not_approved", "api_key_rejected",
@@ -294,6 +296,15 @@ def _events() -> Page:
                 words=" ".join(f"{e.key} {e.description} {' '.join(e.fields)}" for e in CATALOG))
 
 
+def _on_premise(base: str) -> Page:
+    """The connector's own README, for the IT team of a bank that keeps its clients itself, and the file it tells
+    them to copy, with the address of this environment."""
+    readme, compose = (re.sub(r"https://portal-api[-a-z]*\.ficium\.net", base, f.read_text()) for f in CONNECTOR)
+    text = (readme.split("\n", 1)[1].replace("](compose.yaml)", f"]({ROOT}/on-premise#compose-yaml)")
+            + f"\n## compose.yaml\n\n```yaml\n{compose}```\n")
+    return Page("on-premise", "On-premise connector", "On-premise", "guide", words=_plain(text), data={"html": markdown(text)})
+
+
 def _linked(html: str, links: dict[str, str], here: str) -> str:
     """A call, an event or an error code named anywhere in the text opens its own page."""
     def link(m: re.Match[str]) -> str:
@@ -314,7 +325,7 @@ _TYPES = {".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml",
 def build(spec: Json, base: str) -> Site:
     calls = [_call(path, method, op, spec, base) for path, ops in spec["paths"].items() for method, op in ops.items()]
     calls.sort(key=lambda p: GROUPS.index(p.group))
-    pages = [*_guide(base), *calls, _events()]
+    pages = [*_guide(base), *calls, _events(), _on_premise(base)]
 
     assets = {f.name: (f.read_bytes(), _TYPES[f.suffix]) for f in sorted(HERE.iterdir()) if f.suffix in _TYPES}
     index = [{"t": p.title, "g": p.group, "u": p.url, "m": p.method, "w": p.words.lower()} for p in pages]

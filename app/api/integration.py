@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from ..core import autobid_engine
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.test_requests import announce
 
 log = structlog.get_logger()
@@ -72,11 +73,16 @@ def _handle_request_published(session: Session, envelope: dict[str, Any]) -> boo
 def _handle_identity_disclosed(session: Session, envelope: dict[str, Any]) -> None:
     """A borrower's identity for ONE bank that bid with its name (contract 1.11.0). Stored only
     if the borrower consented and that bank holds a named bid on the request (db/107);
-    otherwise refused, logged, nothing stored."""
+    otherwise refused, logged, nothing stored. An on-premise bank gets it in its own database."""
+    d = envelope["data"]
+    identity = d.get("disclosed_identity") or {}
+    stored, at_bank = keep.client(session, d["institution_id"], d["request_id"], identity)
     outcome = str(session.execute(
         text("SELECT integration.apply_identity_disclosed(CAST(:e AS jsonb))"),
-        {"e": json.dumps(envelope)},
+        {"e": json.dumps({**envelope, "data": {**d, "disclosed_identity": stored}})},
     ).scalar_one())
+    if at_bank and outcome == "stored":
+        keep.send_client(session, d["institution_id"], at_bank, identity, request_id=d["request_id"], bid_id=d["bid_id"])
     if outcome != "stored":
         log.warning("identity_disclosed_refused", event_id=envelope.get("id"), outcome=outcome)
 

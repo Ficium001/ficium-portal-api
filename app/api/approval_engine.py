@@ -42,6 +42,7 @@ from sqlalchemy.orm import Session
 from ..core import doa, four_eyes, offer_gate
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..core.webhooks import queue_event
 from ..deps import current_claims as get_claims
@@ -590,7 +591,7 @@ def route_entity(
         "iid": _institution_id(claims),
         "entity_type": body["entity_type"], "entity_id": body["entity_id"],
         "maker": body.get("entity_maker_id") or claims["sub"],
-        "snapshot": json.dumps(body.get("entity_snapshot") or {}),
+        "snapshot": json.dumps(keep.inside(conn, _institution_id(claims), "approval detail", body.get("entity_snapshot") or {})),
         "template_id": rule.template_id, "rule_id": rule.id,
     }).fetchone()
     conn.commit()
@@ -646,13 +647,14 @@ def cast_action(
     action = body.get("action")
     if action in ("reject", "recuse") and not (body.get("comment") or "").strip():
         raise HTTPException(status_code=422, detail="A comment is required for this action.")
+    comment = keep.text(conn, claims["institution_id"], "approval comment", body.get("comment"))
     row = _engine_call(conn, """
         SELECT institution.approvals_cast(
           :sid, :uid, :action, :comment,
           CAST(:checklist AS jsonb), :acting_as) AS status
     """, {
         "sid": body["stage_instance_id"], "uid": claims["sub"],
-        "action": action, "comment": body.get("comment"),
+        "action": action, "comment": comment,
         "checklist": json.dumps(body["checklist_state"])
         if body.get("checklist_state") else None,
         "acting_as": body.get("acting_as"),
@@ -704,9 +706,10 @@ def withdraw_instance(
     _require_module(claims)
     if not (body.get("reason") or "").strip():
         raise HTTPException(status_code=422, detail="A reason is required.")
+    reason = keep.text(conn, claims["institution_id"], "approval withdrawn", body["reason"])
     _engine_call(conn, """
         SELECT institution.approvals_withdraw(:iid_instance, :uid, :reason)
-    """, {"iid_instance": instance_id, "uid": claims["sub"], "reason": body["reason"]})
+    """, {"iid_instance": instance_id, "uid": claims["sub"], "reason": reason})
     conn.commit()
     return {"ok": True}
 

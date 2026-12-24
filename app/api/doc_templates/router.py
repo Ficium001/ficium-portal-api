@@ -32,6 +32,8 @@ from sqlalchemy.orm import Session
 from ...core import four_eyes
 from ...core.aio import run_async
 from ...core.db import service_session
+from ...core.onprem import keep
+from ...core.onprem.filling import filled
 from ...core.roles import INSTITUTION_ADMIN_ROLES
 from ...core.storage import storage_download as _storage_download
 from ...core.storage import storage_upload as _storage_upload
@@ -520,7 +522,7 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
                        r.term_months AS request_term_months,
                        cp.label AS product_label,
                        ba.full_name, ba.email, ba.phone, ba.address,
-                       ba.date_of_birth, ba.document_number,
+                       ba.date_of_birth, ba.document_number, ba.bank_record,
                        ii.name AS institution_name
                 FROM marketplace.loan_pipeline lp
                 JOIN marketplace.request r ON r.id = lp.request_id
@@ -535,6 +537,7 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
         ))
         if not row:
             raise HTTPException(status_code=404, detail="loan_pipeline entity not found.")
+        keep.birth_date(row)
 
         currency = row.get("currency") or "MUR"
         amount = row.get("deal_amount") or row.get("request_amount") or 0
@@ -591,6 +594,8 @@ def generate_document(
 
         entity_snapshot = _resolve_entity_snapshot(conn, body.entity_type, body.entity_id, institution_id)
         context = merge_engine.resolve_context(entity_snapshot, body.data_overrides)
+        # What is kept here. An on-premise bank's own values, and what its staff typed instead, stay there.
+        snapshot = {**context, **keep.inside(conn, institution_id, "letter field", body.data_overrides, deal=body.entity_id)}
 
         gen_row = _one_required(conn.execute(
             text("""
@@ -605,7 +610,7 @@ def generate_document(
                 "iid": institution_id, "tid": str(template_id), "vid": version["id"],
                 "etype": body.entity_type, "eid": str(body.entity_id),
                 "sid": str(body.stage_instance_id) if body.stage_instance_id else None,
-                "snap": json.dumps(context, default=str),
+                "snap": json.dumps(snapshot, default=str),
                 "generator": generator_id,
             },
         ))
@@ -620,14 +625,15 @@ def generate_document(
 
                 base_name = f"{template['code']}_{body.entity_id}"
                 docx_path, pdf_path = merge_engine.generate(
-                    local_template, context, tmp_path, base_name, make_pdf=body.output_pdf,
+                    local_template, filled(context, institution_id), tmp_path, base_name, make_pdf=body.output_pdf,
                 )
 
-                docx_storage_path = f"{_PREFIX}/{institution_id}/generated/{gen_row['id']}/{docx_path.name}"
+                folder = keep.path(conn, institution_id, f"{_PREFIX}/{institution_id}/generated/{gen_row['id']}")
+                docx_storage_path = f"{folder}/{docx_path.name}"
                 run_async(_storage_upload, docx_storage_path, docx_path.read_bytes(), ALLOWED_DOCX_MIME)
                 pdf_storage_path = None
                 if pdf_path:
-                    pdf_storage_path = f"{_PREFIX}/{institution_id}/generated/{gen_row['id']}/{pdf_path.name}"
+                    pdf_storage_path = f"{folder}/{pdf_path.name}"
                     run_async(_storage_upload, pdf_storage_path, pdf_path.read_bytes(), "application/pdf")
 
             row = _one_required(conn.execute(
@@ -644,16 +650,18 @@ def generate_document(
                    metadata={"template_version_id": str(version["id"])})
             conn.commit()
         except merge_engine.MergeError as exc:
+            # The library may quote what it was filling in: a client's data.
+            why = "The template could not be filled in." if keep.keeps_own(conn, institution_id) else str(exc)
             row = _one_required(conn.execute(
                 text("""
                     UPDATE institution.doc_generation SET status = 'failed', error = :err
                     WHERE id = :id RETURNING *
                 """),
-                {"err": str(exc), "id": gen_row["id"]},
+                {"err": why, "id": gen_row["id"]},
             ))
             _audit(conn, claims=claims, action="doc_generation.failed",
                    resource_type="doc_generation", resource_id=gen_row["id"], outcome="failure",
-                   metadata={"error": str(exc)})
+                   metadata={"error": why})
             conn.commit()
             return row
 

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Iterator
+from html import unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -171,6 +172,19 @@ def test_nothing_on_the_pages_comes_from_another_server() -> None:
     assert "/v1/docs/errors#missing_scope" in read["list-bids"].links
     css = site().assets["style.css"][0].decode()
     assert not re.search(r"@import|url\(\"?https?:", css)
+
+
+def test_a_banks_it_team_finds_the_connector_with_this_address_in_it() -> None:
+    here = "https://portal-api.example.test"
+    page = unescape(re.sub(r"<[^>]+>", "", reference.build(SPEC, here).pages["on-premise"].decode()))
+    assert "docker compose run --rm connector enrol FIC-" in page and "service_name=CORE" in page
+    assert re.findall(r"FICIUM_URL: (\S+)", page) == [here] and "ficium.net" not in page
+
+
+def test_the_image_has_every_file_the_pages_are_made_from() -> None:
+    copied = (reference.REPO / "Dockerfile").read_text()
+    for f in (reference.GUIDE, *reference.CONNECTOR):
+        assert str(f.relative_to(reference.REPO)) in copied, f
 
 
 def test_the_policy_allows_only_our_own_files() -> None:

@@ -59,6 +59,7 @@ from ..core.aio import run_async
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
+from ..core.onprem import connectors, keep, refs
 from ..core.realms import realm_admin, realm_for_slug, suggest_slug, validate_slug
 from ..core.security import IDP_KEYCLOAK_STAFF, TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
@@ -73,6 +74,7 @@ FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
     "institution.set_bid_disclosure", "institution.set_anonymous_bids", "institution.set_products",
+    "institution.set_deployment",
     "four_eyes.lock", "four_eyes.unlock",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
@@ -97,7 +99,8 @@ def _err(status: int, code: str, detail: str = "") -> JSONResponse:
 
 
 def _jsonable(v: Any) -> Any:
-    return json.loads(json.dumps(v, default=str))
+    """As JSON. What an on-premise bank keeps itself is not for Ficium's staff: they see that it is there."""
+    return json.loads(refs.hidden(json.dumps(v, default=str)))
 
 
 def _uuid(v: Any, field: str) -> str:
@@ -315,7 +318,8 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
         SELECT i.id AS institution_id, i.name, i.legal_name, i.institution_type, i.country,
                i.onboarding_stage, i.approved, i.approved_at, i.suspended_at, i.suspension_reason,
                i.primary_contact_name, i.primary_contact_email, i.created_at,
-               i.portal_slug, i.keycloak_realm, i.bid_disclosure,
+               i.portal_slug, i.keycloak_realm, i.bid_disclosure, i.deployment_model,
+               institution.client_records(i.id) AS client_records,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m
@@ -334,7 +338,8 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
          ORDER BY i.approved, i.name
          LIMIT 500
     """)).fetchall()
-    return [dict(r._mapping) for r in rows]
+    at_banks = connectors.overview(conn)
+    return [{**r._mapping, "connector": at_banks.get(str(r.institution_id))} for r in rows]
 
 
 def _q_entitlements_catalog(conn: Session, args: dict, actor: str) -> list[dict]:
@@ -895,6 +900,35 @@ def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> d
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
             "before": before, "after": mode})
     return {**_institution_row(conn, iid), "bid_disclosure": mode}
+
+
+def _c_institution_set_deployment(conn: Session, args: dict, ctx: dict) -> dict:
+    """Where a bank's client data is kept (ADR 0010): with Ficium, or on_prem, in its own database.
+    Only while it has no clients yet: moving existing ones is a job of its own."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    model = args.get("deployment_model")
+    if model not in DEPLOYMENT_MODELS:
+        raise ChannelError(422, "invalid_field", f"deployment_model must be one of {sorted(DEPLOYMENT_MODELS)}")
+    reason = _reason(args.get("reason"))
+    row = conn.execute(text("""
+        SELECT deployment_model, institution.client_records(id) AS records
+          FROM institution.institution WHERE id = CAST(:iid AS uuid) FOR UPDATE
+    """), {"iid": iid}).fetchone()
+    if row is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    before = row.deployment_model
+    if before == model:
+        raise ChannelError(409, "unchanged", "This bank already runs that way.")
+    if row.records and "on_prem" in (before, model):
+        raise ChannelError(409, "has_client_records",
+                           f"This bank already has {row.records} client records. They would have to be moved first.")
+    conn.execute(text("UPDATE institution.institution SET deployment_model = :m, updated_at = now() "
+                      "WHERE id = CAST(:iid AS uuid) -- deployment"), {"iid": iid, "m": model})
+    keep.forget(iid)
+    _audit(conn, ctx["checker"], "institution.deployment_set", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "before": before, "after": model})
+    return {**_institution_row(conn, iid), "deployment_model": model}
 
 
 def _q_marketplace_settings(conn: Session, args: dict, actor: str) -> dict:
@@ -1787,6 +1821,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.suspend": _c_institution_suspend,
     "entitlement.set": _c_entitlement_set,
     "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
+    "institution.set_deployment": _c_institution_set_deployment,
     "institution.set_anonymous_bids": _c_institution_set_anonymous_bids,
     "institution.set_products": _c_institution_set_products,
     "four_eyes.lock": _c_four_eyes_lock,

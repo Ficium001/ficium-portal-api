@@ -10,7 +10,9 @@ Built with FastAPI. Deployed on Railway (`ficium-portal-api-production.up.railwa
 
 The Portal's security model lives in the database: RLS policies and `SECURITY DEFINER` functions that resolve the caller through `auth.uid()`. On Supabase, PostgREST injects the verified JWT into `request.jwt.claims` so those work. This service does the **same thing without PostgREST** — it verifies the ficium-auth token itself, sets `request.jwt.claims`, and runs the existing queries unchanged.
 
-That portability is the point: the same API runs against Supabase (SaaS), a client's managed Postgres, or on-prem Postgres, with no change to the database security layer. See `docs/ADR-001-portable-portal-data-layer.md`.
+That portability is the point: the same API runs against Supabase or any other Postgres with no change to the database security layer. See `docs/ADR-001-portable-portal-data-layer.md`.
+
+**On-premise banks do not run this API.** Such a bank keeps its clients in its own database (Oracle, PostgreSQL, SQL Server or MySQL) and runs one small program beside it, `connector/`, which calls this API. This side is `app/core/onprem/`: our database holds references where that bank's client data would be, and the values are put in while an answer goes out. See `connector/README.md` and ficium-infra `docs/adr/0010-on-premise-banks-keep-their-clients-data.md`.
 
 As of July 2026 the API is also the **institution integration layer** — bank LOS systems, middleware, and internal scripts connect via scoped API keys rather than the browser JWT. This is the foundation for MCB and future bank integrations. See `docs/API-INTEGRATION-GUIDE.md`.
 
@@ -199,11 +201,12 @@ CI runs ruff + mypy + pytest on every push.
 | `AUTH_AUDIENCE` | Yes | `authenticated` |
 | `ALLOWED_ORIGINS` | Yes | Comma-separated CORS origins |
 | `ALLOWED_ORIGIN_REGEX` | No | Regex for preview deployments |
-| `DEPLOYMENT_MODEL` | No | `saas` / `client_cloud` / `on_prem` (default: `saas`) |
-| `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them |
+| `DEPLOYMENT_MODEL` | No | Shown by `/health` (default: `saas`). Where one bank's data is kept is set per bank: `institution.deployment_model` |
+| `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them. On-premise banks use up to 4 more, opened when there is one |
 | `TRUST_CF_CONNECTING_IP` | In production | `true` only where Cloudflare is the one way in. Without it signing evidence and per-address limits see the tunnel, not the caller |
 | `METRICS_TOKEN` | No | Bearer token for `GET /metrics`. Empty: closed |
 | `SECRETS_KEY` | **Yes** | Encrypts webhook and decision-engine signing secrets (`core/sealed.py`). `openssl rand -base64 32`. Missing: none can be added and nothing signed is sent |
+| `CONNECTOR_SIGNING_KEY` | For on-premise | Signs what goes to on-premise banks' connectors (`core/onprem/`). `openssl rand -base64 32`. Missing: no bank can connect one. To change it: `new,old`; the connectors learn the new one by themselves, and the old one can go a few days later |
 | `WEBHOOK_QUEUE_ENABLED` | No | `false` stops this process from sending webhooks; events wait (default `true`) |
 
 **Connection rules:**
@@ -247,9 +250,11 @@ app/
     api_keys.py         Verifying and making API keys (scopes.py: what they can do)
     webhooks.py         The webhook queue and its sender (webhook_events.py: the events)
     call_log.py         The bank API's call log (call_report.py reads it, failure_alert.py watches it)
+    onprem/             On-premise banks: references, the sealed queue to their connectors, their files
     client_ip.py        The caller's real address; ratelimit.py: limits per key, person, address
   deps.py               Who is calling: current_claims (people), api_key_claims (systems)
   main.py               App + router wiring
+connector/              The program an on-premise bank runs. Its own package, image and tests
 db/
   000_auth_shim.sql     auth.uid()/jwt()/role() (non-Supabase only)
   001_workflow.sql      Workflow helpers

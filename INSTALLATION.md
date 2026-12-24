@@ -58,7 +58,7 @@ curl http://localhost:8000/health
 
 On Supabase SaaS, skip `000_auth_shim.sql` — Supabase provides `auth.*` natively.
 
-For on-prem or client-cloud Postgres:
+For a Postgres that is not Supabase's (an on-premise bank needs none of this: `connector/README.md`):
 
 ```sql
 -- 1. Auth shim (must be first)

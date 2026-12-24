@@ -71,10 +71,11 @@ def _problem(row: Any) -> tuple[str, str, int] | None:
 
 
 def verify_api_key(conn: Session, raw_key: str, client_ip: str | None = None) -> dict[str, Any]:
-    """{institution_id, scopes, key_id, auth_method}, or ApiKeyError. Service session."""
+    """{institution_id, scopes, key_id, auth_method, key_label, keeps_own_data}, or ApiKeyError.
+    Service session."""
     row = conn.execute(text("""
-        SELECT k.id, k.institution_id, k.scopes, k.active, k.mc_status, k.expires_at, k.revoked_at,
-               i.suspended_at
+        SELECT k.id, k.institution_id, k.label, k.scopes, k.active, k.mc_status, k.expires_at, k.revoked_at,
+               i.suspended_at, i.deployment_model = 'on_prem' AS keeps_own_data
           FROM institution.api_key k JOIN institution.institution i ON i.id = k.institution_id
          WHERE k.key_hash = :h
     """), {"h": hash_key(raw_key)}).fetchone()
@@ -95,7 +96,8 @@ def verify_api_key(conn: Session, raw_key: str, client_ip: str | None = None) ->
                              OR last_used_ip IS DISTINCT FROM CAST(:ip AS inet))
     """), {"id": row.id, "ip": client_ip})
     return {"institution_id": str(row.institution_id), "scopes": list(row.scopes or []),
-            "key_id": str(row.id), "auth_method": "api_key"}
+            "key_id": str(row.id), "auth_method": "api_key", "key_label": row.label,
+            "keeps_own_data": bool(row.keeps_own_data)}
 
 
 def warn_expiring() -> list[Alert]:

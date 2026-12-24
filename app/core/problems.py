@@ -60,6 +60,7 @@ BANK_CODES: dict[str, BankCode] = {
     "internal_error": BankCode(500, "Our fault.", "Try again later. If it stays, send Ficium the `request_id`."),
     "unavailable": BankCode(503, "Ficium is busy.", _WAIT),
     "channel_paused": BankCode(503, "Ficium has paused the bank API.", _WAIT),
+    "bank_data_unreachable": BankCode(503, "Your own database did not answer. Only on-premise banks see this.", _WAIT + " If it stays, look at the log of the Ficium connector at your bank."),
 }
 
 

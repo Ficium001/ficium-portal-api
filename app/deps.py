@@ -32,6 +32,7 @@ from .core.client_ip import client_ip
 from .core.config import settings
 from .core.db import service_session, take_slot, tenant_session
 from .core.member_context import NotAMember, member_claims
+from .core.onprem import refs
 from .core.problems import Problem
 from .core.ratelimit import charge_caller
 from .core.realms import realm_for_origin
@@ -44,6 +45,18 @@ def _name_caller(request: Request, claims: dict[str, Any]) -> None:
     request.state.log = {k: v for k, v in (("institution_id", claims.get("institution_id")),
                                            ("member_id", claims.get("member_id")),
                                            ("api_key_id", claims.get("key_id"))) if v}
+    if claims.get("keeps_own_data"):    # an on-premise bank: its database logs who looks
+        key = claims.get("key_label")
+        for_the_bank(request, refs.Caller(
+            str(claims["institution_id"]), claims.get("member_id") or claims.get("key_id"),
+            claims.get("member_name"), f"API key {key}" if key else "portal", system=bool(key)))
+
+
+def for_the_bank(request: Request, caller: refs.Caller) -> None:
+    """From here on this request may ask that bank's own database, in this caller's name, and its
+    answer is filled in from there (core/onprem/filling.py)."""
+    refs.caller.set(caller)
+    request.state.onprem_caller = caller
 
 
 async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:

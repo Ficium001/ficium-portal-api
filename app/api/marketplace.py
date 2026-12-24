@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..core.db import service_session
 from ..core.live import require_live
+from ..core.onprem import keep
 from ..core.webhooks import queue_event
 from ..deps import current_claims, require_permission, tenant_conn
 
@@ -253,7 +254,7 @@ def get_bid_reveal(
     row = conn.execute(
         text("""
             SELECT full_name, email, phone, address, date_of_birth,
-                   document_number, revealed_at
+                   document_number, revealed_at, bank_record
             FROM marketplace.bid_acceptance
             WHERE bid_id = :bid_id AND institution_id = :iid
         """),
@@ -265,7 +266,7 @@ def get_bid_reveal(
         # existing get_bid() above does — same 404 shape either way.
         raise HTTPException(status_code=404, detail="No reveal available for this bid.")
 
-    return _row(row)
+    return keep.birth_date(_row(row))
 
 
 # ── GET /marketplace/requests/{request_id}/identity ─────────────────────────
@@ -294,7 +295,8 @@ def get_disclosed_identity(
                    coalesce(d.phone, c.phone) AS phone, coalesce(d.address, c.address) AS address,
                    coalesce(d.date_of_birth, c.date_of_birth) AS date_of_birth,
                    coalesce(d.document_number, c.document_number) AS document_number,
-                   coalesce(d.disclosed_at, c.received_at) AS disclosed_at
+                   coalesce(d.disclosed_at, c.received_at) AS disclosed_at,
+                   CASE WHEN c.date_of_birth IS NULL THEN d.bank_record END AS bank_record
               FROM (SELECT CAST(:rid AS uuid) AS id) r
               LEFT JOIN marketplace.identity_disclosure d
                 ON d.request_id = r.id AND d.institution_id = CAST(:iid AS uuid)
@@ -305,7 +307,7 @@ def get_disclosed_identity(
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="No identity disclosed for this request.")
-    return _row(row)
+    return keep.birth_date(_row(row))
 
 
 # ── POST /marketplace/requests/{request_id}/reject ──────────────────────────

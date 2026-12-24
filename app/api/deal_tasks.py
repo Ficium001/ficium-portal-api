@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..core import deal_tasks as tasks
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, require_module, require_permission
 
@@ -170,10 +171,11 @@ def ask(pipeline_id: UUID, later: BackgroundTasks, body: Ask = Body(...),
             raise HTTPException(status_code=422, detail="Pick today or a later date.")
         asked = list(dict.fromkeys(body.people))
         _must_be_able(conn, iid, me, asked)
+        what = keep.text(conn, iid, "task", body.what, deal=pipeline_id)
         ids = [conn.execute(text("""
             INSERT INTO marketplace.deal_task (institution_id, pipeline_id, stage_id, document_id, what, assignee_id, asked_by, due_on)
             VALUES (CAST(:iid AS uuid), :pid, :sid, :did, :what, :who, CAST(:me AS uuid), :due) RETURNING id
-        """), {"iid": iid, "pid": pipeline_id, "sid": body.stage_id, "did": body.document_id, "what": body.what,
+        """), {"iid": iid, "pid": pipeline_id, "sid": body.stage_id, "did": body.document_id, "what": what,
                "who": who, "me": me, "due": body.due_on}).scalar_one() for who in asked]
         made = tasks.find(conn, iid, "t.id = ANY(:ids)", ids=ids)
         for task in made:
@@ -217,8 +219,9 @@ class Done(BaseModel):
 @router.post("/tasks/{task_id}/done", dependencies=_WRITES)
 def done(task_id: UUID, body: Done = Body(default=Done()), claims: dict = Depends(current_claims)) -> dict:
     with service_session() as conn:
-        _open(conn, claims, task_id, "can_finish", "Only the person asked can mark this done.")
-        row = _close(conn, claims, task_id, "done", (body.answer or "").strip() or None)
+        task = _open(conn, claims, task_id, "can_finish", "Only the person asked can mark this done.")
+        row = _close(conn, claims, task_id, "done", keep.text(
+            conn, claims["institution_id"], "task answer", (body.answer or "").strip() or None, deal=task["pipeline_id"]))
         tasks.tell_done(conn, str(claims["institution_id"]), row)
         conn.commit()
         return _shown([row], claims)[0]

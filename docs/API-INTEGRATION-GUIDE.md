@@ -118,6 +118,7 @@ reworded. New codes may be added, so treat one you don't know by its status.
 | `internal_error` | 500 | Our fault. | Try again later. If it stays, send Ficium the `request_id`. |
 | `unavailable` | 503 | Ficium is busy. | Try again after the seconds in `Retry-After`. |
 | `channel_paused` | 503 | Ficium has paused the bank API. | Try again after the seconds in `Retry-After`. |
+| `bank_data_unreachable` | 503 | Your own database did not answer. Only on-premise banks see this. | Try again after the seconds in `Retry-After`. If it stays, look at the log of the Ficium connector at your bank. |
 
 With `invalid_input` you also get `fields`: `[{"field": "rate", "message": "..."}]`.
 

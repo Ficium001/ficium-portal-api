@@ -46,8 +46,8 @@ def test_input_that_cannot_be_read_names_the_fields_and_repeats_nothing() -> Non
 def test_every_code_a_bank_can_get_is_in_its_reference() -> None:
     raised = set(BY_STATUS[s] for s in (403, 404, 405, 409, 422, 429, 500, 503))
     for f in APP.rglob("*.py"):
-        if "api/webhooks" in str(f) or "api/autobid" in str(f):
-            continue
+        if any(p in str(f) for p in ("api/webhooks", "api/autobid", "api/connector", "core/onprem")):
+            continue        # for people in the portal, or for the Ficium connector
         raised |= set(re.findall(r'Problem\(\s*\d+,\s*"(\w+)"', f.read_text()))
     keys = (APP / "core/api_keys.py").read_text()
     raised |= set(re.findall(r'return \(?"(\w+)"', keys))

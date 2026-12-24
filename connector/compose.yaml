@@ -1,0 +1,23 @@
+# The Ficium connector on one machine. Change the two marked lines, put the database address in
+# ./database_url (guide, step 2), then: docker compose run --rm connector check
+services:
+  connector:
+    image: ghcr.io/ficium001/ficium-connector:1.0.0
+    restart: unless-stopped
+    environment:
+      FICIUM_URL: https://portal-api-uat.ficium.net       # <- the address Ficium gave you
+      FICIUM_DATABASE_URL_FILE: /run/secrets/database_url
+      # FICIUM_DATABASE_SCHEMA: ficium                    # <- if the tables are not in the login's own schema
+    secrets: [database_url]
+    volumes:
+      - keys:/var/lib/ficium
+      # - ./ca.pem:/ca.pem:ro                             # <- if the database has a certificate of your own
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+secrets:
+  database_url:
+    file: ./database_url
+volumes:
+  keys:

@@ -25,6 +25,7 @@ from sqlalchemy import text
 from ...core.autobid_facts import load_request, request_object
 from ...core.client_ip import client_ip
 from ...core.db import service_session as _svc
+from ...core.onprem import filling, keep
 from ...core.ratelimit import limiter
 from ...deps import api_key_claims
 from ..bids import conditions_text
@@ -135,7 +136,7 @@ def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
     with _svc() as conn:
         found = conn.execute(text("""
             SELECT a.bid_id, a.request_id, lp.id AS loan_id, a.revealed_at, a.full_name, a.email, a.phone, a.address,
-                   a.date_of_birth, a.document_number,
+                   a.date_of_birth, a.document_number, a.bank_record,
                    (SELECT m.id_document_label FROM catalog.market_rule m WHERE m.country = r.country) AS document_label
               FROM marketplace.bid_acceptance a
               JOIN marketplace.request r ON r.id = a.request_id
@@ -152,4 +153,6 @@ def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
         """), {"ip": client_ip(request), "iid": iid, "bid": str(bid_id),
                "meta": json.dumps({"api_key_id": claims["key_id"], "loan_id": found["loan_id"] and str(found["loan_id"])})})
         conn.commit()
-    return {**found, "facts": request_object(asked)["facts"] if asked else {}}
+    # Here and not on the way out: the answer promises a date, which a reference is not.
+    client = filling.filled(keep.birth_date(dict(found)), iid)
+    return {**client, "facts": request_object(asked)["facts"] if asked else {}}

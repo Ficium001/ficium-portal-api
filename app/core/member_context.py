@@ -11,6 +11,7 @@ at each request (ficium-identity docs/CUTOVER.md, section 4):
                     A Keycloak token can never yield super_admin or staff roles.
          module_permissions: the member's custom group, else their system group.
          member_role: maker | checker | viewer | api_operator. A viewer reads, never writes.
+         keeps_own_data: an on-premise bank (core/onprem/); member_name is for its access log.
 
 Result: one claims shape for every endpoint. And a member removed or moved to another
 group loses access on their next request, not when their token expires.
@@ -30,7 +31,8 @@ _SQL = text("""
            (m.is_primary_admin OR COALESCE(sg.slug, '') = 'institution_admin') AS is_admin,
            COALESCE(cg.module_permissions, sg.module_permissions, '{}'::text[]) AS modules,
            COALESCE(m.member_role, 'maker') AS member_role,
-           i.keycloak_realm
+           COALESCE(NULLIF(btrim(m.full_name), ''), m.email) AS member_name,
+           i.keycloak_realm, i.deployment_model = 'on_prem' AS keeps_own_data
       FROM institution.member m
       JOIN institution.institution i ON i.id = m.institution_id
       LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
@@ -59,13 +61,15 @@ def member_claims(claims: dict[str, Any]) -> dict[str, Any]:
         raise NotAMember("This login is not from your bank's sign-in.")
     out = {k: v for k, v in claims.items()
            if k not in ("institution_id", "member_id", "user_role", "module_permissions",
-                        "member_role")}
+                        "member_role", "member_name", "keeps_own_data")}
     out.update({
         "institution_id":     m["institution_id"],
         "member_id":          m["member_id"],
         "user_role":          "institution_admin" if m["is_admin"] else "member",
         "module_permissions": list(m["modules"] or []),
         "member_role":        m["member_role"],
+        "member_name":        m["member_name"],
+        "keeps_own_data":     bool(m["keeps_own_data"]),
         "role":               "authenticated",   # Postgres role for RLS
     })
     return out

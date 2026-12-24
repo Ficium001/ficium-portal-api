@@ -98,8 +98,11 @@ _PORTAL_UNDER_V1 = ("/v1/autobid", "/v1/entitlements")
 
 
 def inbound_channel(path: str, method: str = "GET") -> str | None:
-    """Which channel an inbound request belongs to, or None for probes, docs and CORS preflight."""
+    """Which channel an inbound request belongs to, or None for probes, docs and CORS preflight, and
+    for the connectors of on-premise banks: they mostly wait, which would drown the real times."""
     if method == "OPTIONS" or path in _EXEMPT_PATHS or f"{path}/".startswith("/v1/docs/"):
+        return None
+    if path.startswith("/connector/v1"):
         return None
     if path.startswith("/internal/admin/v1"):
         return "admin.channel"

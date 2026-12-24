@@ -6,7 +6,7 @@
 
 Architecture rule: everything between the borrower side and this side goes through
 this interface API. The borrower side never sees a storage URL or the Portal DB;
-this API stores the bytes itself.
+this API stores the bytes itself (for an on-premise bank: in the bank's own database).
 
 Caller: the borrower app's server, signed with the same keys as the acceptance call.
 OFF unless INTEGRATION_DOCUMENTS_ENABLED=true.
@@ -40,6 +40,7 @@ from sqlalchemy import text
 
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.storage import storage_upload
 
 log = structlog.get_logger()
@@ -115,8 +116,8 @@ def _open_slot(body: dict[str, Any]) -> tuple[JSONResponse | None, dict[str, Any
             if date.fromisoformat(str(doc_date)) < date.today() - timedelta(days=int(doc.max_age_days)):
                 return _e(422, "document_too_old",
                           f"Older than {doc.max_age_days} days; upload a new one."), None
-        path = (f"{deal.institution_id}/deals/{deal.id}/{doc.id}/"
-                f"borrower-{uuid.uuid4()}.{_EXT[body['mime_type']]}")
+        path = keep.path(conn, deal.institution_id, f"{deal.institution_id}/deals/{deal.id}/{doc.id}/"
+                                                    f"borrower-{uuid.uuid4()}.{_EXT[body['mime_type']]}")
         return None, {"deal": deal, "doc_id": str(doc.id), "path": path, "doc_date": doc_date}
 
 
@@ -135,6 +136,7 @@ async def create_upload(request: Request) -> JSONResponse:
 
     def _record() -> dict[str, Any]:
         with service_session() as conn:
+            name = keep.file_name(conn, ctx["deal"].institution_id, ctx["path"], body["file_name"], deal_id=body["pipeline_id"])
             row = conn.execute(text("""
                 INSERT INTO integration.document_upload
                     (pipeline_id, deal_document_id, requirement_id, institution_id, storage_path,
@@ -144,7 +146,7 @@ async def create_upload(request: Request) -> JSONResponse:
                 RETURNING upload_id, expires_at
             """), {"p": body["pipeline_id"], "d": ctx["doc_id"], "r": body["requirement_id"],
                    "i": str(ctx["deal"].institution_id), "path": ctx["path"],
-                   "fname": body["file_name"], "mime": body["mime_type"], "size": body["size_bytes"],
+                   "fname": name, "mime": body["mime_type"], "size": body["size_bytes"],
                    "src": body["source"], "ddate": ctx["doc_date"], "mins": SLOT_MINUTES}).one()
             conn.commit()
             return {"upload_id": str(row.upload_id),

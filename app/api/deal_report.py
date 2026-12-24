@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from ..core import deal_report
 from ..core.db import service_session
 from ..core.deal_report_pdf import render
+from ..core.onprem.filling import filled
 from ..deps import current_claims, may, require_module
 from .approval_engine import _record as record
 from .approval_engine import takes_part
@@ -61,7 +62,9 @@ def report(pipeline_id: UUID, claims: dict = Depends(current_claims)) -> Respons
         reader = conn.execute(text(
             "SELECT institution.user_display_name(CAST(:iid AS uuid), CAST(:uid AS uuid))"),
             {"iid": claims["institution_id"], "uid": claims["sub"]}).scalar()
-        made = deal_report.build(found, reader or claims.get("email") or "a colleague")
+    # An on-premise bank's words and names come from its own database, with no connection of ours held.
+    made = deal_report.build(filled(found, claims["institution_id"]), reader or claims.get("email") or "a colleague")
+    with service_session() as conn:
         record(conn, claims, "deal.report_made", "loan_pipeline", pipeline_id, made.subtitle)
         conn.commit()
     return Response(render(made), media_type="application/pdf", headers={

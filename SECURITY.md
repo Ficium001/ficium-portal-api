@@ -108,6 +108,12 @@ config, never committed.
 Webhook and decision-engine signing secrets are in the database because Ficium signs
 with them. They are encrypted with `SECRETS_KEY`, which is not (`core/sealed.py`,
 `docs/platform/SECURITY_MODEL.md` §8).
+
+**On-premise banks** (`core/onprem/`, db/130). Their client data is not in our database: references are, and
+the database refuses anything else in those columns. What waits for such a bank is sealed with its connector's
+key, so we cannot read it either. A bank's connector does only what is signed with `CONNECTOR_SIGNING_KEY`:
+whoever holds that key *and* can write to our database can ask a connected bank for client data, up to the
+hourly limit the bank sets itself, and every read is in the bank's own log. Treat it like `SECRETS_KEY`.
 The log never holds a secret: `core/observability.py` cuts them out, SQL is logged
 without its values, and database errors without their row.
 

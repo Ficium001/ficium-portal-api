@@ -149,7 +149,8 @@ def _db(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> _Conn:
 def _row(admin: bool, modules: list[str] | None = None) -> dict:
     return {"member_id": "m-1", "institution_id": IID, "is_admin": admin,
             "modules": modules if modules is not None else ["inst:documents"],
-            "member_role": "viewer", "keycloak_realm": None}
+            "member_role": "viewer", "keycloak_realm": None, "member_name": "Ann",
+            "keeps_own_data": False}
 
 
 def test_bank_admin(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -184,6 +184,10 @@ class Settings(BaseSettings):
     #    random bytes; comma separated while changing it, the new one first. Doppler.
     secrets_key: str = Field(default="", description="SECRETS_KEY")
 
+    # ── Signs what goes to the connectors of on-premise banks (app/core/onprem/). Base64 of 32
+    #    random bytes; comma separated while changing it. Empty: no bank can connect one. Doppler.
+    connector_signing_key: str = Field(default="", description="CONNECTOR_SIGNING_KEY")
+
     # ── Autobid engine (app/core/autobid_engine.py). Global kill switch; each bank still has
     #    to be licensed (AUTOBID) and switch autobid on with four eyes before anything happens.
     autobid_engine_enabled: bool = True
