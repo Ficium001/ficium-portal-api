@@ -12,9 +12,7 @@
 # The conditions of the deal's credit decision are on this list too (is_condition,
 # db/122): required on the payout stage, and waived only with inst:approvals.
 #
-# Configuration (inst:settings):
-#   GET|POST       /pipelines/templates/{tid}/documents
-#   PUT|DELETE     /pipelines/templates/{tid}/documents/{rid}
+# Which documents a workflow asks for is part of the workflow: pipeline_templates.py.
 #
 # Rules (four eyes, notes, closed deals, no replacing verified files) live in
 # marketplace.deal_document_act(); the stage gate in
@@ -42,11 +40,6 @@ _READS = [Depends(require_permission("inst:pipeline"))]
 _WRITES = [Depends(require_permission("inst:pipeline", write=True))]
 
 MAX_BYTES = 20 * 1024 * 1024
-DOCUMENT_TYPES = frozenset({
-    "payslip", "employment_letter", "tax_return", "bank_statement", "loan_statement", "credit_card_statement",
-    "title_deed", "valuation_report", "land_registry_extract", "brn_certificate", "audited_accounts",
-    "insurance_policy", "nic", "passport", "birth_certificate", "driving_licence", "other",
-})
 ALLOWED_MIME = {
     "application/pdf", "image/jpeg", "image/png", "image/heic", "image/webp",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -279,144 +272,3 @@ def document_file(pipeline_id: str, doc_id: str,
     if not doc["storage_path"]:
         raise HTTPException(status_code=404, detail="No file uploaded yet.")
     return {"url": run_async(storage_signed_url, doc["storage_path"], 300), "file_name": doc["file_name"]}
-
-
-# ── Checklist configuration (per workflow) ────────────────────────────────────
-_REQ_COLS = ("id, template_id, stage_def_id, name, description, provided_by, mandatory, position, is_active, "
-             "document_type, max_age_days")
-
-
-def _template(conn: Session, iid: str, tid: str) -> None:
-    if not conn.execute(text("""
-        SELECT 1 FROM institution.pipeline_template
-         WHERE id = CAST(:t AS uuid) AND institution_id = CAST(:iid AS uuid)
-    """), {"t": tid, "iid": iid}).first():
-        raise HTTPException(status_code=404, detail="Workflow not found.")
-
-
-def _clean(body: dict, conn: Session, tid: str, partial: bool) -> dict:
-    out: dict[str, Any] = {}
-    if "name" in body or not partial:
-        name = str(body.get("name") or "").strip()
-        if not 1 <= len(name) <= 120:
-            raise HTTPException(status_code=422, detail="Name the document (1 to 120 characters).")
-        out["name"] = name
-    if "description" in body:
-        out["description"] = (str(body["description"]).strip() or None) if body["description"] else None
-    if "provided_by" in body or not partial:
-        pb = body.get("provided_by", "borrower")
-        if pb not in ("borrower", "bank", "third_party"):
-            raise HTTPException(status_code=422, detail="Provided by must be borrower, bank or third party.")
-        out["provided_by"] = pb
-    if "mandatory" in body or not partial:
-        out["mandatory"] = bool(body.get("mandatory", True))
-    if "position" in body:
-        out["position"] = int(body["position"])
-    # Contract 1.5: lets the borrower reuse a matching vault copy, no older than max_age_days.
-    if "document_type" in body:
-        dt = body["document_type"] or None
-        if dt is not None and dt not in DOCUMENT_TYPES:
-            raise HTTPException(status_code=422, detail="Unknown document type.")
-        out["document_type"] = dt
-    if "max_age_days" in body:
-        raw_age = body["max_age_days"]
-        age: int | None = None
-        if raw_age not in (None, ""):
-            try:
-                age = int(raw_age)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail="Maximum age is a number of days.") from None
-            if not 1 <= age <= 3650:
-                raise HTTPException(status_code=422, detail="Maximum age is 1 to 3650 days.")
-        out["max_age_days"] = age
-    if "stage_def_id" in body or not partial:
-        sid = body.get("stage_def_id")
-        if sid and not conn.execute(text("""
-            SELECT 1 FROM institution.pipeline_stage_def
-             WHERE id = CAST(:s AS uuid) AND template_id = CAST(:t AS uuid)
-        """), {"s": sid, "t": tid}).first():
-            raise HTTPException(status_code=422, detail="That stage isn't part of this workflow.")
-        out["stage_def_id"] = sid or None
-    return out
-
-
-@router.get("/pipelines/templates/{template_id}/documents")
-def list_requirements(template_id: str, claims: dict = Depends(current_claims)) -> list[dict]:
-    iid, _ = _ctx(claims)
-    with service_session() as conn:
-        _template(conn, iid, template_id)
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        rows = conn.execute(text(f"""
-            SELECT {_REQ_COLS} FROM institution.doc_requirement
-             WHERE template_id = CAST(:t AS uuid) AND institution_id = CAST(:iid AS uuid) AND is_active
-               AND credit_decision_id IS NULL   -- a deal's own conditions are not the workflow's
-             ORDER BY position, name
-        """), {"t": template_id, "iid": iid}).mappings().all()
-    return [dict(r) for r in rows]
-
-
-@router.post("/pipelines/templates/{template_id}/documents", status_code=201)
-def create_requirement(template_id: str, body: dict = Body(...),
-                       claims: dict = Depends(current_claims)) -> dict:
-    iid, _ = _ctx(claims)
-    with service_session() as conn:
-        _require(conn, claims, "inst:settings")
-        _template(conn, iid, template_id)
-        v = _clean(body, conn, template_id, partial=False)
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        row = conn.execute(text(f"""
-            INSERT INTO institution.doc_requirement
-                (institution_id, template_id, stage_def_id, name, description, provided_by, mandatory, position,
-                 document_type, max_age_days)
-            VALUES (CAST(:iid AS uuid), CAST(:t AS uuid), CAST(:stage_def_id AS uuid), :name, :description,
-                    :provided_by, :mandatory,
-                    COALESCE(:position, (SELECT COALESCE(max(position), 0) + 1 FROM institution.doc_requirement
-                                          WHERE template_id = CAST(:t AS uuid))),
-                    :document_type, :max_age_days)
-            RETURNING {_REQ_COLS}
-        """), {"iid": iid, "t": template_id, "description": None, "position": None,
-               "document_type": None, "max_age_days": None, **v}).mappings().one()
-        conn.commit()
-    return dict(row)
-
-
-@router.put("/pipelines/templates/{template_id}/documents/{req_id}")
-def update_requirement(template_id: str, req_id: str, body: dict = Body(...),
-                       claims: dict = Depends(current_claims)) -> dict:
-    iid, _ = _ctx(claims)
-    with service_session() as conn:
-        _require(conn, claims, "inst:settings")
-        _template(conn, iid, template_id)
-        v = _clean(body, conn, template_id, partial=True)
-        if not v:
-            raise HTTPException(status_code=422, detail="Nothing to change.")
-        sets = ", ".join(
-            f"{k} = CAST(:{k} AS uuid)" if k == "stage_def_id" else f"{k} = :{k}" for k in v
-        )
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        row = conn.execute(text(f"""
-            UPDATE institution.doc_requirement SET {sets}, updated_at = now()
-             WHERE id = CAST(:rid AS uuid) AND template_id = CAST(:t AS uuid)
-               AND institution_id = CAST(:iid AS uuid) AND credit_decision_id IS NULL
-            RETURNING {_REQ_COLS}
-        """), {"rid": req_id, "t": template_id, "iid": iid, **v}).mappings().first()
-        if not row:
-            raise HTTPException(status_code=404, detail="Document requirement not found.")
-        conn.commit()
-    return dict(row)
-
-
-@router.delete("/pipelines/templates/{template_id}/documents/{req_id}", status_code=204)
-def remove_requirement(template_id: str, req_id: str, claims: dict = Depends(current_claims)) -> None:
-    """Soft delete: deals that already collected this document keep it."""
-    iid, _ = _ctx(claims)
-    with service_session() as conn:
-        _require(conn, claims, "inst:settings")
-        res = conn.execute(text("""
-            UPDATE institution.doc_requirement SET is_active = false, updated_at = now()
-             WHERE id = CAST(:rid AS uuid) AND template_id = CAST(:t AS uuid)
-               AND institution_id = CAST(:iid AS uuid) AND credit_decision_id IS NULL
-        """), {"rid": req_id, "t": template_id, "iid": iid})
-        if getattr(res, "rowcount", 1) == 0:
-            raise HTTPException(status_code=404, detail="Document requirement not found.")
-        conn.commit()

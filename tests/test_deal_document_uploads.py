@@ -337,21 +337,20 @@ def test_path_and_body_upload_ids_must_match(env):
     ("body", "ok"),
     [
         ({"document_type": "payslip", "max_age_days": 90}, True),
-        ({"document_type": None, "max_age_days": ""}, True),
+        ({"document_type": None, "max_age_days": None}, True),
         ({"document_type": "pct_payslip"}, False),
         ({"max_age_days": 0}, False),
         ({"max_age_days": "ninety"}, False),
     ],
 )
 def test_requirement_type_and_max_age_validation(body, ok):
-    from fastapi import HTTPException
+    from pydantic import ValidationError
 
-    from app.api.deal_documents import _clean
+    from app.api.pipeline_templates import DocumentIn
 
     try:
-        out = _clean(body, None, "t", partial=True)  # type: ignore[arg-type]
-    except HTTPException:
+        DocumentIn(name="Payslips", **body)
+    except ValidationError:
         assert not ok
     else:
         assert ok
-        assert set(out) == set(body)

@@ -188,22 +188,3 @@ def test_the_first_event_lets_a_banks_system_work_the_deal(d: Flow) -> None:
     moved = d.http.put(f"/v1/pipeline/{event['loan_id']}/stages/{event['stage_id']}/advance", json={"note": "Checked"})
     assert moved.status_code == 200, moved.text
     assert moved.json()["status"] in ("completed", "awaiting_approval")
-
-
-def test_an_admin_can_edit_the_workflow(d: Flow) -> None:
-    w = d.w
-    _license(d)
-    plain = d.claims
-    d.claims = lambda m: {**plain(m), "user_role": "institution_admin"}  # type: ignore[method-assign]
-    http = d.as_(w.maker).http
-    t = http.get("/pipelines/templates").json()[0]
-    url = f"/pipelines/templates/{t['id']}/stages"
-    added = http.post(url, json={"stage_key": "custom", "label": "Site visit", "sla_hours": 24})
-    assert added.status_code == 201, added.text
-    second = http.get(f"/pipelines/templates/{t['id']}").json()["stages"][1]["id"]
-    assert http.delete(f"{url}/{second}").status_code == 204
-    left = http.get(f"/pipelines/templates/{t['id']}").json()["stages"]
-    assert [s["position"] for s in left] == [1, 2, 3, 4, 5, 6] and left[-1]["label"] == "Site visit"
-    _win(d)
-    used = http.delete(f"{url}/{left[0]['id']}")
-    assert used.status_code == 409 and "Deals already use this stage" in used.json()["detail"]

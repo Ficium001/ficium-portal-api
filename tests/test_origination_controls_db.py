@@ -366,13 +366,9 @@ def test_a_condition_stays_with_its_deal(o: Flow) -> None:
 
     template = w.q("SELECT template_id::text FROM marketplace.loan_pipeline WHERE id = %s", pid)
     _admins(o, "maker")
-    listed = _ok(o.as_(w.maker).http.get(f"/pipelines/templates/{template}/documents"))
-    assert listed and COVER not in {x["name"] for x in listed}, "not the workflow's to edit"
-    mine = w.q("SELECT id::text FROM institution.doc_requirement WHERE name = %s", COVER)
-    _access(o, maker=[DEALS, CREDIT, "inst:settings", "inst:marketplace", "inst:bids"])
-    http = o.as_(w.maker).http
-    assert http.delete(f"/pipelines/templates/{template}/documents/{mine}").status_code == 404
-    assert http.put(f"/pipelines/templates/{template}/documents/{mine}", json={"mandatory": False}).status_code == 404
+    flow = _ok(o.as_(w.maker).http.get(f"/pipelines/templates/{template}"))
+    listed = {x["name"] for at in (*flow["stages"], flow) for x in at["documents"]}
+    assert listed and COVER not in listed, "not the workflow's to edit"
 
     told = w.q("SELECT integration.build_deal_documents_payload(%s)", pid)["documents"]
     assert told and COVER not in {x["name"] for x in told}, "the client is not sent the bank's credit conditions"
