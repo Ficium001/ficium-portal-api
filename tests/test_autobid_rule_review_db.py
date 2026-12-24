@@ -34,6 +34,8 @@ def b(f: Flow, monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(m, "service_session", bids.service_session)
     entitlements.invalidate_cache()
     w = f.w
+    # CI's database starts without the list of modules.
+    w.q("INSERT INTO entitlements.module (module_code, name, billing_model) VALUES ('AUTOBID', 'Autobid', 'flat') ON CONFLICT DO NOTHING")
     w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from) VALUES (%s, 'AUTOBID', now() - interval '1 day')", w.bank)
     w.q("""UPDATE institution."group" SET module_permissions = array_append(module_permissions, 'inst:autobid') WHERE institution_id = %s""", w.bank)
     w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
