@@ -1,0 +1,160 @@
+"""Test requests (db/129): a bank tries its set-up without a client.
+
+Ficium's side of a client is played here: the figures a request comes with, and the answer to the
+offer. Everything between the two is the real thing. Used by the portal (api/test_requests.py)
+and the bank API (api/v1/testing.py), only where TEST_REQUESTS=true.
+"""
+# ruff: noqa: E501  (SQL and what the reference prints read better on one line)
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+
+from .acceptance_effects import after_acceptance
+from .config import settings
+from .problems import Problem
+
+Profile = Literal["strong", "average", "weak"]
+Answer = Literal["accept", "reject", "cancel"]
+
+# What each profile is made of. Debt is a share of income: today, and the most this request adds.
+_PROFILES: dict[str, dict[str, Any]] = {
+    "strong": {"risk_tier": "A", "affordability_score": 88, "age": 41, "years_employed": 12, "today": 5, "after": 25,
+               "employment_type": "permanent", "income_verified": True},
+    "average": {"risk_tier": "B", "affordability_score": 71, "age": 34, "years_employed": 5, "today": 15, "after": 38,
+                "employment_type": "permanent", "income_verified": True},
+    "weak": {"risk_tier": "D", "affordability_score": 39, "age": 23, "years_employed": 1, "today": 30, "after": 62,
+             "employment_type": "contract", "income_verified": False},
+}
+# (amount, months) when the caller names none.
+_USUAL = {"mortgage": (3_000_000, 240), "leasing": (900_000, 84), "business_loan": (1_500_000, 60),
+          "credit_card": (100_000, 36), "savings_plan": (600_000, 60)}
+_YEARLY_RATE = 0.10     # only to give the client a believable income
+
+
+class TestRequestInput(BaseModel):
+    __test__ = False    # not a test class, whatever pytest makes of the name
+    model_config = ConfigDict(extra="forbid")
+    product_type: str = Field(min_length=1, max_length=40, description="One of your products.", examples=["personal_loan"])
+    profile: Profile = Field(default="average", description="How good the client looks: `strong` is tier A, `average` B, `weak` D.", examples=["average"])
+    amount: float | None = Field(default=None, gt=0, le=1e10, allow_inf_nan=False, description="What the client asks for. Left out: a usual amount.", examples=[250000])
+    term_months: int | None = Field(default=None, ge=1, le=480, description="Term in months. Left out: a usual one.", examples=[60])
+    open_hours: int = Field(default=72, ge=1, le=168, description="How long you can bid on it.", examples=[72])
+
+
+class TestAnswerInput(BaseModel):
+    __test__ = False
+    model_config = ConfigDict(extra="forbid")
+    answer: Answer = Field(description="`accept`: the client takes your offer. `reject`: they take another bank's. `cancel`: they no longer want it.", examples=["accept"])
+
+
+def require_available() -> None:
+    if not settings.test_requests:
+        raise Problem(404, "not_found", "Test requests are not available in this environment.")
+
+
+def facts_for(profile: str, amount: float, term_months: int, borrows: bool) -> dict[str, Any]:
+    p = _PROFILES[profile]
+    out: dict[str, Any] = {
+        "ficium_attested": True, "kyc_verified": True, "employment_status": "employed",
+        **{k: p[k] for k in ("risk_tier", "age", "years_employed", "employment_type", "income_verified")}}
+    if not borrows:
+        return {**out, "gross_monthly_income": 85000, "risk_appetite": "moderate", "investment_horizon": "3_5_years"}
+    r = _YEARLY_RATE / 12
+    instalment = amount * r / (1 - (1 + r) ** -term_months)
+    income = round(instalment / (p["after"] - p["today"]) * 100, -2) or 100
+    return {**out, "affordability_score": p["affordability_score"], "gross_monthly_income": income,
+            "has_existing_loans": True, "existing_monthly_repayment": round(income * p["today"] / 100),
+            "dsr_current_pct": p["today"], "dsr_post_pct": p["after"]}
+
+
+def _client(request_id: str) -> dict[str, str]:
+    """Nobody: the address, the number and the document cannot be anyone's."""
+    ref = request_id[:8].upper()
+    return {"full_name": f"Test Client {ref}", "email": f"test-{ref.lower()}@example.com", "phone": "+000 0000 0000",
+            "address": "1 Test Street", "date_of_birth": "1990-01-01", "document_number": f"TEST{ref}"}
+
+
+def _refusal(e: DBAPIError) -> Problem:
+    words = str(getattr(e, "orig", e)).split("\n")[0]
+    if words.startswith("TEST_NOT_FOUND"):
+        return Problem(404, "not_found", "No test request of yours has this id.")
+    if words.startswith("TEST_REFUSED: "):
+        return Problem(409, "conflict", words.removeprefix("TEST_REFUSED: "))
+    if "OFFER_LAPSED" in words:
+        return Problem(409, "conflict", "This offer can no longer be accepted: it has lapsed.")
+    if words.startswith("DEAL_TEMPLATE_MISSING"):
+        return Problem(409, "conflict", "Your bank has no deal workflow for this product.")
+    raise e
+
+
+def by_member(claims: dict[str, Any]) -> dict[str, Any]:
+    return {"actor_id": claims["sub"], "email": claims.get("email"), "role": claims.get("user_role")}
+
+
+def by_key(claims: dict[str, Any]) -> dict[str, Any]:
+    return {"api_key_id": claims["key_id"]}
+
+
+def _audit(conn: Session, institution_id: str, action: str, request_id: str, actor: dict[str, Any], **more: Any) -> None:
+    key = {"api_key_id": actor["api_key_id"]} if "api_key_id" in actor else {}
+    conn.execute(text("""
+        INSERT INTO audit.event (actor_id, actor_type, actor_email, actor_role, institution_id, action, resource_type, resource_id, outcome, metadata)
+        VALUES (CAST(:by AS uuid), :t, :email, :role, CAST(:i AS uuid), :a, 'request', CAST(:r AS uuid), 'success', CAST(:m AS jsonb))
+    """), {"by": actor.get("actor_id"), "t": "api" if key else "member", "email": actor.get("email"), "role": actor.get("role"),
+           "i": institution_id, "a": action, "r": request_id, "m": json.dumps({**key, **more})})
+
+
+def create(conn: Session, institution_id: str, body: TestRequestInput, actor: dict[str, Any]) -> str:
+    """The new request's id. The caller commits, then lets Autobid look at it."""
+    usual_amount, usual_term = _USUAL.get(body.product_type, (500_000, 60))
+    amount, months = body.amount or usual_amount, body.term_months or usual_term
+    borrows = conn.execute(text(
+        "SELECT pricing <> 'pays_customer' FROM catalog.product WHERE id = catalog.product_id_for_app_type(:p)"),
+        {"p": body.product_type}).scalar()
+    try:
+        rid = str(conn.execute(text("""
+            SELECT marketplace.create_test_request(CAST(:i AS uuid), :p, :a, :t, :h, CAST(:f AS jsonb))
+        """), {"i": institution_id, "p": body.product_type, "a": amount, "t": months, "h": body.open_hours,
+               "f": json.dumps(facts_for(body.profile, amount, months, bool(borrows)))}).scalar_one())
+    except DBAPIError as e:
+        raise _refusal(e) from e
+    announce(conn, rid)
+    _audit(conn, institution_id, "test_request.created", rid, actor, profile=body.profile)
+    return rid
+
+
+def announce(conn: Session, request_id: str) -> None:
+    """request.new for every live bank that can bid on it: licensed for the product, and in the
+    request's own market. The same rule as GET /v1/requests. A test only for its own bank."""
+    conn.execute(text("""
+        SELECT institution.queue_webhook_event(pc.institution_id, 'request.new', jsonb_build_object(
+                 'request_id', r.id, 'product_type', r.params ->> 'app_product_type', 'amount', r.amount,
+                 'term_months', r.term_months, 'test', r.test_for IS NOT NULL, 'source', 'integration'))
+          FROM marketplace.request r
+          JOIN institution.product_config pc ON pc.product_id = r.product_id AND pc.enabled
+         WHERE r.id = CAST(:r AS uuid) AND institution.is_live(pc.institution_id)
+           AND (r.test_for IS NULL OR r.test_for = pc.institution_id)
+           AND institution.home_market(pc.institution_id) = r.country
+    """), {"r": request_id})
+
+
+def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answer, actor: dict[str, Any]
+           ) -> dict[str, Any]:
+    rid = str(request_id)
+    try:
+        done = conn.execute(text("""
+            SELECT marketplace.answer_test_request(CAST(:i AS uuid), CAST(:r AS uuid), :a, CAST(:c AS jsonb))
+        """), {"i": institution_id, "r": rid, "a": how, "c": json.dumps(_client(rid))}).scalar_one()
+    except DBAPIError as e:
+        raise _refusal(e) from e
+    if how == "accept":
+        after_acceptance(conn, done, rid, str(done["bid_id"]))      # what a real acceptance sets off
+    _audit(conn, institution_id, f"test_request.{how}", rid, actor)
+    return {"request_id": rid, "answer": how, "bid_id": done.get("bid_id"), "loan_id": done.get("pipeline_id")}

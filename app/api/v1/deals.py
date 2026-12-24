@@ -40,7 +40,7 @@ STAGE_ID = Path(description="The stage the deal is at: `stage_id` in `GET /v1/pi
 _DEAL = """
     SELECT lp.id AS loan_id, lp.bid_id, lp.request_id, lp.status::text AS status,
            coalesce(r.params ->> 'app_product_type', integration.app_type_for_product(p.code)) AS product_type,
-           r.currency::text AS currency, lp.deal_amount, lp.deal_rate, lp.deal_term_months,
+           r.currency::text AS currency, r.test_for IS NOT NULL AS test, lp.deal_amount, lp.deal_rate, lp.deal_term_months,
            lp.started_at, lp.completed_at, lp.closed_at, lp.closed_reason,
            lp.current_stage_id AS stage_id, d.stage_key::text AS stage_key, d.label AS stage_label,
            bk.core_reference

@@ -28,6 +28,8 @@ SCOPES: tuple[Scope, ...] = (
           "Every read is in your audit log."),
     Scope("pipeline:write", "Update deals",
           "Complete stages, record credit decisions and bookings.", True),
+    Scope("tests:write", "Run tests",
+          "Create test requests and answer as their client. Only in the test environment.", True),
     Scope("analytics:read", "Read figures", "Read your bid and deal totals."),
 )
 SCOPE_KEYS = frozenset(s.key for s in SCOPES)

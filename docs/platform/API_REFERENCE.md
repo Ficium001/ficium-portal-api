@@ -286,6 +286,16 @@ Administrators only; new endpoints and changes are approved like keys.
 | `GET` | `/webhooks/deliveries` | — | Every event, to all endpoints or one: what was sent and the receiver's last answer |
 | `DELETE` | `/webhooks/{webhook_id}` | — | Delete an endpoint |
 
+### `app/api/test_requests.py`
+
+Administrators only, and only where `TEST_REQUESTS=true` (db/129). The bank API has the same two writes.
+
+| Method | Path | Module | Description |
+|---|---|---|---|
+| `GET` | `/test-requests` | — | Products a test can be made for, and the tests made so far |
+| `POST` | `/test-requests` | — | Make a request that only this bank sees |
+| `POST` | `/test-requests/{request_id}/answer` | — | Accept, reject or cancel, as its client |
+
 ### `app/api/entitlements.py`
 
 | Method | Path | Module | Description |

@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from ..core import autobid_engine
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.test_requests import announce
 
 log = structlog.get_logger()
 router = APIRouter(prefix="/integration/v1", tags=["integration"])
@@ -137,22 +138,8 @@ def _record_and_apply(envelope: dict[str, Any]) -> tuple[str, bool]:
         if outcome == "apply":
             is_new = bool(HANDLERS[envelope["type"]](s, envelope))
             if is_new:
-                _queue_new_request(s, envelope["aggregate_id"])
+                announce(s, envelope["aggregate_id"])
     return outcome, is_new
-
-
-def _queue_new_request(s: Session, request_id: str) -> None:
-    """request.new for every live bank that can bid on it: licensed for the product, and in the
-    request's own market. The same rule as GET /v1/requests."""
-    s.execute(text("""
-        SELECT institution.queue_webhook_event(pc.institution_id, 'request.new', jsonb_build_object(
-                 'request_id', r.id, 'product_type', r.params ->> 'app_product_type', 'amount', r.amount,
-                 'term_months', r.term_months, 'source', 'integration'))
-          FROM marketplace.request r
-          JOIN institution.product_config pc ON pc.product_id = r.product_id AND pc.enabled
-         WHERE r.id = CAST(:r AS uuid) AND institution.is_live(pc.institution_id)
-           AND institution.home_market(pc.institution_id) = r.country
-    """), {"r": request_id})
 
 
 def _err(status: int, code: str, detail: str = "") -> JSONResponse:

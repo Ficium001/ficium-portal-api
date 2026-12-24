@@ -32,6 +32,7 @@ FIELDS: dict[str, tuple[Any, str]] = {
     "product_type": ("personal_loan", "Product type."),
     "amount": (250000, "Amount asked for."),
     "term_months": (60, "Term in months."),
+    "test": (False, "True for a test request of your own."),
     "reason": ("Outside our lending policy", "Why, in the words of your colleague or system."),
     "deal_amount": (250000, "Amount agreed."),
     "deal_rate": (0.085, "Yearly rate agreed, as a fraction."),
@@ -81,7 +82,7 @@ CATALOG: tuple[WebhookEvent, ...] = (
     # Marketplace
     WebhookEvent("request.new", "Marketplace", "New request",
                  "A client posted a request you can bid on.",
-                 ("request_id", "product_type", "amount", "term_months")),
+                 ("request_id", "product_type", "amount", "term_months", "test")),
     WebhookEvent("request.rejected", "Marketplace", "Request declined",
                  "Your bank declined a request.",
                  ("request_id", "reason")),

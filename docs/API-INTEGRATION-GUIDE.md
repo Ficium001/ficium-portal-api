@@ -34,6 +34,7 @@ languages and a form to try each call. As a file for Postman or a client generat
 | `pipeline:read` | Read your deals: terms, stages, documents asked for, credit decisions, bookings |
 | `clients:read` | Read who the client is, once they accepted your bid. **Personal data** |
 | `pipeline:write` | Complete deal stages, record credit decisions and bookings |
+| `tests:write` | Create test requests and answer as their client (UAT only) |
 | `analytics:read` | Read your totals |
 
 Use one key per system, with only the scopes it needs. A key works for a year at most; choose less
@@ -336,7 +337,7 @@ Each has `event_id`, `event_type` and `occurred_at`, then:
 
 | Event | When | Fields |
 |---|---|---|
-| `request.new` | A client posted a request you can bid on | `request_id`, `product_type`, `amount`, `term_months` |
+| `request.new` | A client posted a request you can bid on | `request_id`, `product_type`, `amount`, `term_months`, `test` (true for your own test request) |
 | `request.rejected` | Your bank declined a request | `request_id`, `reason` |
 | `bid.accepted` | A client accepted your bid | `bid_id`, `request_id`, `loan_id`, `stage_id`, `deal_amount`, `deal_rate` (a fraction), `deal_term_months` |
 | `bid.rejected` | Another bank was chosen, the request closed, or your bid lapsed | `bid_id`, `request_id`, `reason` |
@@ -360,7 +361,27 @@ Ficium never puts a client's name, contact details or documents in an event. `no
 
 ---
 
+## Test without a client
+
+In UAT you play the client yourself, so you can run your integration from the request to the booking
+as often as you like. In the portal: **Setup > Test requests**. By API, with the `tests:write` scope:
+
+1. `POST /v1/test-requests` makes a request that looks like a client's: `strong`, `average` or `weak`.
+   Your webhook gets `request.new`, and your Autobid rules look at it.
+2. Bid on it as you would on any other.
+3. `POST /v1/test-requests/{request_id}/answer` with `accept` starts the deal and sends `bid.accepted`
+   and `identity.revealed`, with an invented client to read. `reject` and `cancel` send `bid.rejected`.
+4. Move the deal through its stages and record the booking.
+
+Only your bank sees these requests. They carry `"test": true`, their reference starts with `TEST-`, no
+client is told, no fee is charged and no market figure counts them. They do count towards your own
+limits, reports and Autobid's daily caps. You can have 50 open at a time.
+
+---
+
 ## Before go-live
+
+- [ ] A test request went from `request.new` to a booking without anyone touching it
 
 - [ ] Keys and secrets are in a vault, one key per system
 - [ ] Webhook signatures and timestamps are checked, on the raw body

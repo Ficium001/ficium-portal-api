@@ -76,7 +76,9 @@ _ELIGIBLE_SQL = """
        AND institution.is_live(c.institution_id)
        -- Its own country only (db/111); the bid guard refuses anything else anyway.
        AND institution.home_market(c.institution_id) =
-           (SELECT r.country FROM marketplace.request r WHERE r.id = CAST(:rid AS uuid))
+           (SELECT r.country FROM marketplace.request r WHERE r.id = CAST(:rid AS uuid)
+             -- A test request is its own bank's only (db/129).
+             AND (r.test_for IS NULL OR r.test_for = c.institution_id))
        -- product_codes picks what goes to the bank's own decision engine. In rules mode the
        -- rules name their products, so it does not apply (the portal hides it there).
        AND (c.decision_mode = 'rules' OR c.product_codes IS NULL
@@ -452,7 +454,7 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
     }
     if engine:
         bid_detail["engine"] = engine
-    return _act(cfg, rid, priced, rule, ids, bid_detail)
+    return _act(cfg, rid, priced, rule, ids, bid_detail, test=bool(obj.get("test")))
 
 
 def _db_words(e: DBAPIError) -> str:
@@ -467,6 +469,7 @@ def _act(
     rule: dict[str, Any] | None,
     ids: dict[str, Any],
     detail: dict[str, Any],
+    test: bool = False,
 ) -> Outcome:
     iid = str(cfg["institution_id"])
     with service_session() as conn:
@@ -568,14 +571,15 @@ def _act(
             )
 
         _bump_exposure(conn, iid, bids_today + 1, amount_today + priced.amount)
-        record_usage(
-            conn,
-            institution_id=iid,
-            module_code=MODULE,
-            unit="executed_bid",
-            idempotency_key=f"autobid:{iid}:{rid}",
-            metadata={"outcome": o.outcome, "rule_version_id": ids.get("rule_version_id")},
-        )
+        if not test:                 # a test is not billed
+            record_usage(
+                conn,
+                institution_id=iid,
+                module_code=MODULE,
+                unit="executed_bid",
+                idempotency_key=f"autobid:{iid}:{rid}",
+                metadata={"outcome": o.outcome, "rule_version_id": ids.get("rule_version_id")},
+            )
         _log(conn, rid, o)
         return o
 
@@ -657,6 +661,7 @@ _SWEEP_SQL = """
          SELECT 1 FROM autobid.institution_config c
           WHERE c.enabled
             AND institution.is_live(c.institution_id)
+            AND (r.test_for IS NULL OR r.test_for = c.institution_id)
             AND NOT EXISTS (SELECT 1 FROM autobid.claim k
                              WHERE k.institution_id = c.institution_id AND k.request_id = r.id))
      ORDER BY r.created_at
