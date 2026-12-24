@@ -7,6 +7,7 @@ borrower database. OFF unless INTEGRATION_ACCEPTANCE_ENABLED=true, and signed wi
 Order of checks: enabled -> signature -> Idempotency-Key -> contract -> (one transaction, serialised per key)
 replay? -> request exists -> caller owns it (secret-keyed anonymous id from the step 3 shadow) -> still open ->
 marketplace.accept_bid() (the same atomic function the legacy endpoint uses) -> contract response -> log.
+An on-premise bank gets the client in its own database, in the same transaction (core/onprem/keep.py).
 Side effects (bank notification + webhooks) run once, only on the first successful call.
 """
 
@@ -27,6 +28,8 @@ from sqlalchemy.exc import DBAPIError
 from ..core.acceptance_effects import after_acceptance
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.onprem import keep
+from ..core.onprem.queue import BankStoreError
 
 router = APIRouter(prefix="/integration/v1", tags=["integration"])
 
@@ -88,6 +91,11 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
         "date_of_birth": ri.get("date_of_birth"),
         "document_number": ri.get("document_number"),
     }
+    bid = conn.execute(
+        text("SELECT institution_id FROM marketplace.bid WHERE id = CAST(:b AS uuid) AND request_id = CAST(:r AS uuid)"),
+        {"b": body["bid_id"], "r": body["request_id"]},
+    ).fetchone()
+    stored, at_bank = keep.client(conn, bid.institution_id, body["request_id"], phase2) if bid else (phase2, None)
     try:
         with conn.begin_nested():
             res = conn.execute(
@@ -99,7 +107,7 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
                     "rid": body["request_id"],
                     "bid": body["bid_id"],
                     "cons": str(row.consumer_id),
-                    "p": json.dumps(phase2),
+                    "p": json.dumps(stored),
                 },
             ).scalar_one()
     except DBAPIError as exc:
@@ -108,6 +116,9 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
         return 409, _e("bid_not_acceptable", str(getattr(exc, "orig", exc))[:300]), None
 
     result = dict(res)
+    if at_bank and not result["repeat"]:
+        keep.send_client(conn, bid.institution_id, at_bank, phase2, request_id=body["request_id"], bid_id=body["bid_id"],
+                         deal_id=result["pipeline_id"])
     response = _contract_response(body, result)
     # Never answer outside the contract. Raising here rolls back the whole transaction,
     # including the acceptance itself.
@@ -173,7 +184,11 @@ async def create_acceptance(request: Request) -> JSONResponse:
     except (ValueError, fc.ContractError) as e:
         return JSONResponse(status_code=422, content=_e("contract_violation", str(e)[:500]))
 
-    status, payload = await asyncio.to_thread(
-        _accept, idem, hashlib.sha256(raw).hexdigest(), body
-    )
+    try:
+        status, payload = await asyncio.to_thread(
+            _accept, idem, hashlib.sha256(raw).hexdigest(), body
+        )
+    except BankStoreError:
+        # Its connector was stopped after it bid. Nothing was stored, this answer neither: the same call works later.
+        return JSONResponse(status_code=503, content=_e("bank_not_ready", "This bank cannot take an acceptance right now."))
     return JSONResponse(status_code=status, content=json.loads(json.dumps(payload, default=str)))

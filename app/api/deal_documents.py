@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 
 from ..core.aio import run_async
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.storage import storage_signed_upload_url, storage_signed_url
 from ..deps import current_claims, may, require_module, require_permission
 from .pipeline import queue_stage_changed
@@ -127,10 +128,9 @@ def _safe_ext(name: str) -> str:
     return ext if re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
 
 
-def _is_own_file(path: str, iid: str, pid: str, doc_id: str) -> bool:
+def _is_own_file(path: str, prefix: str) -> bool:
     """Exactly the shape upload-url hands out — no '..', no extra folders."""
-    return re.fullmatch(re.escape(_prefix(iid, pid, doc_id)) + _UUID + r"\.[a-z0-9]{1,8}",
-                        path) is not None
+    return re.fullmatch(re.escape(prefix) + _UUID + r"\.[a-z0-9]{1,8}", path) is not None
 
 
 # ── Deal checklist ────────────────────────────────────────────────────────────
@@ -184,10 +184,11 @@ def deal_document_upload_url(
         raise HTTPException(status_code=422, detail="Files must be under 20 MB.")
     with service_session() as conn:
         doc = _doc(conn, iid, pipeline_id, doc_id)
+        prefix = keep.path(conn, iid, _prefix(iid, pipeline_id, doc_id))
     if doc["status"] == "verified":
         raise HTTPException(status_code=409, detail=_ERRORS["DOC_ALREADY_VERIFIED"][1])
-    ext = _safe_ext(str(body.get("file_name") or "file"))
-    return run_async(storage_signed_upload_url, f"{_prefix(iid, pipeline_id, doc_id)}{uuid.uuid4()}.{ext}")
+    name = str(body.get("file_name") or "file")[:200]
+    return run_async(storage_signed_upload_url, f"{prefix}{uuid.uuid4()}.{_safe_ext(name)}", file_name=name)
 
 
 def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -> dict:
@@ -198,10 +199,14 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
             raise HTTPException(status_code=403, detail=(
                 "This is a condition of the credit approval. Only someone with access to "
                 "Credit decisions can waive it."))
+        path, note = body.get("storage_path"), body.get("note")
+        name = str(body["file_name"])[:200] if body.get("file_name") else None
         if action == "receive":
-            path = str(body.get("storage_path") or "")
-            if not _is_own_file(path, iid, pipeline_id, doc_id):
+            if not _is_own_file(str(path or ""), keep.path(conn, iid, _prefix(iid, pipeline_id, doc_id))):
                 raise HTTPException(status_code=422, detail="That file doesn't belong to this document.")
+            name = keep.file_name(conn, iid, path, name, deal_id=pipeline_id)
+        elif action == "verify":        # the note of the other two goes to the client
+            note = keep.text(conn, iid, "document note", note, deal=pipeline_id)
         try:
             result = conn.execute(text("""
                 SELECT marketplace.deal_document_act(
@@ -209,8 +214,7 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
                     :path, :fname, :mime, :size) AS r
             """), {
                 "d": doc_id, "iid": iid, "action": action, "uid": uid,
-                "note": body.get("note"), "path": body.get("storage_path"),
-                "fname": (str(body["file_name"])[:200] if body.get("file_name") else None),
+                "note": note, "path": path, "fname": name,
                 "mime": body.get("mime_type"), "size": body.get("file_size"),
             }).scalar_one()
         except Exception as exc:  # noqa: BLE001 — mapped below
@@ -228,8 +232,7 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
                     CAST(:meta AS jsonb))
         """), {"uid": uid, "email": claims.get("email"), "role": claims.get("user_role"),
                "iid": iid, "action": f"deal_document.{action}", "d": doc_id,
-               "meta": json.dumps({"pipeline_id": pipeline_id, "note": body.get("note"),
-                                   "file_name": body.get("file_name")})})
+               "meta": json.dumps({"pipeline_id": pipeline_id, "note": note, "file_name": name})})
         if result.get("deal_completed"):     # it was the last open condition (db/122)
             stage_id = conn.execute(text("""
                 SELECT current_stage_id::text FROM marketplace.loan_pipeline WHERE id = CAST(:p AS uuid)

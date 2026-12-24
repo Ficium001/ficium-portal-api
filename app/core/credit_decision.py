@@ -29,6 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from .onprem import keep
 from .webhooks import queue_event
 
 log = structlog.get_logger()
@@ -131,6 +132,10 @@ def record_decision(
 ) -> dict[str, Any]:
     """Record an external credit decision, with its audit entry and webhook events, in one
     transaction."""
+    body = body.model_copy(update={
+        "external_reference": keep.text(conn, institution_id, "credit reference", body.external_reference, deal=pipeline_id),
+        "conditions": keep.inside(conn, institution_id, "credit condition", body.conditions, deal=pipeline_id),
+        "reason": keep.text(conn, institution_id, "credit reason", body.reason, deal=pipeline_id, least=5)})
     try:
         result = conn.execute(
             text("""

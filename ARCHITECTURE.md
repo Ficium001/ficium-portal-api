@@ -218,7 +218,20 @@ Bid window close:
 
 ## 9. Portability (non-Supabase deployments)
 
-For client-cloud or on-prem Postgres, run `db/000_auth_shim.sql` before Portal migrations. It recreates `auth.uid()`, `auth.jwt()`, `auth.role()`, and the `authenticated`/`anon` roles so RLS policies work unchanged on any Postgres. Do **not** run on Supabase — the platform owns those objects there.
+An on-premise bank does not get a copy of this service. It runs `connector/` beside its own database,
+whatever make that is, and its clients are only there (`app/core/onprem/`, ficium-infra ADR 0010):
+
+```
+a client accepts   -> keep.client(): a reference is stored here, the client is queued for the bank, sealed
+the connector      -> POST /connector/v1/poll, stores it, says done; our sealed copy is deleted
+a screen opens     -> the route answers with references -> FillAnswers asks the connector once -> real values
+```
+
+A route that stores something about a client calls `keep.text()`, `keep.file_name()` or `keep.path()`; one that
+uses a value here (a letter, an email) calls `filling.fill()`. JSON answers are filled by themselves. If a route
+forgets, the database refuses the plain value (`institution.only_references`, db/130).
+
+For a client-cloud Postgres, run `db/000_auth_shim.sql` before Portal migrations. It recreates `auth.uid()`, `auth.jwt()`, `auth.role()`, and the `authenticated`/`anon` roles so RLS policies work unchanged on any Postgres. Do **not** run on Supabase — the platform owns those objects there.
 
 ---
 

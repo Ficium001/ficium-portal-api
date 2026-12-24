@@ -45,12 +45,15 @@ from ..core.aio import run_async
 from ..core.client_ip import client_ip
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.onprem import keep, refs
+from ..core.onprem.filling import filled
+from ..core.onprem.queue import BankStoreError
 from ..core.ratelimit import limiter
 from ..core.storage import storage_download as _storage_download
 from ..core.storage import storage_signed_url as _storage_signed_url
 from ..core.storage import storage_upload as _storage_upload
 from ..deps import current_claims as get_claims
-from ..deps import refuse_viewer, service_conn, tenant_conn
+from ..deps import for_the_bank, refuse_viewer, service_conn, tenant_conn
 
 
 def _row_or_500(row: Row[Any] | None, context: str) -> Row[Any]:
@@ -183,6 +186,11 @@ def create_envelope(
         if derived:
             body["entity_type"] = derived
 
+    # An on-premise bank: the letter comes from its database, and the client's name and address are
+    # stored here as references only. The two emails need them in words.
+    if keep.keeps_own(conn, iid) and not str(body["document_path"]).startswith(refs.PATH):
+        raise HTTPException(status_code=422, detail="Choose a letter made here from one of your templates.")
+    client_name, client_email = filled([body["borrower_name"], body["borrower_email"]], iid)
     doc = run_async(_storage_download, body["document_path"])
     doc_hash = hashlib.sha256(doc).hexdigest()
 
@@ -190,7 +198,8 @@ def create_envelope(
     c_raw, c_hash = _new_token()
     signers = [
         {"party": "borrower", "sign_order": 1,
-         "display_name": body["borrower_name"], "email": body["borrower_email"],
+         "display_name": keep.text(conn, iid, "signer name", body["borrower_name"], deal=body["entity_id"]),
+         "email": keep.text(conn, iid, "signer email", body["borrower_email"], deal=body["entity_id"]),
          "user_ref": str(body.get("borrower_ref") or ""), "token_sha256": b_hash},
         {"party": "institution", "sign_order": 2,
          "display_name": body["countersigner_name"], "email": body["countersigner_email"],
@@ -228,7 +237,7 @@ def create_envelope(
     ), {"id": env_id})
     conn.execute(text(
         "SELECT institution.esign_append_event(:id, NULL, 'sent', CAST(:d AS jsonb))"
-    ), {"id": env_id, "d": json.dumps({"to": body["borrower_email"]})})
+    ), {"id": env_id, "d": json.dumps({"to": signers[0]["email"]})})
 
     # Email first, commit after: an envelope is only 'sent' if both emails left.
     # On failure the transaction is rolled back and the officer gets a 502.
@@ -238,8 +247,8 @@ def create_envelope(
     try:
         run_async(
             _send_email,
-            body["borrower_email"], f"Action required: sign {body['title']}",
-            f"<p>Dear {_e(body['borrower_name'])},</p>"
+            client_email, f"Action required: sign {body['title']}",
+            f"<p>Dear {_e(client_name)},</p>"
             f"<p>Please review and sign: <a href='{base}/sign/{b_raw}'>{title}</a>."
             f" This link expires in {ttl} hours.</p>",
         )
@@ -339,27 +348,38 @@ def _signer_by_token(conn: Session, raw_token: str):
         SELECT sg.id, sg.envelope_id, sg.party, sg.sign_order, sg.display_name,
                sg.status, sg.otp_verified_at, sg.email,
                e.title, e.status AS envelope_status, e.expires_at,
-               e.document_path, e.institution_id
+               e.document_path, e.institution_id, e.entity_id
         FROM institution.esign_signer sg
         JOIN institution.esign_envelope e ON e.id = sg.envelope_id
         WHERE sg.token_sha256 = :h
     """), {"h": token_hash}).fetchone()
 
 
-def _live_signer(conn: Session, token: str):
+def _live_signer(conn: Session, token: str, request: Request):
     s = _signer_by_token(conn, token)
     if s is None:
         raise HTTPException(status_code=404, detail="Invalid or expired signing link.")
     if s.envelope_status in ("voided", "expired", "declined"):
         raise HTTPException(status_code=410, detail=f"Envelope is {s.envelope_status}.")
+    if keep.keeps_own(conn, s.institution_id):
+        for_the_bank(request, refs.Caller(str(s.institution_id), str(s.id), None, "signing link"))
     return s
+
+
+def _of_signer(s: Row[Any], value: str) -> str:
+    """The signer's name or address. An on-premise bank keeps them itself; the refusal is for a client."""
+    try:
+        return str(filled(value, s.institution_id))
+    except BankStoreError as e:
+        raise HTTPException(status_code=503, headers={"Retry-After": "60"},
+                            detail="The bank's system does not answer right now. Try again in a few minutes.") from e
 
 
 @router.get("/public/{token}")
 def ceremony_state(
     token: str, request: Request, conn: Session = Depends(service_conn)
 ) -> dict:
-    s = _live_signer(conn, token)
+    s = _live_signer(conn, token, request)
     if s.status == "pending":
         conn.execute(text(
             "UPDATE institution.esign_signer SET status = 'viewed' WHERE id = :id"
@@ -372,7 +392,7 @@ def ceremony_state(
     conn.commit()
     doc_url = run_async(_storage_signed_url, s.document_path)
     return {
-        "title": s.title, "party": s.party, "display_name": s.display_name,
+        "title": s.title, "party": s.party, "display_name": _of_signer(s, s.display_name),
         "signer_status": s.status, "envelope_status": s.envelope_status,
         "expires_at": s.expires_at.isoformat(), "document_url": doc_url,
         "otp_verified": s.otp_verified_at is not None,
@@ -384,7 +404,7 @@ def ceremony_state(
 def request_otp(
     token: str, request: Request, response: Response, conn: Session = Depends(service_conn),
 ) -> dict:
-    s = _live_signer(conn, token)
+    s = _live_signer(conn, token, request)
     if s.status == "signed":
         raise HTTPException(status_code=409, detail="Already signed.")
     sent = conn.execute(text("""
@@ -393,6 +413,7 @@ def request_otp(
     """), {"s": s.id}).fetchone()
     if sent is not None and int(sent.n) >= OTP_MAX_SENDS_PER_HOUR:
         raise HTTPException(status_code=429, detail="Too many codes requested. Try again in an hour.")
+    to, name = _of_signer(s, s.email), _of_signer(s, s.display_name)
     otp = f"{secrets.randbelow(1_000_000):06d}"
     conn.execute(text("""
         UPDATE institution.esign_signer
@@ -407,8 +428,8 @@ def request_otp(
     try:
         run_async(
             _send_email,
-            s.email, "Your Ficium signing code",
-            f"<p>Dear {_e(s.display_name)},</p><p>Your one-time signing code is "
+            to, "Your Ficium signing code",
+            f"<p>Dear {_e(name)},</p><p>Your one-time signing code is "
             f"<strong>{otp}</strong>. It expires in {OTP_TTL_MIN} minutes.</p>",
         )
     except EmailNotSent as e:
@@ -422,7 +443,7 @@ def verify_otp(
     token: str, request: Request, response: Response,
     body: dict = Body(...), conn: Session = Depends(service_conn),
 ) -> dict:
-    s = _live_signer(conn, token)
+    s = _live_signer(conn, token, request)
     otp = (body.get("otp") or "").strip()
     row = conn.execute(text("""
         SELECT otp_hash, otp_expires_at, otp_attempts
@@ -464,7 +485,7 @@ def verify_otp(
 def sign(
     token: str, request: Request, conn: Session = Depends(service_conn)
 ) -> dict:
-    s = _live_signer(conn, token)
+    s = _live_signer(conn, token, request)
     try:
         row = conn.execute(text(
             "SELECT institution.esign_sign(:id, CAST(:ip AS inet), :ua) AS status"
@@ -487,7 +508,14 @@ def sign(
     status = row.status
     conn.commit()
     if status == "completed":
-        _seal(conn, str(s.envelope_id))
+        try:
+            _seal(conn, str(s.envelope_id))
+        except (BankStoreError, HTTPException):
+            if not keep.keeps_own(conn, s.institution_id):
+                raise
+            # Signed is signed. seal_late() makes the sealed copy once the bank's database is back.
+            conn.rollback()
+            log.warning("esign_sealed_later", envelope_id=str(s.envelope_id))
     return {"envelope_status": status}
 
 
@@ -496,10 +524,11 @@ def decline(
     token: str, request: Request,
     body: dict = Body(...), conn: Session = Depends(service_conn),
 ) -> dict:
-    s = _live_signer(conn, token)
+    s = _live_signer(conn, token, request)
     reason = (body.get("reason") or "").strip()
     if len(reason) < 3:
         raise HTTPException(status_code=422, detail="A brief reason is required.")
+    reason = keep.text(conn, s.institution_id, "signature declined", reason, deal=s.entity_id) or ""
     conn.execute(text(
         "SELECT institution.esign_decline(:id, :reason, CAST(:ip AS inet), :ua)"
     ), {"id": s.id, "reason": reason, "ip": client_ip(request) or "0.0.0.0",
@@ -510,20 +539,43 @@ def decline(
 
 # ── sealing ──────────────────────────────────────────────────────────────────
 
+def seal_late() -> int:
+    """Seal what everybody signed while an on-premise bank's database could not be reached. Called every
+    minute (core/onprem/upkeep.py)."""
+    with service_session() as conn:
+        late = conn.execute(text("""
+            SELECT e.id::text FROM institution.esign_envelope e JOIN institution.institution i ON i.id = e.institution_id
+             WHERE e.status = 'completed' AND e.sealed_path IS NULL AND i.deployment_model = 'on_prem'
+             ORDER BY e.completed_at LIMIT 20
+        """)).scalars().all()
+    done = 0
+    for envelope_id in late:
+        try:
+            with service_session() as conn:
+                _seal(conn, envelope_id)
+            done += 1
+        except (BankStoreError, HTTPException) as e:
+            log.warning("esign_not_sealed_yet", envelope_id=envelope_id, reason=str(e))
+    return done
+
+
 def _seal(conn: Session, envelope_id: str) -> None:
-    """Append the audit certificate page and store the sealed PDF + its hash."""
+    """Append the audit certificate page and store the sealed PDF + its hash. Once: whoever comes
+    second waits for the first and leaves it."""
     from pypdf import PdfReader, PdfWriter
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
     from reportlab.pdfgen import canvas
 
     env = _row_or_500(conn.execute(text(
-        "SELECT * FROM institution.esign_envelope WHERE id = :id"
+        "SELECT * FROM institution.esign_envelope WHERE id = :id FOR UPDATE"
     ), {"id": envelope_id}).fetchone(), "esign_seal_envelope")
-    signers = conn.execute(text("""
+    if env.sealed_path:
+        return
+    signers = filled([dict(r) for r in conn.execute(text("""
         SELECT sign_order, display_name, email, party, signed_at, signed_ip
         FROM institution.esign_signer WHERE envelope_id = :id ORDER BY sign_order
-    """), {"id": envelope_id}).fetchall()
+    """), {"id": envelope_id}).mappings()], env.institution_id)
     events = conn.execute(text("""
         SELECT event, created_at, hash FROM institution.esign_event
         WHERE envelope_id = :id ORDER BY id
@@ -554,8 +606,8 @@ def _seal(conn: Session, envelope_id: str) -> None:
     y -= 3 * mm
     line("Signers", 11, 7 * mm, bold=True)
     for s in signers:
-        line(f"{s.sign_order}. {s.display_name} <{s.email}> — {s.party} — "
-             f"signed {s.signed_at} — IP {s.signed_ip}")
+        line(f"{s['sign_order']}. {s['display_name']} <{s['email']}> — {s['party']} — "
+             f"signed {s['signed_at']} — IP {s['signed_ip']}")
     y -= 3 * mm
     line("Event trail (hash-chained)", 11, 7 * mm, bold=True)
     for e in events:
@@ -578,6 +630,8 @@ def _seal(conn: Session, envelope_id: str) -> None:
     sealed = out.getvalue()
     sealed_hash = hashlib.sha256(sealed).hexdigest()
     sealed_path = f"esign/sealed/{envelope_id}.pdf"
+    if keep.keeps_own(conn, env.institution_id):    # a file there never changes, so its name says what is in it
+        sealed_path = keep.path(conn, env.institution_id, f"esign/sealed/{envelope_id}-{sealed_hash[:16]}.pdf")
 
     run_async(_storage_upload, sealed_path, sealed, "application/pdf")
     conn.execute(text("""

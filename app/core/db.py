@@ -39,7 +39,7 @@ import os
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from sqlalchemy import TextClause, create_engine, event, text
@@ -50,7 +50,7 @@ from .config import settings
 
 log = structlog.get_logger()
 
-# Two pools, so that a request can never wait for itself.
+# Pools, so that a request can never wait for itself.
 #   held   connections a dependency keeps for a whole request (tenant_conn, service_conn).
 #          At most one per slot; take_slot() waits for a slot on the event loop, so a
 #          waiting request keeps no worker thread and those that hold a connection always
@@ -58,9 +58,14 @@ log = structlog.get_logger()
 #   short  sessions opened and closed inside one function. A request that already holds a
 #          connection takes these too (audit, four-eyes, webhooks): out of one shared pool,
 #          enough requests doing that at once would each hold one and wait for another.
+#   bank   what goes to and from the connectors of on-premise banks (core/onprem/queue.py) and
+#          nothing else: one slow connector cannot use up what the other banks' requests need.
+Pool = Literal["held", "short", "bank"]
+BANK_POOL = 4
 _engines: list[Engine] = []
 _held: sessionmaker | None = None
 _short: sessionmaker | None = None
+_bank: sessionmaker | None = None
 _slots: asyncio.Semaphore | None = None
 SLOT_WAIT_S = 10.0
 
@@ -127,7 +132,7 @@ def _make_engine(tls: dict[str, str], size: int) -> Engine:
 
 
 def init_pool() -> None:
-    global _held, _short, _slots
+    global _held, _short, _bank, _slots
     if _engines:
         return
     tls = ssl_connect_args(settings.db_ssl_root_cert, settings.db_sslmode)
@@ -136,25 +141,25 @@ def init_pool() -> None:
                     detail="Portal DB server certificate is not checked: set DB_SSL_ROOT_CERT")
     total = max(settings.db_pool_max, 2)
     held, short = total // 2, total - total // 2
-    _engines[:] = [_make_engine(tls, held), _make_engine(tls, short)]
-    _held = sessionmaker(bind=_engines[0], autocommit=False, autoflush=False)
-    _short = sessionmaker(bind=_engines[1], autocommit=False, autoflush=False)
+    _engines[:] = [_make_engine(tls, size) for size in (held, short, BANK_POOL)]
+    _held, _short, _bank = (
+        sessionmaker(bind=e, autocommit=False, autoflush=False) for e in _engines)
     _slots = asyncio.Semaphore(held)
     log.info("db_pool_ready", held=held, short=short, sslmode=tls["sslmode"])
 
 
 def close_pool() -> None:
-    global _held, _short, _slots
+    global _held, _short, _bank, _slots
     if _engines:
         for engine in _engines:
             engine.dispose()
         _engines.clear()
-        _held = _short = _slots = None
+        _held = _short = _bank = _slots = None
         log.info("db_pool_closed")
 
 
-def _session_or_raise(held: bool = False) -> sessionmaker:
-    maker = _held if held else _short
+def _session_or_raise(pool: Pool) -> sessionmaker:
+    maker = {"held": _held, "short": _short, "bank": _bank}[pool]
     if maker is None:
         raise RuntimeError("DB pool not initialised — call init_pool() at startup.")
     return maker
@@ -187,7 +192,7 @@ _AS_SERVICE = text(f"SELECT set_config('role', 'portal_service', true), {_CLEAN}
 
 
 @contextmanager
-def _session(held: bool, take_role: TextClause, params: dict[str, Any]) -> Generator[Session]:
+def _session(pool: Pool, take_role: TextClause, params: dict[str, Any]) -> Generator[Session]:
     """A session that takes its role at the start of every transaction.
 
     The role lasts for one transaction (SET LOCAL), which keeps it from leaking to the next user
@@ -195,7 +200,7 @@ def _session(held: bool, take_role: TextClause, params: dict[str, Any]) -> Gener
     and carries on keeps its caller's rights, and no statement ever runs without a role. It used
     to be taken once, when the session was opened; whatever came after a commit then failed
     ("permission denied"), so a document signed by everyone was never sealed."""
-    session = _session_or_raise(held)()
+    session = _session_or_raise(pool)()
 
     @event.listens_for(session, "after_begin")
     def _take_role(_session: Session, tx: SessionTransaction, connection: Connection) -> None:
@@ -231,7 +236,7 @@ def tenant_session(claims: dict[str, Any], *, held: bool = False) -> Generator[S
     bypass RLS uses service_session() instead.
     """
     claims_json = json.dumps(claims, separators=(",", ":"))
-    with _session(held, _AS_TENANT, {"c": claims_json}) as session:
+    with _session("held" if held else "short", _AS_TENANT, {"c": claims_json}) as session:
         yield session
 
 
@@ -244,5 +249,12 @@ def service_session(*, held: bool = False) -> Generator[Session]:
     bypasses RLS, but owns nothing and cannot change structure. The login
     (portal_api) holds no rights of its own.
     """
-    with _session(held, _AS_SERVICE, {}) as session:
+    with _session("held" if held else "short", _AS_SERVICE, {}) as session:
+        yield session
+
+
+@contextmanager
+def connector_session() -> Generator[Session]:
+    """service_session() on connections of its own, for core/onprem/ (see the pools above)."""
+    with _session("bank", _AS_SERVICE, {}) as session:
         yield session

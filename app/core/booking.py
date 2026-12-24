@@ -38,6 +38,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from .onprem import keep
 from .webhooks import queue_event
 
 log = structlog.get_logger()
@@ -166,6 +167,9 @@ def record_booking(
 ) -> dict[str, Any]:
     """Record (or correct) the booking, with its audit entry, notification and webhook event,
     in one transaction."""
+    body = body.model_copy(update={
+        "core_reference": keep.number(conn, institution_id, "core reference", body.core_reference, deal=pipeline_id),
+        "notes": keep.text(conn, institution_id, "booking note", body.notes, deal=pipeline_id)})
     try:
         result = conn.execute(
             text("""
@@ -259,6 +263,8 @@ def record_closure(
 ) -> dict[str, Any]:
     """Record that the booked account ended. Any clawback is Ficium-side only:
     it goes to the audit trail, not back to the bank's caller."""
+    body = body.model_copy(update={
+        "reason": keep.text(conn, institution_id, "closing reason", body.reason, deal=pipeline_id, least=5)})
     try:
         result = conn.execute(
             text("""

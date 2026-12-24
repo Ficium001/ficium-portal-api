@@ -5,6 +5,7 @@ sqlalchemy[asyncio]==2.0.58
 pydantic==2.14.4
 pydantic-settings==2.16.3
 PyJWT[crypto]==2.15.1  # replaces python-jose (unmaintained; PYSEC-2026-4298)
+cryptography==51.0.1  # core/sealed.py, and HPKE for on-premise banks (core/onprem/wire.py)
 httpx==0.29.0
 structlog==26.1.0
 slowapi==0.1.10

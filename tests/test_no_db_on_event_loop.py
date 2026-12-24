@@ -19,7 +19,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parents[1] / "app"
 # What touching the database looks like in this code base.
 SESSION_CALLS = {"execute", "commit", "rollback", "scalars"}
-OPENS = {"service_session", "tenant_session", "_svc"}
+OPENS = {"service_session", "tenant_session", "connector_session", "_svc"}
 # These only name the session; _held() opens it in a worker thread.
 HANDED_OVER = {("deps.py", "tenant_conn"), ("deps.py", "service_conn")}
 Fn = ast.FunctionDef | ast.AsyncFunctionDef

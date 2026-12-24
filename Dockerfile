@@ -12,8 +12,9 @@ RUN (cd vendor && sha256sum -c SHA256SUMS) && pip install --no-cache-dir -r requ
 
 COPY app ./app
 COPY db ./db
-# /v1/docs shows the guide (app/api/v1/reference.py).
+# /v1/docs shows the guides (app/api/v1/reference.py).
 COPY docs/API-INTEGRATION-GUIDE.md ./docs/
+COPY connector/README.md connector/compose.yaml ./connector/
 
 # Run unprivileged. LibreOffice (docx -> pdf) needs a writable HOME for its profile.
 RUN useradd --system --uid 10001 --home-dir /tmp/app --create-home app

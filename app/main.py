@@ -19,11 +19,13 @@ from .api.api_keys import router as api_keys_router
 from .api.approval_engine import router as approval_engine_router
 from .api.approvals import router as approvals_router
 from .api.autobid import router as autobid_router
+from .api.bank_files import router as bank_files_router
 from .api.benefits import router as benefits_router
 from .api.bids import router as bids_router
 from .api.booking import router as booking_router
 from .api.catalog import router as catalog_router
 from .api.client_contact import router as client_contact_router
+from .api.connector import router as connector_router
 from .api.controls import router as controls_router
 from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
@@ -33,6 +35,7 @@ from .api.doc_templates.router import router as doc_templates_router
 from .api.documents import router as documents_router
 from .api.entitlements import router as entitlements_router
 from .api.esign import router as esign_router
+from .api.esign import seal_late
 from .api.groups import router as groups_router
 from .api.institutions import router as institutions_router
 from .api.integration import router as integration_router
@@ -42,6 +45,7 @@ from .api.members import router as members_router
 from .api.notifications import router as notifications_router
 from .api.offer_flow import router as offer_flow_router
 from .api.offer_setup import router as offer_setup_router
+from .api.on_premise import router as on_premise_router
 from .api.onboarding import router as onboarding_router
 from .api.pipeline import router as pipeline_router
 from .api.pipeline_templates import router as pipeline_templates_router
@@ -65,6 +69,10 @@ from .core.observability import (
     describe_error,
     metrics_endpoint,
 )
+from .core.onprem import queue as bank_queue
+from .core.onprem import upkeep as onprem_upkeep
+from .core.onprem.filling import HEADER as BANK_DATA_HEADER
+from .core.onprem.filling import FillAnswers
 from .core.ratelimit import TooManyRequests, limiter, too_many_requests
 from .core.response_headers import DefaultResponseHeadersMiddleware
 from .integration import dispatcher as integration_dispatcher
@@ -95,6 +103,9 @@ async def lifespan(app: FastAPI):
     webhook_task: asyncio.Task[None] | None = None
     if settings.webhook_queue_enabled:
         webhook_task = asyncio.create_task(webhooks.run_forever(stop))
+    onprem_task: asyncio.Task[None] | None = None
+    if bank_queue.ready():
+        onprem_task = asyncio.create_task(onprem_upkeep.run_forever(stop, seal_late))
     # Origination stops at the bid without these: borrowers get 503 on accept, uploads are off.
     # Loud on every boot in production so a missing env var can't hide.
     if settings.env == "production":
@@ -113,6 +124,7 @@ async def lifespan(app: FastAPI):
              maintenance_close_expired=settings.maintenance_close_expired_enabled,
              approval_outbox=settings.approval_outbox_enabled,
              webhook_queue=settings.webhook_queue_enabled,
+             on_premise=bank_queue.ready(),
              integration_inbound=bool(settings.integration_inbound_keys))
     yield
     stop.set()
@@ -124,6 +136,8 @@ async def lifespan(app: FastAPI):
         await outbox_task
     if webhook_task is not None:
         await webhook_task
+    if onprem_task is not None:
+        await onprem_task
     await traffic_task
     await call_log_task
     close_pool()
@@ -147,6 +161,13 @@ app.state.limiter = limiter
 problems.install(app)
 app.add_exception_handler(RateLimitExceeded, too_many_requests)
 app.add_exception_handler(TooManyRequests, too_many_requests)
+
+
+@app.exception_handler(bank_queue.BankStoreError)
+async def bank_store_error(request: Request, exc: bank_queue.BankStoreError) -> JSONResponse:
+    """An on-premise bank's database could not be asked, or could not be given something."""
+    return problems.problem_response(request, 503, "bank_data_unreachable", exc.said,
+                                     {"Retry-After": "30", BANK_DATA_HEADER: exc.code})
 
 
 _origins = [o.strip() for o in settings.allowed_origins.split(",") if o.strip()]
@@ -194,6 +215,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         _cors_headers(request) | ({"X-Request-Id": request_id} if request_id else {}))
 
 
+app.add_middleware(FillAnswers)     # first here = closest to the routes
 app.add_middleware(DefaultResponseHeadersMiddleware)
 
 app.add_middleware(api_traffic.ApiTrafficMiddleware)
@@ -205,7 +227,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
-    expose_headers=["X-Request-Id", "Retry-After"],
+    expose_headers=["X-Request-Id", "Retry-After", BANK_DATA_HEADER],
 )
 
 
@@ -251,6 +273,9 @@ app.include_router(v1_docs_router)         # its reference: /v1/docs, /v1/openap
 app.include_router(integration_router)     # contract v1 inbound events (signed, B2I)
 app.include_router(acceptance_router)      # contract v1 acceptance call (own key, OFF by default)
 app.include_router(deal_document_uploads_router)  # contract 1.5 borrower uploads (OFF by default)
+app.include_router(on_premise_router)      # Setup > On-premise: the bank connects its database
+app.include_router(connector_router)       # where the connectors of on-premise banks call (signed)
+app.include_router(bank_files_router)      # their documents, to and from a browser (by ticket)
 app.include_router(controls_router)        # four-eyes switches (Setup > Controls)
 app.include_router(test_requests_router)  # Setup > Test requests (TEST_REQUESTS only)
 app.include_router(internal_admin_router)  # admin site channel: signed + staff MFA token, API only

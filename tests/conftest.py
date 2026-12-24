@@ -3,7 +3,8 @@
 Route tests run without a database. The marketplace "is this bank live?" check
 (app/core/live.py, db/086) would need one, so by default every bank counts as
 live; tests/test_live_lock.py turns that off to prove an unapproved bank is
-refused (mark a test with @pytest.mark.real_live_check to do the same).
+refused (mark a test with @pytest.mark.real_live_check to do the same). For the
+same reason no bank is on-premise there; on a real database the real check runs.
 """
 
 from __future__ import annotations
@@ -32,6 +33,13 @@ def _banks_are_live(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPa
     import app.core.live as live
     monkeypatch.setattr(live, "_check", lambda claims: None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_bank_is_on_premise(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.onprem import keep
+    if "bank" not in request.fixturenames:
+        monkeypatch.setattr(keep, "keeps_own", lambda conn, institution_id: False)
 
 
 # ── A real bank on a real database (tests/bank_cell.py) ──────────────────────
@@ -74,4 +82,8 @@ def api(bank: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
                 return lambda path, **kw: getattr(client, method)(
                     path, headers={**self.head, **kw.pop("headers", {})}, **kw)
 
-        yield lambda who=None, key=None: As(who, key)
+        def as_(who: str | None = None, key: str | None = None) -> As:
+            return As(who, key)
+
+        as_.client = client         # type: ignore[attr-defined]
+        yield as_

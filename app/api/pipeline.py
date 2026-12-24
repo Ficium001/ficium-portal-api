@@ -44,6 +44,7 @@ from ..core.credit_decision import (
     record_decision,
 )
 from ..core.db import service_session
+from ..core.onprem import keep
 from ..core.webhooks import queue_event
 from ..deps import current_claims, refuse_viewer, require_module, require_permission, tenant_conn
 from .notifications import _write_notification
@@ -359,6 +360,7 @@ def advance_stage(
                 detail=f"Stage is '{stage['status']}', not active.")
 
         documents_gate(conn, pipeline_id, stage_id)
+        notes = keep.text(conn, institution_id, "stage note", notes, deal=pipeline_id)
 
         if stage["approval_route"] and stage["decision_source"] == "external":
             raise HTTPException(status_code=409,
@@ -453,6 +455,7 @@ def approve_stage(
                                             "pipeline_stage", stage_id, member_id,
                                             claims.get("user_role"), {"pipeline_id": pipeline_id},
                                             conn=conn)
+        notes = keep.text(conn, institution_id, "stage note", notes, deal=pipeline_id)
 
         conn.execute(text("""
             UPDATE marketplace.pipeline_stage_instance
@@ -674,6 +677,7 @@ def close_deal(
     reason = (body.get("reason") or "").strip()
 
     with service_session() as conn:
+        reason = keep.text(conn, institution_id, "closing reason", reason, deal=pipeline_id, least=5)
         try:
             result = conn.execute(text("""
                 SELECT marketplace.close_deal(

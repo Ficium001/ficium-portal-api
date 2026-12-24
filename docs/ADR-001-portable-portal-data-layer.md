@@ -1,6 +1,7 @@
 # ADR-001 — Portable Portal data layer (off-Supabase, MRU-residency capable)
 
-**Status:** Proposed
+**Status:** Proposed. For on-premise banks replaced on 24 December 2026 by ficium-infra ADR 0010: they keep
+their clients in their own database and run a connector, not this API.
 **Date:** 2026-06-13
 **Owner:** Kishan Jeebun (kishan.jeebun@ficium.net)
 **Supersedes:** the browser→Supabase token-injection approach (ficium-portal PR #3 commit `84aa345`)

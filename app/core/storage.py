@@ -10,6 +10,9 @@ has zero successful uploads recorded in production, ever, as a direct result.
 
 Centralized here so there's one implementation to get right and one place to
 fix if Supabase's API contract ever changes.
+
+A path that starts with onprem/ is a document of an on-premise bank: it is kept in the bank's own
+database and never comes here (core/onprem/files.py).
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ import os
 
 import httpx
 from fastapi import HTTPException
+
+from .onprem import files
 
 BUCKET = "institution-docs"
 
@@ -48,6 +53,8 @@ def _headers(key: str, **extra: str) -> dict[str, str]:
 async def storage_upload(
     path: str, data: bytes, content_type: str, *, bucket: str = BUCKET,
 ) -> None:
+    if files.is_ours(path):
+        return await files.upload(path, data, content_type)
     url, key = _creds()
     async with httpx.AsyncClient() as client:
         resp = await client.post(
@@ -60,6 +67,8 @@ async def storage_upload(
 
 
 async def storage_download(path: str, *, bucket: str = BUCKET) -> bytes:
+    if files.is_ours(path):
+        return await files.download(path)
     url, key = _creds()
     async with httpx.AsyncClient() as client:
         resp = await client.get(
@@ -72,6 +81,8 @@ async def storage_download(path: str, *, bucket: str = BUCKET) -> bytes:
 
 
 async def storage_signed_url(path: str, expires_in: int = 600, *, bucket: str = BUCKET) -> str:
+    if files.is_ours(path):
+        return await files.signed_url(path, expires_in)
     url, key = _creds()
     async with httpx.AsyncClient() as client:
         resp = await client.post(
@@ -85,10 +96,13 @@ async def storage_signed_url(path: str, expires_in: int = 600, *, bucket: str = 
 
 
 async def storage_signed_upload_url(
-    object_name: str, *, bucket: str = BUCKET, upsert: bool = True,
+    object_name: str, *, bucket: str = BUCKET, upsert: bool = True, file_name: str | None = None,
 ) -> dict[str, str]:
     """For client-side direct uploads: returns {upload_url, storage_path}.
-    upsert=False for one-time slots handed outside the portal (borrower uploads)."""
+    upsert=False for one-time slots handed outside the portal (borrower uploads).
+    file_name: how the person calls the file; stored with it at an on-premise bank."""
+    if files.is_ours(object_name):
+        return await files.signed_upload_url(object_name, file_name)
     url, key = _creds()
     async with httpx.AsyncClient() as client:
         resp = await client.post(

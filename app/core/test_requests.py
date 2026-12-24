@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from .acceptance_effects import after_acceptance
 from .config import settings
+from .onprem import keep
 from .problems import Problem
 
 Profile = Literal["strong", "average", "weak"]
@@ -148,12 +149,16 @@ def announce(conn: Session, request_id: str) -> None:
 def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answer, actor: dict[str, Any]
            ) -> dict[str, Any]:
     rid = str(request_id)
+    client = _client(rid)
+    stored, at_bank = keep.client(conn, institution_id, rid, client) if how == "accept" else (client, None)
     try:
         done = conn.execute(text("""
             SELECT marketplace.answer_test_request(CAST(:i AS uuid), CAST(:r AS uuid), :a, CAST(:c AS jsonb))
-        """), {"i": institution_id, "r": rid, "a": how, "c": json.dumps(_client(rid))}).scalar_one()
+        """), {"i": institution_id, "r": rid, "a": how, "c": json.dumps(stored)}).scalar_one()
     except DBAPIError as e:
         raise _refusal(e) from e
+    if at_bank:
+        keep.send_client(conn, institution_id, at_bank, client, request_id=rid, bid_id=done["bid_id"], deal_id=done["pipeline_id"])
     if how == "accept":
         after_acceptance(conn, done, rid, str(done["bid_id"]))      # what a real acceptance sets off
     _audit(conn, institution_id, f"test_request.{how}", rid, actor)

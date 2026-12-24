@@ -42,6 +42,7 @@ from ...core.booking import (
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
 from ...core.fees import FeeStructure
+from ...core.onprem import keep
 from ...core.ratelimit import limiter
 from ...deps import api_key_claims
 from ..bids import ImproveBody, conditions_text, stored_conditions
@@ -359,6 +360,7 @@ def advance_pipeline_stage(
                 "engine; submit it from the portal."))
 
         documents_gate(conn, deal, stage_ref)
+        note = keep.text(conn, iid, "stage note", body.note, deal=deal)
 
         if stage.requires_maker_checker:
             conn.execute(
@@ -368,9 +370,9 @@ def advance_pipeline_stage(
                         notes = COALESCE(:note, notes), updated_at = now()
                     WHERE id = CAST(:sid AS uuid)
                 """),
-                {"sid": stage_ref, "note": body.note},
+                {"sid": stage_ref, "note": note},
             )
-            queue_stage_changed(conn, iid, deal, stage_ref, "awaiting_approval", note=body.note)
+            queue_stage_changed(conn, iid, deal, stage_ref, "awaiting_approval", note=note)
             conn.commit()
             return {
                 "loan_id": deal, "stage_id": stage_ref, "stage_key": stage.stage_key,
@@ -387,7 +389,7 @@ def advance_pipeline_stage(
                     updated_at   = now()
                 WHERE id = CAST(:sid AS uuid)
             """),
-            {"sid": stage_ref, "note": body.note},
+            {"sid": stage_ref, "note": note},
         )
 
         # Activate the next stage if it exists
@@ -421,7 +423,7 @@ def advance_pipeline_stage(
             pipeline_done = False
 
         queue_stage_changed(conn, iid, deal, stage_ref, "completed", pipeline_completed=pipeline_done,
-                            next_stage_id=str(next_stage.id) if next_stage else None, note=body.note)
+                            next_stage_id=str(next_stage.id) if next_stage else None, note=note)
         conn.commit()
 
     return {

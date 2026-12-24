@@ -18,7 +18,8 @@ from app.core.ratelimit import limiter  # noqa: E402
 from app.main import app  # noqa: E402
 
 SIGNER = SimpleNamespace(id=uuid.uuid4(), envelope_id=uuid.uuid4(), status="pending",
-                         envelope_status="sent", email="b@example.com", display_name="B")
+                         envelope_status="sent", email="b@example.com", display_name="B",
+                         institution_id=uuid.uuid4())
 
 
 class _R:
@@ -47,7 +48,7 @@ class Conn:
 
 @pytest.fixture(autouse=True)
 def _setup(monkeypatch: pytest.MonkeyPatch) -> Any:
-    monkeypatch.setattr(esign, "_live_signer", lambda conn, token: SIGNER)
+    monkeypatch.setattr(esign, "_live_signer", lambda conn, token, request: SIGNER)
     sent: list[str] = []
 
     async def fake_send(to: str, subject: str, html: str) -> None:
