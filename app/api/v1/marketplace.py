@@ -12,6 +12,7 @@ here: people use the portal's own routes, where their group's permissions apply.
   GET  /v1/pipeline, /v1/pipeline/{id}          pipeline:read    (deals.py)
   GET  /v1/bids/{id}/client                     clients:read     (deals.py)
   GET  /v1/analytics/summary                    analytics:read
+  POST /v1/test-requests, .../{id}/answer       tests:write      (testing.py)
 
 The shape of an answer is stable: a breaking change would go to /v2. Documented for banks at
 /v1/docs and in docs/API-INTEGRATION-GUIDE.md.
@@ -45,12 +46,12 @@ from ...core.ratelimit import limiter
 from ...deps import api_key_claims
 from ..bids import ImproveBody, conditions_text, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
-from . import deals, schemas
+from . import deals, schemas, testing
 from .deals import BID_ID, LOAN_ID, STAGE_ID
 from .spec import BIDS, DEALS, FIGURES, call
 
 router = APIRouter(prefix="/v1")
-router.routes.extend(deals.router.routes)   # one list: /v1/docs and unknown.py read it
+router.routes.extend(deals.router.routes + testing.router.routes)   # one list: /v1/docs and unknown.py read it
 
 
 LIMIT = Query(default=20, ge=1, le=100, description="How many to return.", examples=[20])
@@ -79,6 +80,7 @@ def list_requests(
     where = """
         WHERE r.status = 'bidding' AND r.bid_window_closes_at > now()
           AND r.country = institution.home_market(CAST(:iid AS uuid))
+          AND (r.test_for IS NULL OR r.test_for = CAST(:iid AS uuid))
           AND EXISTS (SELECT 1 FROM institution.product_config pc
                        WHERE pc.institution_id = CAST(:iid AS uuid)
                          AND pc.product_id = r.product_id AND pc.enabled = true)

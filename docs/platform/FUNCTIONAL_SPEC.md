@@ -294,6 +294,11 @@ error, samples in five languages and a form to try each call.
 failures, speed, what fails most), every call and every event with why it failed and what to
 do, the keys and the endpoints. They get an email when calls start failing.
 
+**Test requests** (`TEST_REQUESTS=true` environments only) let a bank run its set-up without a client.
+An administrator, or a system with the `tests:write` scope, makes a request that only this bank sees and
+answers the offer as the client. Everything between is the real flow. The client's side is told nothing,
+no fee is charged and no market figure counts it.
+
 **Webhooks** deliver events outbound in the Standard Webhooks format. A second
 administrator approves each endpoint and each change to one. An event is stored
 with the change it reports, then tried 10 times over about three days; the bank is

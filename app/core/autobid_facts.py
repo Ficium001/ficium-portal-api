@@ -29,7 +29,8 @@ REQUEST_SQL = """
                     integration.app_type_for_product(p.code)) AS product_type,
            r.amount, r.term_months, r.currency, r.status,
            r.bid_window_closes_at, r.created_at, r.allocation_mode,
-           r.ficium_risk_tier, r.ficium_score, r.params, r.metadata, r.product_id, p.pricing
+           r.ficium_risk_tier, r.ficium_score, r.params, r.metadata, r.product_id, p.pricing,
+           r.test_for
       FROM marketplace.request r
       JOIN catalog.product p ON p.id = r.product_id
 """
@@ -125,6 +126,7 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "bid_window_closes_at": closes.isoformat() if closes else None,
         "created_at": created.isoformat() if created else None,
         "allocation_mode": row.get("allocation_mode"),
+        "test": row.get("test_for") is not None,
         "facts": build_facts(row),
     }
 

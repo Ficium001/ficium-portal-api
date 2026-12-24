@@ -335,7 +335,7 @@ def test_a_lost_bid_is_announced(bank: Any, api: Any, there: Receiver) -> None:
 
 
 def test_a_new_request_reaches_the_banks_that_can_bid_on_it(bank: Any, api: Any, there: Receiver) -> None:
-    from app.api.integration import _queue_new_request
+    from app.core.test_requests import announce
 
     _add(api, "/a", ["request.new"])
     _add_for_b(bank, "/b")
@@ -347,7 +347,7 @@ def test_a_new_request_reaches_the_banks_that_can_bid_on_it(bank: Any, api: Any,
         bank.q("SET session_replication_role = origin")
         there.got.clear()
         with service_session() as s:
-            _queue_new_request(s, request)
+            announce(s, request)
         _send_due()
         assert all(json.loads(b)["request_id"] == request for _, _, b in there.got)
         return sorted(there.paths())

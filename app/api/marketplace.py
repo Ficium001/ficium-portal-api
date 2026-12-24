@@ -88,7 +88,7 @@ _DEMAND_SQL = """
                  / nullif(count(*), 0)                                    AS close_rate_pct
       FROM marketplace.request r
       JOIN catalog.product p ON p.id = r.product_id
-     WHERE r.created_at > now() - interval '90 days'
+     WHERE r.created_at > now() - interval '90 days' AND r.test_for IS NULL
      GROUP BY 1
 """
 

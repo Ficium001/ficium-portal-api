@@ -51,6 +51,7 @@ from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
+from .api.test_requests import router as test_requests_router
 from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.v1.unknown import router as v1_unknown_router
@@ -251,6 +252,7 @@ app.include_router(integration_router)     # contract v1 inbound events (signed,
 app.include_router(acceptance_router)      # contract v1 acceptance call (own key, OFF by default)
 app.include_router(deal_document_uploads_router)  # contract 1.5 borrower uploads (OFF by default)
 app.include_router(controls_router)        # four-eyes switches (Setup > Controls)
+app.include_router(test_requests_router)  # Setup > Test requests (TEST_REQUESTS only)
 app.include_router(internal_admin_router)  # admin site channel: signed + staff MFA token, API only
 app.include_router(access_requests_router)  # institution applications (public, record only)
 app.include_router(v1_unknown_router)      # LAST: any other /v1 address

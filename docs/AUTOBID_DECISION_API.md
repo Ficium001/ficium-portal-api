@@ -44,6 +44,7 @@ Ficium-Signature: t=1764150000,v1=5d2a…
     "bid_window_closes_at": "2026-11-29T12:00:00+00:00",
     "created_at": "2026-11-26T12:00:00+00:00",
     "allocation_mode": null,
+    "test": false,
     "facts": {
       "product": "personal_loan", "amount": 500000, "term_months": 60, "currency": "MUR",
       "risk_tier": "B", "ficium_score": 71, "kyc_verified": true, "income_verified": true,

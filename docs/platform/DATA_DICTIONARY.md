@@ -1958,7 +1958,8 @@ document verified or waived, or the deal declined or withdrawn.
 | `cancelled_at` | timestamptz | yes |  |  |
 | `cancellation_reason` | text | yes |  |  |
 | `idempotency_key` | text | no |  | dedupes App DB ingest |
-| `source` | text | no | `'app'` |  |
+| `source` | text | no | `'app'` | app, api, referral or test |
+| `test_for` | uuid | yes |  | FK institution.institution. A test request: the only bank that sees it (db/129) |
 | `relist_count` | smallint | no | `0` |  |
 | `relisted_from` | uuid | yes |  | FK marketplace.request |
 | `notified_at` | timestamptz | yes |  |  |

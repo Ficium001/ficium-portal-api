@@ -16,7 +16,7 @@ GROUPS = [
     ("Institution administration", [
         "institutions.py", "members.py", "groups.py", "benefits.py",
         "catalog.py", "auth_provision.py", "notifications.py"]),
-    ("Integration", ["api_keys.py", "webhooks.py", "entitlements.py"]),
+    ("Integration", ["api_keys.py", "webhooks.py", "test_requests.py", "entitlements.py"]),
     ("Platform admin", ["admin.py"]),
     ("Server-to-server (no JWT)", ["public.py"]),
     ("Versioned public API", ["v1/marketplace.py"]),
@@ -63,6 +63,9 @@ DESC = {
     "standing": "Where a deal stands, in words: what is missing, who has it, when it is due",
     "report": "The proposal report. Also open to the people deciding this deal's credit",
     "list_templates": "Templates",
+    "list_test_requests": "Products a test can be made for, and the tests made so far",
+    "create_test_request": "Make a request that only this bank sees",
+    "answer_test_request": "Accept, reject or cancel, as its client",
     "create_template": "Create a template",
     "get_template": "Template with stage definitions",
     "update_template": "Update template metadata",

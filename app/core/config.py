@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
     env:     str = "production"
+    # Banks may make test requests (core/test_requests.py). Off unless this environment says so.
+    test_requests: bool = False
     version: str = "0.1.0"
 
     # ── Database ──────────────────────────────────────────────

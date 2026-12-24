@@ -10,8 +10,8 @@ from ...core.live import require_live_api
 from ...deps import require_scope
 
 # The groups of the reference, in order.
-BIDS, CLIENTS, DEALS, FIGURES = "Requests and bids", "Clients", "Deals", "Figures"
-GROUPS = (BIDS, CLIENTS, DEALS, FIGURES)
+BIDS, CLIENTS, DEALS, FIGURES, TESTING = "Requests and bids", "Clients", "Deals", "Figures", "Testing"
+GROUPS = (BIDS, CLIENTS, DEALS, FIGURES, TESTING)
 
 
 def call(summary: str, scope: str, group: str, *, live: bool = False,

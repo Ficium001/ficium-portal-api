@@ -95,6 +95,7 @@ class OpenRequest(Answer):
     status: str | None = f("Always `open` in this list.", "open")
     bid_window_closes_at: Time | None = f("Last moment to bid.", "2027-01-08T14:00:00Z")
     created_at: Time | None = f("When the client asked.", "2027-01-05T09:12:44Z")
+    test: bool = f("Your bank made it to test with. No client did.", False, False)
     allocation_mode: str | None = f("Who splits a mixed portfolio, if it is one.", None, values="client_specified institution_decides")
     facts: Facts = Field(..., description="The client's figures. A fact we do not have is left out.", examples=[_FACTS])
     already_bid: bool = f("Your bank has a bid on it.", False, False)
@@ -163,6 +164,7 @@ class _DealBase(Answer):
     bid_id: uuid.UUID = f("The bid that won it.", BID, ...)
     request_id: uuid.UUID = f("The client's request.", REQUEST, ...)
     status: str = f("Where the deal stands.", "active", ..., values="active completed declined withdrawn")
+    test: bool = f("It came from a test request.", False, False)
     product_type: str | None = f("Product type.", "personal_loan")
     currency: str | None = f("Currency of every amount.", "MUR")
     deal_amount: float = f("Amount agreed.", 250000, ...)
@@ -311,3 +313,13 @@ class Figures(Answer):
     period_days: int = f("How many days this covers.", 30, 30)
     bids: BidFigures = Field(..., description="Your bids.")
     pipelines: DealFigures = Field(..., description="Your deals.")
+
+
+# ── Testing ──────────────────────────────────────────────────────────────────
+
+class TestAnswered(Answer):
+    __test__ = False
+    request_id: uuid.UUID = f("The test request.", REQUEST, ...)
+    answer: str = f("What its client did.", "accept", ..., values="accept reject cancel")
+    bid_id: uuid.UUID | None = f("Your bid on it.", BID)
+    loan_id: uuid.UUID | None = f("The deal that started. Null without one, or if your bank does not use the Deals module.", DEAL)
