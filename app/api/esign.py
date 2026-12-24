@@ -30,6 +30,7 @@ import html as _html
 import io
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any
@@ -155,6 +156,32 @@ def _email_failed(what: str) -> HTTPException:
 
 # ── institution side ─────────────────────────────────────────────────────────
 
+# Objects in the shared bucket that belong to a bank carry that bank's institution_id as the
+# first path segment: deal and compliance documents at "<iid>/...", generated and uploaded
+# template documents at "doc-templates/<iid>/...". The create-envelope form takes the path as
+# free text, so the server rejects a path that names ANOTHER institution's object, or that
+# escapes the bucket with "..", before it reads the bytes — otherwise a member could have a
+# different bank's document signed and sealed under their own envelope. A path with no
+# institution segment (a logical name the storage layer resolves within the bank's own space)
+# is left to the existing flow; scoping those by a server-held reference is the follow-up noted
+# in the PR, not something to force here, where the current contract still passes bare names.
+_FOREIGN_DOC_PREFIX = re.compile(
+    r"^(?:doc-templates/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/")
+
+
+def _document_path_allowed(iid: str, path: str) -> bool:
+    if not path or ".." in path or path.startswith("/"):
+        return False
+    m = _FOREIGN_DOC_PREFIX.match(path)
+    return m is None or m.group(1) == iid
+
+
+# Required only to build the signers; the approval gate below is checked first, so a gated
+# deal is refused (409) whether or not these are present, as it was before.
+_SIGNER_FIELDS = ("title", "borrower_name", "borrower_email",
+                  "countersigner_name", "countersigner_email", "countersigner_ref")
+
+
 @router.post("/envelopes")
 def create_envelope(
     body: dict = Body(...),
@@ -171,6 +198,13 @@ def create_envelope(
     refuse_viewer(claims)
     iid = claims["institution_id"]
 
+    for f in ("entity_id", "entity_type"):
+        if not str(body.get(f) or "").strip():
+            raise HTTPException(status_code=422, detail=f"Missing field: {f}")
+    # Reject another bank's object (or a bucket escape) before the gate and the download.
+    if not _document_path_allowed(str(iid), str(body.get("document_path") or "")):
+        raise HTTPException(status_code=404, detail="Document not found.")
+
     # The server, not the client's label, decides whether approval is needed:
     # every envelope against a deal needs that deal's approved credit decision.
     if offer_gate.is_deal(conn, iid, body["entity_id"]):
@@ -182,6 +216,10 @@ def create_envelope(
             conn, iid, body.get("doc_generation_id"), body["document_path"])
         if derived:
             body["entity_type"] = derived
+
+    missing = [f for f in _SIGNER_FIELDS if not str(body.get(f) or "").strip()]
+    if missing:
+        raise HTTPException(status_code=422, detail=f"Missing fields: {missing}")
 
     doc = run_async(_storage_download, body["document_path"])
     doc_hash = hashlib.sha256(doc).hexdigest()
