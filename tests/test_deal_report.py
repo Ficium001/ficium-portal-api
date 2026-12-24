@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -188,8 +189,13 @@ def test_figures_that_are_not_figures_are_shown_as_they_are() -> None:
 def test_many_reports_at_once() -> None:
     """The typeface is shared by every report being made: none may end up in another's letters."""
     names = [f"Client {chr(65 + n)} Ńandü {n}" for n in range(24)]
-    with ThreadPoolExecutor(8) as pool:
-        said = list(pool.map(lambda name: _text(_record(deal={"client": name})), names))
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # threads change places all the time, so a clash shows every run
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            said = list(pool.map(lambda name: _text(_record(deal={"client": name})), names))
+    finally:
+        sys.setswitchinterval(switch)
     assert all(name in text for name, text in zip(names, said, strict=True))
 
 
