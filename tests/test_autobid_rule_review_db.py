@@ -97,3 +97,81 @@ def test_the_maker_cannot_approve_it(b: Any, f: Flow) -> None:
     rule, first = _submitted(b, w)
     r = b(w.maker, "post", f"/{rule}/approve", {"version_id": first})
     assert r.status_code == 403 and "Four eyes" in r.json()["detail"]
+
+
+def _state(b: Any, w: Any, rule: str) -> tuple[Any, ...]:
+    """(what the bank's screen says, what the engine would bid with)"""
+    from sqlalchemy import text
+
+    from app.core.autobid_engine import _RULES_SQL
+
+    [r] = [x for x in b(w.checker, "get", "").json() if x["id"] == rule]
+    with autobid.service_session() as s:
+        bids_with = [x["version_no"] for x in s.execute(text(_RULES_SQL), {"iid": w.bank}).mappings()]
+    assert r["bidding"] is bool(bids_with)
+    return r["status"], r["live_version_no"], bids_with
+
+
+def test_the_approved_version_bids_until_the_next_one_is_approved(b: Any, f: Flow) -> None:
+    w = f.w
+    rule, first = _submitted(b, w)
+    assert _state(b, w, rule) == ("pending_approval", None, [])
+    b(w.checker, "post", f"/{rule}/approve", {"version_id": first})
+    assert _state(b, w, rule) == ("active", 1, [1])
+
+    second = b(w.maker, "post", f"/{rule}/versions", _priced(9.0)).json()["version_id"]
+    assert _state(b, w, rule) == ("draft", 1, [1])
+    b(w.maker, "post", f"/{rule}/submit")
+    assert _state(b, w, rule) == ("pending_approval", 1, [1])
+    b(w.checker, "post", f"/{rule}/reject", {"version_id": second, "note": "Too dear"})
+    assert _state(b, w, rule) == ("rejected", 1, [1])
+
+    third = b(w.maker, "post", f"/{rule}/versions", _priced(8.5)).json()["version_id"]
+    b(w.maker, "post", f"/{rule}/submit")
+    assert b(w.checker, "post", f"/{rule}/approve", {"version_id": third}).json()["status"] == "active"
+    assert _state(b, w, rule) == ("active", 3, [3])
+    assert b(w.maker, "post", f"/{rule}/retire").status_code == 200
+    assert _state(b, w, rule) == ("retired", 3, [])
+
+
+def test_pause_stops_it_at_once_and_an_approval_does_not_start_it(b: Any, f: Flow) -> None:
+    w = f.w
+    rule, first = _submitted(b, w)
+    assert b(w.maker, "post", f"/{rule}/pause").status_code == 409            # nothing bids yet
+    b(w.checker, "post", f"/{rule}/approve", {"version_id": first})
+    second = b(w.maker, "post", f"/{rule}/versions", _priced(9.0)).json()["version_id"]
+    assert b(w.maker, "post", f"/{rule}/pause").status_code == 200            # while it is edited
+    assert _state(b, w, rule) == ("draft", 1, [])
+    assert b(w.maker, "post", f"/{rule}/pause").status_code == 409
+    b(w.maker, "post", f"/{rule}/submit")
+    assert b(w.checker, "post", f"/{rule}/approve", {"version_id": second}).json()["status"] == "paused"
+    assert _state(b, w, rule) == ("paused", 2, [])
+    assert b(w.maker, "post", f"/{rule}/resume").status_code == 200
+    assert _state(b, w, rule) == ("active", 2, [2])
+
+
+def test_a_new_version_can_be_dropped(b: Any, f: Flow) -> None:
+    w = f.w
+    rule, first = _submitted(b, w)
+    assert "Retire it instead" in b(w.maker, "post", f"/{rule}/discard").json()["detail"]
+    b(w.checker, "post", f"/{rule}/approve", {"version_id": first})
+    assert b(w.maker, "post", f"/{rule}/discard").status_code == 409
+    second = b(w.maker, "post", f"/{rule}/versions", _priced(9.0)).json()["version_id"]
+    b(w.maker, "post", f"/{rule}/submit")
+    assert b(w.maker, "post", f"/{rule}/discard").json()["status"] == "active"
+    assert _state(b, w, rule) == ("active", 1, [1])
+    assert b(w.checker, "post", f"/{rule}/approve", {"version_id": second}).status_code == 409
+    # The number is not used again: the history stays readable.
+    assert b(w.maker, "post", f"/{rule}/versions", _priced(8.0)).json()["version_no"] == 3
+
+
+def test_the_database_lets_only_an_approved_version_bid(b: Any, f: Flow) -> None:
+    import psycopg2
+
+    w = f.w
+    rule, first = _submitted(b, w)
+    w.q("RESET ROLE")
+    w.q("SAVEPOINT s")
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        w.q("UPDATE autobid.rule SET live_version_id = %s WHERE id = %s", first, rule)
+    w.q("ROLLBACK TO s")
