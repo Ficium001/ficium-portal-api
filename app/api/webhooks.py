@@ -11,7 +11,8 @@
   POST   /webhooks/{id}/secret       new signing secret, shown once; the old one also signs for a while
   POST   /webhooks/{id}/secret/end-old  stop signing with the old one now
   POST   /webhooks/{id}/resend       send again: one event, or all that were not delivered
-  GET    /webhooks/{id}/deliveries   every event: state, attempts, last answer, next attempt
+  GET    /webhooks/deliveries        every event, to all endpoints or one: what was sent, attempts,
+                                     the last answer, the next attempt
   DELETE /webhooks/{id}              remove it and its log, at once
 
 Sending: core/webhooks.py. Rules and audit: db/116, db/121.
@@ -20,7 +21,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Annotated, Any
+from datetime import datetime
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, HttpUrl
@@ -34,7 +36,7 @@ from ..core.integration_access import integration_admin, refusal
 from ..core.problems import Problem
 from ..core.ratelimit import limiter
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
-from ..core.webhook_events import CATALOG, WEBHOOK_EVENTS
+from ..core.webhook_events import BY_KEY, CATALOG, WEBHOOK_EVENTS
 from ..deps import tenant_conn
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"], dependencies=[Depends(integration_admin)])
@@ -129,6 +131,60 @@ def _saved(conn: Session, webhook_id: Any) -> dict[str, Any]:
 def list_events() -> list[dict[str, str]]:
     return [{"key": e.key, "group": e.group, "label": e.label, "description": e.description}
             for e in CATALOG]
+
+
+_RESULTS = {
+    "delivered": "d.status = 'delivered'",
+    "waiting": "d.status IN ('pending', 'retrying')",
+    "not_delivered": "d.status IN ('failed', 'abandoned')",
+}
+
+
+@router.get("/deliveries")
+def list_deliveries(
+    conn: Session = Depends(tenant_conn),
+    webhook_id: uuid.UUID | None = None,
+    event_type: str | None = Query(default=None, max_length=60),
+    result: Literal["all", "delivered", "waiting", "not_delivered"] = "all",
+    q: uuid.UUID | None = Query(default=None, description="An event id, or the id of a deal, bid or request in it"),
+    until: datetime | None = Query(default=None, description="Events at or before this time"),
+    before: uuid.UUID | None = Query(default=None, description="With until: also before this one (next page)"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Newest first, with the body as it was sent. For the next page, pass back `next`: {until, before}."""
+    where, params = ["true"], {"lim": limit + 1}        # type: tuple[list[str], dict[str, Any]]
+    if webhook_id:
+        where.append("d.webhook_id = :hook")
+        params["hook"] = webhook_id
+    if event_type:
+        where.append("d.event_type = :type")
+        params["type"] = event_type
+    if result != "all":
+        where.append(_RESULTS[result])
+    if q:
+        where.append("(d.event_id = :q OR EXISTS (SELECT 1 FROM jsonb_each_text(d.payload) v WHERE v.value = CAST(:q AS text)))")
+        params["q"] = q
+    if until and before:
+        where.append("(d.created_at, d.id) < (:until, :before)")
+        params |= {"until": until, "before": before}
+    elif until:
+        where.append("d.created_at <= :until")
+        params["until"] = until
+    # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant pieces; values are bound)
+    rows = conn.execute(text(f"""
+        SELECT d.id, d.webhook_id, w.label AS endpoint, d.event_id, d.event_type, d.payload, d.status, d.attempts,
+               d.created_at, d.last_attempt_at, d.next_retry_at, d.delivered_at, d.resent_at, d.response_status, d.response_body
+          FROM institution.webhook_delivery d JOIN institution.webhook w ON w.id = d.webhook_id
+         WHERE {' AND '.join(where)} ORDER BY d.created_at DESC, d.id DESC LIMIT :lim
+    """), params).mappings().all()
+    page = []
+    for r in rows[:limit]:
+        event = BY_KEY.get(r["event_type"])
+        sent = webhooks.encode(str(r["event_id"]), r["event_type"], r["created_at"], r["payload"])
+        page.append({**{k: v for k, v in r.items() if k != "payload"},
+                     "title": event.label if event else "Test", "body": json.loads(sent)})
+    more = {"until": page[-1]["created_at"], "before": page[-1]["id"]} if len(rows) > limit else None
+    return {"deliveries": page, "next": more, "max_attempts": webhooks.ATTEMPTS}
 
 
 @router.get("")
@@ -226,19 +282,3 @@ def test_webhook(request: Request, webhook_id: uuid.UUID,
     webhooks.finish_test(delivery, answer)
     return {"delivered": answer.ok, "status": answer.status, "answer": answer.text, "ms": answer.ms,
             "event_id": delivery.event_id}
-
-
-@router.get("/{webhook_id}/deliveries")
-def list_deliveries(webhook_id: uuid.UUID, limit: int = Query(default=25, ge=1, le=100),
-                    offset: int = Query(default=0, ge=0), conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
-    _one(conn, webhook_id)
-    rows = conn.execute(text("""
-        SELECT id, event_id, event_type, status, attempts, created_at, last_attempt_at, next_retry_at,
-               delivered_at, resent_at, response_status, response_body
-          FROM institution.webhook_delivery WHERE webhook_id = :w
-         ORDER BY created_at DESC, id LIMIT :lim OFFSET :off
-    """), {"w": webhook_id, "lim": limit, "off": offset}).mappings()
-    total = conn.execute(text("SELECT count(*) FROM institution.webhook_delivery WHERE webhook_id = :w"),
-                         {"w": webhook_id}).scalar()
-    return {"total": total, "limit": limit, "offset": offset, "max_attempts": webhooks.ATTEMPTS,
-            "deliveries": [dict(r) for r in rows]}

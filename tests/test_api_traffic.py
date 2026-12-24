@@ -119,10 +119,10 @@ def test_flush_failure_keeps_the_counts() -> None:
 
 
 def test_percentiles_are_bucket_upper_bounds() -> None:
-    assert t._percentile_ms([0] * 8, 0.5) is None
-    assert t._percentile_ms([10, 0, 0, 0, 0, 0, 0, 0], 0.95) == 50
-    assert t._percentile_ms([5, 5, 0, 0, 0, 0, 0, 0], 0.95) == 100
-    assert t._percentile_ms([0, 0, 0, 0, 0, 0, 0, 3], 0.5) == t._OVERFLOW_MS
+    assert t.percentile_ms([0] * 8, 0.5) is None
+    assert t.percentile_ms([10, 0, 0, 0, 0, 0, 0, 0], 0.95) == 50
+    assert t.percentile_ms([5, 5, 0, 0, 0, 0, 0, 0], 0.95) == 100
+    assert t.percentile_ms([0, 0, 0, 0, 0, 0, 0, 3], 0.5) == t._OVERFLOW_MS
 
 
 # ── policy ──────────────────────────────────────────────────────────────────────

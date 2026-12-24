@@ -169,7 +169,9 @@ All routes under `/v1/` form a stable, versioned contract for institution integr
 - Server-enforced compliance check on bid submission (`product_config` lookup)
 - Explicit `WHERE institution_id` filtering throughout (no RLS reliance for API key callers)
 - Queues webhooks in the transaction of the change they report
-- Its own reference at `/v1/docs` and `/v1/openapi.json`; `/docs` (every route) in development only
+- Its own reference at `/v1/docs` and `/v1/openapi.json`, made from the routes and their models; `/docs` (every route) in development only
+- Every answer is built from a model (`v1/schemas.py`): a field that is not in it never leaves
+- Every call is logged, added up by hour, and watched: the bank is told when its calls start failing
 
 ---
 

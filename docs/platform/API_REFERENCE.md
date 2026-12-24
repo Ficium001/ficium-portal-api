@@ -262,7 +262,9 @@ Administrators only. A second administrator approves in the Inbox (`/approvals/{
 | `GET` | `/api-keys/scopes` | — | What a key can be allowed to do |
 | `POST` | `/api-keys` | — | Ask for a key; the answer holds the key, once |
 | `POST` | `/api-keys/{key_id}/replace` | — | Ask for a key that takes over; both work for a while once approved |
-| `GET` | `/api-keys/calls` | — | Every call made with the bank's keys: search, newest first |
+| `GET` | `/api-keys/calls` | — | Every call made with the bank's keys: what it was, why it failed, what to do. Search and filters, newest first |
+| `GET` | `/api-keys/usage` | — | Calls and failures over a day, a week or a month: by time, error, call and key |
+| `PUT` | `/api-keys/alert` | — | Tell the administrators when this share of the calls fails |
 | `POST` | `/api-keys/{key_id}/revoke` | — | Stop a key now, or withdraw a request |
 
 ### `app/api/webhooks.py`
@@ -281,7 +283,7 @@ Administrators only; new endpoints and changes are approved like keys.
 | `POST` | `/webhooks/{webhook_id}/secret/end-old` | — | Stop signing with the old one |
 | `POST` | `/webhooks/{webhook_id}/resend` | — | Send again: one event, or all that were not delivered |
 | `POST` | `/webhooks/{webhook_id}/test` | — | Send a test event and show the answer |
-| `GET` | `/webhooks/{webhook_id}/deliveries` | — | Every attempt, with the receiver's answer |
+| `GET` | `/webhooks/deliveries` | — | Every event, to all endpoints or one: what was sent and the receiver's last answer |
 | `DELETE` | `/webhooks/{webhook_id}` | — | Delete an endpoint |
 
 ### `app/api/entitlements.py`

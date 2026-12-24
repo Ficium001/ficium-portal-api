@@ -39,7 +39,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -156,7 +156,7 @@ def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
 
 
 def encode(event_id: str, event_type: str, occurred_at: datetime, payload: dict[str, Any]) -> bytes:
-    return json.dumps({"event_id": event_id, "event_type": event_type, "occurred_at": occurred_at.isoformat(),
+    return json.dumps({"event_id": event_id, "event_type": event_type, "occurred_at": occurred_at.astimezone(UTC).isoformat(),
                        **payload}, separators=(",", ":"), ensure_ascii=False).encode()
 
 

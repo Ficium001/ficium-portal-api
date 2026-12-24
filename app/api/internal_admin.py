@@ -54,7 +54,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core import api_traffic
+from ..core import api_traffic, call_report
 from ..core.aio import run_async
 from ..core.config import settings
 from ..core.db import service_session
@@ -62,6 +62,7 @@ from ..core.identity import IdentityError, directory, directory_for, realm_of_in
 from ..core.realms import realm_admin, realm_for_slug, suggest_slug, validate_slug
 from ..core.security import IDP_KEYCLOAK_STAFF, TokenError, verify_token
 from ..core.storage import DOC_UPLOAD_TYPES
+from .v1.operations import explain
 
 log = structlog.get_logger()
 router = APIRouter(prefix="/internal/admin/v1", tags=["internal-admin"], include_in_schema=False)
@@ -545,6 +546,32 @@ def _q_traffic_overview(conn: Session, args: dict, actor: str) -> dict:
     return api_traffic.overview(conn)
 
 
+def _q_traffic_banks(conn: Session, args: dict, actor: str) -> list[dict]:
+    """How each bank's own calls and webhooks are doing."""
+    return call_report.banks(conn)
+
+
+def _q_traffic_calls(conn: Session, args: dict, actor: str) -> dict:
+    """The banks' call logs: the call a bank quotes (q, its request id), or one bank's calls."""
+    bank = _uuid(args["institution_id"], "institution_id") if args.get("institution_id") else None
+    q = args.get("q")
+    if q is not None and (not isinstance(q, str) or not 1 <= len(q.strip()) <= 300):
+        raise ChannelError(422, "invalid_field", "q must be 1 to 300 characters")
+    if not bank and not q:
+        raise ChannelError(422, "invalid_field", "Give a bank or a request id")
+    page: dict[str, Any] = {}
+    if args.get("next"):
+        try:
+            page = {"until": datetime.fromisoformat(args["next"]["until"]), "before": int(args["next"]["before"])}
+        except (KeyError, TypeError, ValueError) as e:
+            raise ChannelError(422, "invalid_field", "next is not valid") from e
+    rows, more = call_report.calls(conn, bank=bank, q=q, failed=args.get("failed") is True, **page)
+    names = {str(r.id): r.name for r in conn.execute(
+        text("SELECT id, name FROM institution.institution WHERE id = ANY (:ids)"),
+        {"ids": list({r["institution_id"] for r in rows})})}
+    return {"calls": [{**explain(r), "bank": names[str(r["institution_id"])]} for r in rows], "next": more}
+
+
 SYNC_QUERIES: dict[str, Callable[[Session, dict, str], Any]] = {
     "compliance.overview": _q_compliance_overview,
     "documents.list": _q_documents_list,
@@ -558,6 +585,8 @@ SYNC_QUERIES: dict[str, Callable[[Session, dict, str], Any]] = {
     "commission.statement": _q_commission_statement,
     "products.list": _q_products_list,
     "traffic.overview": _q_traffic_overview,
+    "traffic.banks": _q_traffic_banks,
+    "traffic.calls": _q_traffic_calls,
     "document.download": _q_document_download,
     "document.upload_url": _q_document_upload_url,
 }

@@ -1209,6 +1209,17 @@ Written only through `institution.request_api_key`, `replace_api_key`, `approve_
 | `overlap_days` | smallint | yes |  | How long that one keeps working after approval |
 | `expiry_notice` | smallint | yes |  | 30 or 7: the last warning sent |
 
+### `institution.api_alert`
+
+Tell a bank's administrators when its API calls fail (`app/core/failure_alert.py`). No row: on, at 25 %.
+
+| Column | Type | Null | Default | Key / Notes |
+|---|---|---|---|---|
+| `institution_id` | uuid | no |  | PK, FK institution.institution |
+| `enabled` | boolean | no | `true` |  |
+| `percent` | smallint | no | `25` | The share of failed calls, 5 to 100 |
+| `failing_since` | timestamptz | yes |  | They were told, and it is not over yet |
+
 ### `institution.api_call`
 
 Every call made with a bank's key, refused ones included. Written in batches by
@@ -1221,6 +1232,7 @@ Every call made with a bank's key, refused ones included. Written in batches by
 | `api_key_id` | uuid | no |  | FK institution.api_key |
 | `at` | timestamptz | no |  |  |
 | `request_id` | text | no |  | The `X-Request-Id` of the answer |
+| `operation` | text | yes |  | The call's operationId in `/v1/openapi.json`. Null: no such address |
 | `method` | text | no |  |  |
 | `path` | text | no |  |  |
 | `status` | smallint | no |  |  |
@@ -1228,6 +1240,21 @@ Every call made with a bank's key, refused ones included. Written in batches by
 | `client_ip` | inet | yes |  |  |
 | `error` | text | yes |  | The code the caller got |
 | `message` | text | yes |  | And its sentence |
+
+### `institution.api_usage`
+
+The calls added up by hour. A trigger on `institution.api_call` keeps it, so the graphs never read
+the log. Kept 400 days.
+
+| Column | Type | Null | Default | Key / Notes |
+|---|---|---|---|---|
+| `institution_id` | uuid | no |  | PK, FK institution.institution |
+| `hour` | timestamptz | no |  | PK |
+| `api_key_id` | uuid | no |  | PK, FK institution.api_key |
+| `operation` | text | no |  | PK. Empty: no such address |
+| `error` | text | no |  | PK. Empty: the call worked |
+| `calls` | integer | no |  |  |
+| `lat_b0` to `lat_b7` | integer | no |  | Answered within 50, 100, 250, 500, 1000, 2500, 5000 ms, or slower |
 
 ### `institution.approval_action`
 

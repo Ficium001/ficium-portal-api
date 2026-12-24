@@ -61,7 +61,7 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 
 ### API keys and webhooks — administrators of a bank
 
-`/api-keys` and `/webhooks` (Setup > Institution in the portal). A second administrator approves each new key, each new endpoint and each change to one, in the Inbox. Routes: `docs/platform/API_REFERENCE.md`.
+`/api-keys` and `/webhooks` (Setup > Developers in the portal). A second administrator approves each new key, each new endpoint and each change to one, in the Inbox. Every call is logged (`core/call_log.py`), added up by the database (`institution.api_usage`), and the administrators are told when calls start failing (`core/failure_alert.py`). Routes: `docs/platform/API_REFERENCE.md`.
 
 ### `/v1` — bank systems, with an API key
 
@@ -69,13 +69,15 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 |--------|------|-------|---------|
 | `GET`  | `/v1/requests` | `marketplace:read` | Open requests this bank can bid on |
 | `GET`  | `/v1/bids` | `bids:read` | The bank's own bids |
-| `POST` | `/v1/bids`, `/v1/bids/{id}/improve` | `bids:write` | Place or improve a bid, under the bank's four-eyes switch |
+| `POST` | `/v1/bids`, `/v1/bids/{bid_id}/improve` | `bids:write` | Place or improve a bid, under the bank's four-eyes switch |
+| `GET`  | `/v1/bids/{bid_id}/client` | `clients:read` | Who the client is, once they accepted |
+| `GET`  | `/v1/pipeline`, `/v1/pipeline/{loan_id}` | `pipeline:read` | The bank's deals, or one of them in full |
 | `PUT`  | `/v1/pipeline/{loan_id}/stages/{stage_id}/advance` | `pipeline:write` | Complete a deal stage |
 | `POST` | `/v1/pipeline/{loan_id}/credit-decision` | `pipeline:write` | Record a credit decision |
 | `POST`, `PUT` | `/v1/pipeline/{loan_id}/booking` (and `/closure`) | `pipeline:write` | Record, correct or close a booking |
 | `GET`  | `/v1/analytics/summary` | `analytics:read` | Totals |
 
-Reference for banks: `/v1/docs` and `/v1/openapi.json` on any environment (open). The full reference of every route, `/docs`, is served in development only.
+Reference for banks: `/v1/docs` and `/v1/openapi.json` on any environment (open). It is made from the code: a route declares its permission and refusals (`v1/spec.py`) and its answer (`v1/schemas.py`), and `tests/test_reference.py` fails when a field has no description or example. The full reference of every route, `/docs`, is served in development only.
 
 ### Public / Service-to-service (X-Service-Secret header)
 
@@ -220,8 +222,10 @@ app/
     api_keys.py         A bank's API keys: list, request, replace, revoke, call log
     webhooks.py         A bank's webhooks: list, request, change, pause, test, new secret, log, send again
     v1/
-      marketplace.py    The bank API, /v1 (requests, bids, deals, analytics)
-      docs.py           Its reference: /v1/docs, /v1/openapi.json
+      marketplace.py    The bank API, /v1: requests, bids, totals (deals.py: deals and clients)
+      spec.py, schemas.py  How a route is declared, and what each answers
+      docs.py           Its reference: /v1/docs, /v1/openapi.json (reference.py, samples.py, site/)
+      operations.py     The calls by name, for the screens that show the log
     institutions.py     Institution profile
     members.py          Member + group queries
     groups.py           Group management
@@ -242,6 +246,7 @@ app/
     security.py         RS256 JWT verification (JWKS cache)
     api_keys.py         Verifying and making API keys (scopes.py: what they can do)
     webhooks.py         The webhook queue and its sender (webhook_events.py: the events)
+    call_log.py         The bank API's call log (call_report.py reads it, failure_alert.py watches it)
     client_ip.py        The caller's real address; ratelimit.py: limits per key, person, address
   deps.py               Who is calling: current_claims (people), api_key_claims (systems)
   main.py               App + router wiring

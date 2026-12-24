@@ -159,4 +159,5 @@ CATALOG: tuple[WebhookEvent, ...] = (
                  ("envelope_id",)),
 )
 
-WEBHOOK_EVENTS: frozenset[str] = frozenset(e.key for e in CATALOG)
+BY_KEY: dict[str, WebhookEvent] = {e.key: e for e in CATALOG}
+WEBHOOK_EVENTS: frozenset[str] = frozenset(BY_KEY)

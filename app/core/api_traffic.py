@@ -389,7 +389,7 @@ class ApiTrafficMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 
 
-def _percentile_ms(buckets: list[int], q: float) -> int | None:
+def percentile_ms(buckets: list[int], q: float) -> int | None:
     n = sum(buckets)
     if n == 0:
         return None
@@ -448,8 +448,8 @@ def overview(conn: Any, now: float | None = None) -> dict[str, Any]:
                 "server_errors": agg["server_errors"],
                 "network_errors": agg["network_errors"],
                 "blocked": agg["blocked"],
-                "p50_ms": _percentile_ms(lat, 0.50),
-                "p95_ms": _percentile_ms(lat, 0.95),
+                "p50_ms": percentile_ms(lat, 0.50),
+                "p95_ms": percentile_ms(lat, 0.95),
                 "last_ok_at": st.last_ok_at.isoformat() if st and st.last_ok_at else None,
                 "last_error_at": st.last_error_at.isoformat() if st and st.last_error_at else None,
                 "last_error": st.last_error if st else None,

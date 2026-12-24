@@ -105,7 +105,7 @@ def test_an_endpoint_is_live_only_after_a_second_administrator(bank: Any, api: A
 
     [listed] = api("ann").get("/webhooks").json()
     assert listed["status"] == "active" and listed["last_status"] == "success" and "signing_secret" not in listed
-    [log] = api("ann").get(f"/webhooks/{hook['id']}/deliveries").json()["deliveries"]
+    [log] = api("ann").get(f"/webhooks/deliveries?webhook_id={hook['id']}").json()["deliveries"]
     assert (log["status"], log["attempts"], log["response_status"], log["response_body"]) == ("delivered", 1, 200, "received")
     assert hook["signing_secret"] not in capsys.readouterr().out
 
@@ -264,7 +264,7 @@ def test_changing_an_address_waits_for_approval_and_shows_both(bank: Any, api: A
 def test_another_bank_cannot_see_or_touch_it(bank: Any, api: Any, there: Receiver) -> None:
     hook = _add(api, "/in")
     assert api("zoe").get("/webhooks").json() == []
-    assert api("zoe").get(f"/webhooks/{hook['id']}/deliveries").status_code == 404
+    assert api("zoe").get(f"/webhooks/deliveries?webhook_id={hook['id']}").json()["deliveries"] == []
     for call in (api("zoe").post(f"/webhooks/{hook['id']}/pause"), api("zoe").delete(f"/webhooks/{hook['id']}"),
                  api("zoe").put(f"/webhooks/{hook['id']}", json={"label": "mine"}), api("zoe").post(f"/webhooks/{hook['id']}/test")):
         assert call.status_code == 409
@@ -278,7 +278,7 @@ def test_a_test_says_what_came_back_and_is_logged_every_time(bank: Any, api: Any
     there.answers["/in"] = 401
     bad = api("ann").post(f"/webhooks/{hook['id']}/test").json()
     assert not bad["delivered"] and bad["status"] == 401 and bad["answer"] == "received"
-    log = api("ann").get(f"/webhooks/{hook['id']}/deliveries").json()
+    log = api("ann").get(f"/webhooks/deliveries?webhook_id={hook['id']}").json()
     assert [d["status"] for d in log["deliveries"]] == ["failed", "delivered", "delivered"]
     assert _state(bank, hook["id"])[1] == 0 and _send_due() == 0      # no mark against it, no retry
     waiting = api("ann").post("/webhooks", json={"label": "n", "endpoint_url": URL + "/n", "event_types": ["bid.accepted"]}).json()
@@ -434,7 +434,7 @@ def test_what_was_not_delivered_can_be_sent_again(bank: Any, api: Any, there: Re
     bank.q("UPDATE institution.webhook_delivery SET status = 'failed', attempts = 10, response_status = 500, next_retry_at = NULL WHERE payload ->> 'bid_id' <> '3'")
     assert _send_due() == 1
     assert api("ann").get("/webhooks").json()[0]["not_delivered"] == 2
-    log = api("ann").get(f"/webhooks/{hook['id']}/deliveries").json()["deliveries"]
+    log = api("ann").get(f"/webhooks/deliveries?webhook_id={hook['id']}").json()["deliveries"]
     done = next(d for d in log if d["status"] == "delivered")
 
     assert api("ann").post(f"/webhooks/{hook['id']}/resend", json={}).json() == {"events": 2}
