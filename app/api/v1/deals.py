@@ -1,0 +1,149 @@
+"""Reading deals and clients, for the systems a bank opens the loan or the account in.
+
+  GET /v1/pipeline                  pipeline:read
+  GET /v1/pipeline/{loan_id}        pipeline:read   everything about the deal, no personal data
+  GET /v1/bids/{bid_id}/client      clients:read    who the client is, once they accepted
+
+The client has a scope of their own: a system that moves deals forward has no need to know who
+somebody is. The approver of a key sees which it asks for, and every read is written to the bank's
+audit log before the answer leaves. It goes by the bid, not the deal, because a bank without the
+Deals module has clients too.
+
+Included in the bank API's router (marketplace.py), so /v1/docs lists these with the rest.
+"""
+# ruff: noqa: E501  (SQL reads better on one line)
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import text
+
+from ...core.autobid_facts import load_request, request_object
+from ...core.client_ip import client_ip
+from ...core.db import service_session as _svc
+from ...core.ratelimit import limiter
+from ...deps import api_key_claims, require_scope
+from ..bids import conditions_text
+
+router = APIRouter(prefix="/v1", tags=["Bank API"])
+
+_READ = [Depends(require_scope("pipeline:read"))]
+
+_DEAL = """
+    SELECT lp.id AS loan_id, lp.bid_id, lp.request_id, lp.status::text AS status,
+           coalesce(r.params ->> 'app_product_type', integration.app_type_for_product(p.code)) AS product_type,
+           r.currency::text AS currency, lp.deal_amount, lp.deal_rate, lp.deal_term_months,
+           lp.started_at, lp.completed_at, lp.closed_at, lp.closed_reason,
+           lp.current_stage_id AS stage_id, d.stage_key::text AS stage_key, d.label AS stage_label,
+           bk.core_reference
+      FROM marketplace.loan_pipeline lp
+      JOIN marketplace.request r ON r.id = lp.request_id
+      JOIN catalog.product p ON p.id = r.product_id
+      LEFT JOIN marketplace.pipeline_stage_instance s ON s.id = lp.current_stage_id
+      LEFT JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
+      LEFT JOIN marketplace.loan_booking bk ON bk.pipeline_id = lp.id
+     WHERE lp.institution_id = CAST(:iid AS uuid)
+"""
+
+
+@router.get("/pipeline", dependencies=_READ)
+def list_deals(
+    claims: dict[str, Any] = Depends(api_key_claims),
+    status: Literal["active", "completed", "declined", "withdrawn"] | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Your deals, newest first, each with the stage it is at. For the rest of a deal, read it by its `loan_id`."""
+    of = {"iid": claims["institution_id"], "status": status, "lim": limit, "off": offset}
+    with _svc() as conn:
+        rows = conn.execute(
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
+            text(_DEAL + """ AND (CAST(:status AS text) IS NULL OR lp.status::text = :status)
+                 ORDER BY lp.started_at DESC, lp.id LIMIT :lim OFFSET :off"""), of).mappings().all()
+        total = conn.execute(text("""
+            SELECT count(*) FROM marketplace.loan_pipeline WHERE institution_id = CAST(:iid AS uuid)
+               AND (CAST(:status AS text) IS NULL OR status::text = :status)"""), of).scalar()
+    return {"total": total, "limit": limit, "offset": offset, "deals": [dict(r) for r in rows]}
+
+
+@router.get("/pipeline/{loan_id}", dependencies=_READ)
+def read_deal(loan_id: uuid.UUID, claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
+    """
+    One deal: the terms the client accepted, every stage and document, the credit decisions and
+    the booking. No personal data: the client is at `GET /v1/bids/{bid_id}/client`.
+    """
+    of = {"iid": claims["institution_id"], "id": str(loan_id)}
+    with _svc() as conn:
+        deal = conn.execute(
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
+            text(_DEAL + " AND lp.id = CAST(:id AS uuid)"), of).mappings().first()
+        if deal is None:
+            raise HTTPException(status_code=404, detail="Deal not found.")
+        # A document the workflow asks for since the deal began is on its list only after this.
+        conn.execute(text("SELECT marketplace.ensure_deal_documents(CAST(:id AS uuid))"), of)
+        conn.commit()
+        terms = conn.execute(text("""
+            SELECT b.rate_type, b.fee_structure, b.conditions,
+                   b.conditions ->> 'counter_reason' AS counter_reason
+              FROM marketplace.bid b WHERE b.id = :bid"""), {"bid": deal["bid_id"]}).mappings().one()
+        stages = conn.execute(text("""
+            SELECT s.id AS stage_id, d.stage_key::text AS stage_key, d.label, s.position, s.status::text AS status,
+                   d.requires_maker_checker, d.approval_route AS credit_decision, s.started_at, s.sla_due_at AS due_at, s.completed_at
+              FROM marketplace.pipeline_stage_instance s JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
+             WHERE s.pipeline_id = CAST(:id AS uuid) ORDER BY s.position"""), of).mappings().all()
+        documents = conn.execute(text("""
+            SELECT dd.id AS document_id, q.name, q.document_type, q.provided_by, q.mandatory, dd.status, s.id AS stage_id,
+                   q.credit_decision_id IS NOT NULL AS credit_condition, dd.uploaded_at, dd.reviewed_at
+              FROM marketplace.deal_document dd JOIN institution.doc_requirement q ON q.id = dd.requirement_id
+              LEFT JOIN marketplace.pipeline_stage_instance s ON s.pipeline_id = dd.pipeline_id AND s.stage_def_id = q.stage_def_id
+             WHERE dd.pipeline_id = CAST(:id AS uuid) AND (q.is_active OR q.mandatory OR dd.status <> 'required')
+             ORDER BY s.position NULLS LAST, q.position, q.name"""), of).mappings().all()
+        decisions = conn.execute(text("""
+            SELECT outcome, conditions, reason, external_reference, source, decided_at FROM marketplace.credit_decision
+             WHERE pipeline_id = CAST(:id AS uuid) ORDER BY created_at DESC"""), of).mappings().all()
+        booking = conn.execute(text("""
+            SELECT core_reference, booked_on, disbursed_amount, disbursed_on, monthly_amount, term_months, closed_on, closure_reason
+              FROM marketplace.loan_booking WHERE pipeline_id = CAST(:id AS uuid)"""), of).mappings().first()
+    return {
+        **{k: v for k, v in deal.items() if k != "core_reference"}, **terms,
+        "conditions": conditions_text(terms["conditions"]),
+        "stages": [dict(s) for s in stages], "documents": [dict(d) for d in documents],
+        "credit_decisions": [dict(c) for c in decisions], "booking": dict(booking) if booking else None,
+    }
+
+
+@router.get("/bids/{bid_id}/client", dependencies=[Depends(require_scope("clients:read"))])
+@limiter.limit("60/minute")  # one client per won bid: more than this is copying, not opening accounts
+def read_client(request: Request, bid_id: uuid.UUID,
+                claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
+    """
+    Who the client is, once they accepted your bid, and the figures they gave with their request
+    (`facts`, named as in `GET /v1/requests`). Personal data: every read is in your audit log with
+    the key that made it. `404` until the bid is accepted. A detail the client did not give is null.
+    """
+    iid = claims["institution_id"]
+    with _svc() as conn:
+        found = conn.execute(text("""
+            SELECT a.bid_id, a.request_id, lp.id AS loan_id, a.revealed_at, a.full_name, a.email, a.phone, a.address,
+                   a.date_of_birth, a.document_number,
+                   (SELECT m.id_document_label FROM catalog.market_rule m WHERE m.country = r.country) AS document_label
+              FROM marketplace.bid_acceptance a
+              JOIN marketplace.request r ON r.id = a.request_id
+              LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = a.bid_id
+             WHERE a.bid_id = CAST(:bid AS uuid) AND a.institution_id = CAST(:iid AS uuid)
+        """), {"bid": str(bid_id), "iid": iid}).mappings().first()
+        if found is None:
+            raise HTTPException(status_code=404, detail="No accepted bid of yours with this id.")
+        asked = load_request(conn, str(found["request_id"]))
+        # Before the answer: if this cannot be written, nothing is told.
+        conn.execute(text("""
+            INSERT INTO audit.event (actor_type, actor_ip, institution_id, action, resource_type, resource_id, outcome, metadata)
+            VALUES ('api', CAST(:ip AS inet), CAST(:iid AS uuid), 'client.read', 'bid', CAST(:bid AS uuid), 'success', CAST(:meta AS jsonb))
+        """), {"ip": client_ip(request), "iid": iid, "bid": str(bid_id),
+               "meta": json.dumps({"api_key_id": claims["key_id"], "loan_id": found["loan_id"] and str(found["loan_id"])})})
+        conn.commit()
+    return {**found, "facts": request_object(asked)["facts"] if asked else {}}
