@@ -61,7 +61,7 @@ sign-in does not open `/v1`.
 Three layers, all enforced server-side. Sidebar visibility is **not** a control.
 
 1. **Entitlement** — `require_module(...)` on the route, against
-   `institution.institution.modules`. Returns 403.
+   `institution.licensed_modules()`. Returns 403.
 2. **Group permission** — `module_permissions[]` on the caller's group.
 3. **Row-level security** — policies keyed on
    `institution.get_my_institution_id()` / `auth.uid()`.

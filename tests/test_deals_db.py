@@ -82,8 +82,11 @@ def test_licence_dates_are_respected(d: Flow) -> None:
     assert _win(d) == "None", "not licensed: the offer is won, no deal is opened"
     _license(d, "now() - interval '1 day'")
     assert "pipeline" not in w.q("SELECT institution.licensed_modules(%s)", w.bank)
+    w.as_member(w.maker)
+    assert w.q("SELECT institution.has_module('pipeline')") is False
     w.q("UPDATE entitlements.institution_entitlement SET valid_to = NULL")
     assert "pipeline" in w.q("SELECT institution.licensed_modules(%s)", w.bank)
+    assert w.q("SELECT institution.has_module('pipeline')") is True
 
 
 def _credit_approval_in_the_portal(w: Any) -> None:

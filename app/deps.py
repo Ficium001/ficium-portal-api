@@ -166,9 +166,9 @@ def _institution_modules(institution_id: str) -> list[str]:
 
 def require_module(module_key: str):
     """
-    Dependency factory — 403s unless the caller's institution is entitled
-    to `module_key` in institution.institution.modules (pricing/licensing
-    gate, distinct from the per-user group module_permissions RBAC check).
+    Dependency factory — 403s unless the caller's institution is licensed
+    for `module_key` (institution.licensed_modules: a pricing gate, distinct
+    from the per-user group module_permissions RBAC check).
 
     Usage:
         @router.get("", dependencies=[Depends(require_module("pipeline"))])

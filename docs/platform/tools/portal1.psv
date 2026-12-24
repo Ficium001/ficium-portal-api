@@ -305,7 +305,7 @@ institution|institution|regulator|varchar|Y||
 institution|institution|country|varchar|N||
 institution|institution|website|varchar|Y||
 institution|institution|deployment_model|varchar|N|'saas'|saas/paas/on_prem
-institution|institution|modules|jsonb|N|'{}'|licensed module entitlements
+institution|institution|modules|jsonb|N|'{}'|modules licensed by hand, before db/115. Ask `institution.licensed_modules()`
 institution|institution|onboarding_stage|varchar|N|'registered'|
 institution|institution|compliance_status|varchar|N|'not_submitted'|
 institution|institution|compliance_notes|text|Y||

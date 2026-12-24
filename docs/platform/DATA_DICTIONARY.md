@@ -1527,7 +1527,7 @@ Every call made with a bank's key, refused ones included. Written in batches by
 | `country` | varchar | no |  |  |
 | `website` | varchar | yes |  |  |
 | `deployment_model` | varchar | no | `'saas'` | saas/paas/on_prem |
-| `modules` | jsonb | no | `'{}'` | licensed module entitlements |
+| `modules` | jsonb | no | `'{}'` | modules licensed by hand, before db/115. Ask `institution.licensed_modules()` |
 | `onboarding_stage` | varchar | no | `'registered'` |  |
 | `compliance_status` | varchar | no | `'not_submitted'` |  |
 | `compliance_notes` | text | yes |  |  |
