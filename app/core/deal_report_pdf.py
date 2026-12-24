@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 from functools import cache, partial
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -44,6 +45,9 @@ TONES = {
     "stopped": ("#f1f1f5", "#14162b"),
 }
 MARGIN = 18 * mm
+# reportlab shares each typeface, and its place in the font file, between all reports: made at the
+# same moment, they failed or got each other's letters.
+_ONE_AT_A_TIME = Lock()
 WIDTH = A4[0] - 2 * MARGIN
 
 
@@ -223,6 +227,11 @@ class _Pages(Canvas):
 
 
 def render(r: Report) -> bytes:
+    with _ONE_AT_A_TIME:
+        return _render(r)
+
+
+def _render(r: Report) -> bytes:
     out = io.BytesIO()
     _styles()
     doc = SimpleDocTemplate(
