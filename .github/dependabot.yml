@@ -19,8 +19,19 @@ updates:
           - "minor"
           - "patch"
 
+  # The connector (connector/). Every kind of bank database is tried on its pull requests.
+  - package-ecosystem: "pip"
+    directory: "/connector"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "docker"
-    directory: "/"
+    directories: ["/", "/connector"]
     schedule:
       interval: "weekly"
 

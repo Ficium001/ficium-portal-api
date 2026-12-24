@@ -13,7 +13,7 @@ name: main-health
 
 on:
   workflow_run:
-    workflows: [CI, integration-tests, SAST, schema-baseline, reconcile]
+    workflows: [CI, Connector, integration-tests, SAST, schema-baseline, reconcile]
     types: [completed]
     branches: [main]
 
