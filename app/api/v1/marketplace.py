@@ -9,6 +9,8 @@ here: people use the portal's own routes, where their group's permissions apply.
   PUT  /v1/pipeline/{id}/stages/{id}/advance    pipeline:write
   *    /v1/pipeline/{id}/booking...             pipeline:write
   POST /v1/pipeline/{id}/credit-decision        pipeline:write
+  GET  /v1/pipeline, /v1/pipeline/{id}          pipeline:read    (deals.py)
+  GET  /v1/bids/{id}/client                     clients:read     (deals.py)
   GET  /v1/analytics/summary                    analytics:read
 
 The shape of an answer is stable: a breaking change would go to /v2. Documented for banks at
@@ -44,8 +46,10 @@ from ...core.ratelimit import limiter
 from ...deps import api_key_claims, require_scope
 from ..bids import ImproveBody, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
+from . import deals
 
 router = APIRouter(prefix="/v1", tags=["Bank API"])
+router.routes.extend(deals.router.routes)   # one list: /v1/docs and unknown.py read it
 
 
 # ---------------------------------------------------------------------------

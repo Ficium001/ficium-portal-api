@@ -28,6 +28,8 @@ generator: `<base URL>/v1/openapi.json`. Both are open, no key needed.
 | `marketplace:read` | See the open requests you can bid on |
 | `bids:read` | See your own bids and what became of them |
 | `bids:write` | Place and improve bids |
+| `pipeline:read` | Read your deals: terms, stages, documents asked for, credit decisions, bookings |
+| `clients:read` | Read who the client is, once they accepted your bid. **Personal data** |
 | `pipeline:write` | Complete deal stages, record credit decisions and bookings |
 | `analytics:read` | Read your totals |
 
@@ -182,6 +184,27 @@ Improve a live bid, for the client's benefit only and before the window closes:
 A won bid opens a deal. You learn of it from the `bid.accepted` webhook, which names the deal
 (`loan_id`) and its first stage (`stage_id`).
 
+**Open the client and the loan in your own systems** without typing anything again:
+
+| Read | Call | Scope |
+|---|---|---|
+| The deal: accepted terms and fees, stages, documents, decisions, booking | `GET /v1/pipeline/{loan_id}` | `pipeline:read` |
+| Your deals, newest first (`?status=active`) | `GET /v1/pipeline` | `pipeline:read` |
+| The client: name, contact details, date of birth, ID number, and the figures they gave | `GET /v1/bids/{bid_id}/client` | `clients:read` |
+
+```json
+{"bid_id": "9c1d...", "request_id": "3f8a...", "loan_id": "77aa...", "revealed_at": "2027-01-06T09:30:00+00:00",
+ "full_name": "...", "email": "...", "phone": "...", "address": "...", "date_of_birth": "1988-04-12",
+ "document_label": "NIC", "document_number": "...",
+ "facts": {"product": "personal_loan", "amount": 250000, "gross_monthly_income": 85000}}
+```
+
+The client's call answers `404` until they accept, works with or without the Deals module, and takes
+60 reads a minute for each key. Give `clients:read` only to the system that opens the account, keep the answer out of your
+logs, and expect every read in your audit log. Files the client uploaded are read in the portal.
+
+Then move the deal forward:
+
 | Step | Call |
 |---|---|
 | A stage is done | `PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance` with `{"note": "..."}` |
@@ -303,7 +326,7 @@ Each has `event_id`, `event_type` and `occurred_at`, then:
 | `request.rejected` | Your bank declined a request | `request_id`, `reason` |
 | `bid.accepted` | A client accepted your bid | `bid_id`, `request_id`, `loan_id`, `stage_id`, `deal_amount`, `deal_rate` (a fraction), `deal_term_months` |
 | `bid.rejected` | Another bank was chosen, the request closed, or your bid lapsed | `bid_id`, `request_id`, `reason` |
-| `identity.revealed` | The client's details are now in the portal | `bid_id`, `request_id`, `loan_id` |
+| `identity.revealed` | The client's details can be read, in the portal and with `GET /v1/bids/{bid_id}/client` | `bid_id`, `request_id`, `loan_id` |
 | `pipeline.stage_changed` | A stage was completed or waits for approval, whoever moved it | `loan_id`, `stage_id`, `stage_key`, `new_status`, `pipeline_completed`, `next_stage_id`, `note` |
 | `deal.credit_decided` | A credit decision was recorded | `loan_id`, `outcome`, `conditions`, `reason`, `external_reference`, `decided_at`, `deal_status` |
 | `deal.booked`, `deal.booking_corrected` | A booking was recorded or corrected | `loan_id`, `core_reference`, `booked_on`, `disbursed_amount`, `disbursed_on`, `monthly_amount`, `term_months` |
