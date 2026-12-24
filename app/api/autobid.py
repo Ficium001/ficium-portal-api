@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -267,21 +268,30 @@ class NoteRequest(BaseModel):
     note: str = Field(..., min_length=1, max_length=1000)
 
 
+class ApproveRequest(BaseModel):
+    version_id: uuid.UUID
+
+
+class RejectRequest(NoteRequest, ApproveRequest):
+    pass
+
+
 class PreviewRequest(BaseModel):
     predicate: dict[str, Any]
     action: dict[str, Any]
     days: int = Field(default=30, ge=1, le=90)
 
 
-def _get_rule(conn: Session, iid: str, rule_id: str) -> dict[str, Any]:
+def _get_rule(conn: Session, iid: str, rule_id: str, *, lock: bool = False) -> dict[str, Any]:
     row = (
         conn.execute(
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
             text("""
         SELECT id, institution_id, name, description, status, priority, current_version_id,
                created_by, created_at, updated_at
           FROM autobid.rule
          WHERE id = CAST(:rid AS uuid) AND institution_id = CAST(:iid AS uuid)
-    """),
+    """ + ("FOR UPDATE" if lock else "")),
             {"rid": rule_id, "iid": iid},
         )
         .mappings()
@@ -311,6 +321,32 @@ def _current_version(conn: Session, version_id: Any) -> dict[str, Any] | None:
         .first()
     )
     return dict(row) if row else None
+
+
+def _approved_version(conn: Session, rule_id: str, version_no: int) -> dict[str, Any] | None:
+    """The last version somebody approved before this one: what a change is compared with."""
+    before = conn.execute(text("""
+        SELECT id FROM autobid.rule_version
+         WHERE rule_id = CAST(:rid AS uuid) AND approved_at IS NOT NULL AND version_no < :no
+         ORDER BY version_no DESC LIMIT 1
+    """), {"rid": rule_id, "no": version_no}).scalar()
+    return _current_version(conn, before) if before else None
+
+
+def _to_decide(conn: Session, m: Member, rule_id: str, seen: uuid.UUID) -> dict[str, Any]:
+    """The version waiting for a decision, which must be the one this person read: a colleague can
+    make and submit another while it is open on their screen. The rule stays locked until the
+    decision is saved."""
+    rule = _get_rule(conn, m.institution_id, rule_id, lock=True)
+    if rule["status"] != "pending_approval":
+        raise HTTPException(status_code=409, detail="This rule is not waiting for approval any more.")
+    v = _current_version(conn, rule["current_version_id"])
+    if v is None or v["submitted_by"] is None:
+        raise HTTPException(status_code=409, detail="Current version was never submitted.")
+    if str(v["id"]) != str(seen):
+        raise HTTPException(status_code=409, detail=(
+            "This rule changed since you opened it. Refresh the page and read it again."))
+    return v
 
 
 def _set_status(conn: Session, rule_id: str, status: str) -> None:
@@ -470,19 +506,13 @@ def submit_rule(
 @router.post("/rules/{rule_id}/approve")
 def approve_rule(
     rule_id: str,
+    body: Annotated[ApproveRequest, Body()],
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
-    """A different checker or admin approves; the rule goes live."""
+    """A different checker or admin approves the version they read; the rule goes live."""
     m = _member(conn, claims)
-    rule = _get_rule(conn, m.institution_id, rule_id)
-    if rule["status"] != "pending_approval":
-        raise HTTPException(
-            status_code=409, detail=f"Rule is {rule['status']}, not pending approval."
-        )
-    v = _current_version(conn, rule["current_version_id"])
-    if v is None or v["submitted_by"] is None:
-        raise HTTPException(status_code=409, detail="Current version was never submitted.")
+    v = _to_decide(conn, m, rule_id, body.version_id)
     alone = _approver(m, str(v["submitted_by"]), "autobid.rule_approve")
     conn.execute(
         text("""
@@ -510,28 +540,25 @@ def approve_rule(
 @router.post("/rules/{rule_id}/reject")
 def reject_rule(
     rule_id: str,
-    body: Annotated[NoteRequest, Body()],
+    body: Annotated[RejectRequest, Body()],
     conn: Session = Depends(tenant_conn),
     claims: dict[str, Any] = Depends(current_claims),
 ) -> dict[str, Any]:
     m = _member(conn, claims)
-    rule = _get_rule(conn, m.institution_id, rule_id)
-    if rule["status"] != "pending_approval":
-        raise HTTPException(
-            status_code=409, detail=f"Rule is {rule['status']}, not pending approval."
-        )
-    v = _current_version(conn, rule["current_version_id"])
-    _approver(m, str(v["submitted_by"]) if v else None, "autobid.rule_approve")
+    v = _to_decide(conn, m, rule_id, body.version_id)
+    _approver(m, str(v["submitted_by"]), "autobid.rule_approve")
     conn.execute(
         text("""
         UPDATE autobid.rule_version
            SET rejected_by = CAST(:mid AS uuid), rejected_at = now(), rejection_note = :note
          WHERE id = CAST(:vid AS uuid)
     """),
-        {"mid": m.id, "vid": str(rule["current_version_id"]), "note": body.note},
+        {"mid": m.id, "vid": str(v["id"]), "note": body.note},
     )
     _set_status(conn, rule_id, "rejected")
     conn.commit()
+    _audit(m, "autobid.rule_rejected", "autobid_rule", rule_id,
+           {"version_no": v["version_no"], "maker": str(v["submitted_by"]), "note": body.note})
     return {"rule_id": rule_id, "status": "rejected"}
 
 
@@ -769,6 +796,8 @@ def get_rule(
     return {
         "rule": rule,
         "current_version": version,
+        # What it replaces, so the approver reads only what differs. None for a new rule.
+        "approved_version": _approved_version(conn, rule_id, version["version_no"]) if version else None,
         "mine": mine,
         "can_approve": m.may_approve and not mine,
     }
