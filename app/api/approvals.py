@@ -46,6 +46,7 @@ CATEGORY_MODULE: dict[str, str | None] = {
     "api_key":  None,      # db/116
     "webhook":  None,      # db/116
     "approval": None,      # who approves credit (db/122)
+    "workflow": None,      # which stages and documents a deal goes through (db/126)
     "sla":      "inst:settings",
     "document": "inst:documents",
     "security": "inst:settings",
@@ -297,6 +298,8 @@ def submit_for_approval(
         raise HTTPException(status_code=422, detail="Use /api-keys or /webhooks for this.")
     if action_category.split(".")[0] == "approval":
         raise HTTPException(status_code=422, detail="Use /approval-engine for this.")
+    if action_category.split(".")[0] == "workflow":
+        raise HTTPException(status_code=422, detail="Use /pipelines/templates for this.")
 
     # ── Resource lock: block if another pending action exists for this resource ──
     if resource_id:
@@ -386,7 +389,7 @@ def approve_action(
         if "BID_REFUSED: " in msg:
             # db/111: it stopped being an offer the bank can make while it waited.
             raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
-        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: "):
+        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: ", "WORKFLOW_REFUSED: "):
             if refused in msg:
                 raise HTTPException(status_code=409, detail=msg.split(refused, 1)[1].split("\n")[0]) from e
         raise HTTPException(status_code=400, detail=describe_error(e)) from e

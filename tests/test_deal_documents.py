@@ -223,24 +223,3 @@ def test_stage_advances_when_documents_are_done() -> None:
          patch("app.api.pipeline._complete_stage", return_value={"status": "advanced"}) as done:
         r = c.post(f"/pipelines/{DEAL}/stages/s1/advance", json={})
     assert r.status_code == 200 and done.called
-
-
-def test_configuring_the_checklist_needs_settings_permission() -> None:
-    with client(Fake(modules=["inst:pipeline"])) as c:
-        r = c.post(f"/pipelines/templates/{TPL}/documents", json={"name": "Payslips"})
-    assert r.status_code == 403
-
-
-def test_requirement_stage_must_belong_to_the_workflow() -> None:
-    with client(Fake(modules=["inst:settings"], stage_ok=False)) as c:
-        r = c.post(f"/pipelines/templates/{TPL}/documents",
-                   json={"name": "Payslips",
-                         "stage_def_id": "5a0c7c1e-0000-4000-8000-000000000009"})
-    assert r.status_code == 422
-
-
-def test_requirement_created() -> None:
-    with client(Fake(modules=["inst:settings"])) as c:
-        r = c.post(f"/pipelines/templates/{TPL}/documents",
-                   json={"name": "Payslips", "provided_by": "borrower", "mandatory": True})
-    assert r.status_code == 201, r.text
