@@ -56,7 +56,7 @@ def record(request: Request, status: int, elapsed_s: float) -> None:
         "d": round(elapsed_s * 1000), "ip": client_ip(request),
         "e": error, "msg": message[:300] if error and message else None,
     }
-    if error:
+    if error and "institution_id" in who:
         failure_alert.seen(who["institution_id"], error)
     with _lock:
         if len(_waiting) >= _MAX_WAITING:
