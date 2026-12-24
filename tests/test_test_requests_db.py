@@ -159,13 +159,16 @@ def test_autobid_bids_on_it_and_is_not_billed(d: Flow, kit: Any, monkeypatch: py
     assert kit("POST", f"/test-requests/{ids['strong']}/answer", json={"answer": "accept"})["loan_id"]
 
 
-def test_it_is_in_no_market_figure(d: Flow, kit: Any) -> None:
+def test_it_is_in_no_market_figure_and_raises_no_alarm(d: Flow, kit: Any) -> None:
     figures = "SELECT integration.build_market_intelligence() - 'as_of'"
     before = _all(d, figures)
     made = kit("POST", "/test-requests", 201, json={"product_type": "mortgage"})
     kit("POST", "/bids", 201, json=_offer(made))
     kit("POST", f"/test-requests/{made['request_id']}/answer", json={"answer": "accept"})
     assert _all(d, figures) == before
+    # The nightly check compares these with the client app, where a test is not.
+    assert _all(d, "SELECT id FROM ops.check_request WHERE id = %s", made["request_id"]) == []
+    assert _all(d, "SELECT count(*) FROM ops.check_request WHERE id = %s", d.w.request) == [(1,)]
 
 
 def test_the_screen_of_the_administrators(d: Flow, kit: Any, monkeypatch: pytest.MonkeyPatch) -> None:

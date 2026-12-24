@@ -138,6 +138,7 @@ ALTER POLICY marketplace_request_select ON marketplace.request USING (((status =
    FROM institution.current_member_ctx_v2() ctx(member_id, institution_id, is_admin, member_role, modules, products)
   WHERE ((ctx.institution_id IS NOT NULL) AND institution.is_live(ctx.institution_id) AND (request.country = institution.home_market(ctx.institution_id)) AND ((ctx.products IS NULL) OR (array_length(ctx.products, 1) IS NULL) OR (request.product_id = ANY (ctx.products))))))));
 
+CREATE OR REPLACE VIEW ops.check_request AS SELECT id, status, bid_window_closes_at FROM marketplace.request;
 DROP FUNCTION marketplace.is_test(uuid);
 ALTER TABLE marketplace.request DROP CONSTRAINT request_test_check, DROP CONSTRAINT request_source_check;
 ALTER TABLE marketplace.request ADD CONSTRAINT request_source_check CHECK (source = ANY (ARRAY['app'::text, 'api'::text, 'referral'::text]));

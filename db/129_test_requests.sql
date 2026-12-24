@@ -67,6 +67,10 @@ SELECT pg_temp.patch('integration.build_market_intelligence()',
 SELECT pg_temp.patch('integration.build_market_intelligence()',
   $a$WHERE r.accepted_at >$a$, $b$WHERE r.test_for IS NULL AND r.accepted_at >$b$);
 
+-- The nightly check asks that every request here is also in the client app. Tests are not.
+CREATE OR REPLACE VIEW ops.check_request AS
+  SELECT id, status, bid_window_closes_at FROM marketplace.request WHERE test_for IS NULL;
+
 CREATE OR REPLACE FUNCTION marketplace.request_own_reference() RETURNS trigger LANGUAGE plpgsql
  SET search_path TO '' AS $$
 BEGIN
