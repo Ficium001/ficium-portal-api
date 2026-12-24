@@ -367,7 +367,8 @@ def _decide_with(monkeypatch: pytest.MonkeyPatch, action: dict[str, Any],
 
     acted: dict[str, Any] = {}
 
-    def fake_act(cfg: Any, rid: Any, priced: Any, rule: Any, ids: Any, detail: Any, test: bool) -> Any:
+    def fake_act(cfg: Any, rid: Any, priced: Any, rule: Any, ids: Any, detail: Any,
+                 test: bool) -> Any:
         acted["priced"], acted["detail"] = priced, detail
         return eng.Outcome(str(cfg["institution_id"]), "bid_placed", detail=detail)
 
