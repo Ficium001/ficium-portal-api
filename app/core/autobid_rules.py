@@ -33,6 +33,7 @@ from datetime import datetime
 from typing import Any, TypeGuard
 
 from .counter_offer import REASONS, BankLimits, eligible, repayment_share
+from .fees import monthly_total, read_fees, read_late_charges, upfront_total
 
 # ---------------------------------------------------------------------------
 # Closed vocabulary: field -> (python types of the value, kind)
@@ -285,6 +286,10 @@ def _mentions(node: dict[str, Any], field: str) -> bool:
 #     "term":   {"mode": "requested" | "fixed", "value": n},
 #     "rate_valid_days": 1-90,
 #     "conditions": "text shown to the borrower" (optional, <= 1000)
+#     "fees": [{"label", "type": "fixed" | "percent", "value", "when": "upfront" | "monthly"}],
+#                                             # what the bank charges besides the rate; the
+#                                             #   client sees them and they count in the APR
+#     "late_charges": "what late payment costs" (optional; some markets require it)
 #   }
 # ---------------------------------------------------------------------------
 
@@ -298,6 +303,8 @@ _ACTION_KEYS = {
     "term",
     "rate_valid_days",
     "conditions",
+    "fees",
+    "late_charges",
 }
 
 
@@ -436,6 +443,12 @@ def validate_action(action: Any) -> None:
     cond = action.get("conditions")
     if cond is not None and (not isinstance(cond, str) or len(cond) > 1000):
         raise RuleValidationError("conditions must be text of at most 1000 characters")
+    try:
+        read_fees(action.get("fees") or [])
+        if action.get("late_charges") is not None:
+            read_late_charges(action["late_charges"])
+    except ValueError as e:
+        raise RuleValidationError(str(e)) from e
 
 
 # ---------------------------------------------------------------------------
@@ -555,10 +568,23 @@ class PricedBid:
     conditions: str | None
     # Why the amount is below what was asked. The client reads it.
     counter_reason: str | None = None
+    fees: list[dict[str, Any]] = field(default_factory=list)
+    late_charges: str | None = None
+    # {"code", "margin_pct"} when the rate is one of the bank's reference rates plus a margin.
+    reference_rate: dict[str, Any] | None = None
 
     def suggested(self) -> dict[str, Any]:
         """The bid as a bank's own decision engine receives it (docs/AUTOBID_DECISION_API.md)."""
         return {k: v for k, v in self.__dict__.items() if k != "counter_reason"}
+
+    def fee_structure(self) -> dict[str, Any]:
+        """As an offer carries it (core/fees.py)."""
+        out: dict[str, Any] = {"fees": self.fees}
+        if self.reference_rate:
+            out["reference"] = self.reference_rate
+        if self.late_charges:
+            out["late_charges"] = self.late_charges
+        return out
 
 
 @dataclass(frozen=True)
@@ -647,8 +673,9 @@ def _price_qualified(
         priced = _price_at(action, facts, reference_rates, amount, term)
         if priced.bid is None:
             return priced
-        found = eligible(asked=amount, rate=priced.bid.rate_pct / 100, term=term, monthly_fees=0,
-                         facts=facts, **asdict(limits))
+        found = eligible(asked=amount, rate=priced.bid.rate_pct / 100, term=term,
+                         monthly_fees=monthly_total(action.get("fees")), facts=facts,
+                         **asdict(limits))
         if found is None:
             break
         if found.amount is None:
@@ -676,7 +703,7 @@ def facts_at_price(
     if bid is None:
         return facts
     share = repayment_share(amount=bid.amount, rate=bid.rate_pct / 100, term=bid.term_months,
-                            monthly_fees=0, facts=facts)
+                            monthly_fees=monthly_total(bid.fees), facts=facts)
     return facts if share is None else {**facts, "dsr_post_pct": round(share * 100, 1)}
 
 
@@ -729,9 +756,14 @@ def _price_at(
             return Pricing(None, f"{ref['code']} {base} + margin {value} gives {rate} %",
                            trace=trace)
     trace["rate_pct"] = rate
+    fees = read_fees(action.get("fees") or [])
+    if upfront_total(fees, amount) >= amount:
+        return Pricing(None, "the upfront fees are as large as the amount", trace=trace)
     return Pricing(
         PricedBid(rate, action["rate_type"], amount, term,
-                  int(action["rate_valid_days"]), action.get("conditions")),
+                  int(action["rate_valid_days"]), action.get("conditions"),
+                  fees=fees, late_charges=action.get("late_charges"),
+                  reference_rate={"code": ref["code"], "margin_pct": value} if ref else None),
         trace=trace,
     )
 

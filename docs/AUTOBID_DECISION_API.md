@@ -68,13 +68,18 @@ out at your winning rule's price, interest included. In every other case nobody 
 so it leaves the interest out and is lower than the real ratio: work it out again at your own rate.
 
 With *Rules, then your engine*, `rule` is
-`{"id", "version", "name", "suggested_bid": {"rate_pct", "rate_type", "amount", "term_months", "rate_valid_days", "conditions"}}`.
+`{"id", "version", "name", "suggested_bid": {"rate_pct", "rate_type", "amount", "term_months", "rate_valid_days", "conditions",
+"fees", "late_charges", "reference_rate"}}`. Your answer is the offer: nothing from the rule is added to it, so
+send its fees back if they apply.
 
 ## Your answer (HTTP 200, within your timeout: 500–10,000 ms, default 5,000)
 
 ```json
 {"decision": "bid", "rate_pct": 10.9, "rate_type": "fixed", "amount": 450000,
- "term_months": 60, "rate_valid_days": 14, "conditions": "Salary domiciliation", "reference": "LOS-88213"}
+ "term_months": 60, "rate_valid_days": 14, "conditions": "Salary domiciliation",
+ "fees": [{"label": "Processing fee", "type": "percent", "value": 1, "when": "upfront"},
+          {"label": "Account fee", "type": "fixed", "value": 100, "when": "monthly"}],
+ "late_charges": "2% a year on the late amount", "reference": "LOS-88213"}
 ```
 
 ```json
@@ -83,12 +88,15 @@ With *Rules, then your engine*, `rule` is
 
 | Field | Rule |
 |---|---|
-| `rate_pct` | above 0, at most 100 (% a year) |
+| `rate_pct` | above 0, at most 100. **A percentage**: `10.9` is 10.9 % a year (the bank API `/v1` uses fractions, `0.109`) |
 | `amount` | above 0, never more than the borrower asked for |
 | `term_months` | whole months, 1–480 |
 | `rate_type` | `fixed` (default) or `variable` |
 | `rate_valid_days` | 1–90 (default 14) |
 | `conditions` | optional, up to 1,000 characters, shown to the borrower |
+| `fees` | **required**, `[]` when you charge none. Every fee the client pays, at most 12: `label` (up to 60 characters), `type` `fixed` or `percent` (of the amount, taken once), `value`, `when` `upfront` or `monthly`. Ficium works out the APR from them |
+| `late_charges` | up to 500 characters: what late payment costs. Required in some countries |
+| `reference_rate` | `{"code": "PLR", "margin_pct": 1.5}` when the rate is one of your reference rates (Setup › Products) plus a margin; the two must add up to `rate_pct`. Required in some countries |
 | `reference` | optional, up to 120 characters: your id, shown in Autobid › Activity |
 
 Anything else (a timeout, a non-2xx status, invalid JSON, a value out of range, a

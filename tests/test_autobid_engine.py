@@ -84,6 +84,9 @@ def test_signature_is_hmac_over_timestamp_and_body() -> None:
     assert t == "t=1700000000" and v1 == f"v1={expected}"
 
 
+BID = {"decision": "bid", "rate_pct": 9, "amount": 1, "term_months": 12, "fees": []}
+
+
 def test_parse_bid_and_decline() -> None:
     a = parse_answer(
         {
@@ -91,6 +94,7 @@ def test_parse_bid_and_decline() -> None:
             "rate_pct": 10.5,
             "amount": 400000,
             "term_months": 48,
+            "fees": [],
             "reference": "LOS-9",
         },
         500000,
@@ -110,15 +114,36 @@ def test_parse_bid_and_decline() -> None:
     [
         [],
         {"decision": "maybe"},
-        {"decision": "bid", "rate_pct": 0, "amount": 1, "term_months": 12},
-        {"decision": "bid", "rate_pct": 9, "amount": 600000, "term_months": 12},  # more than asked
-        {"decision": "bid", "rate_pct": 9, "amount": 1, "term_months": 481},
-        {"decision": "bid", "rate_pct": 9, "amount": 1, "term_months": 12, "rate_type": "tracker"},
-        {"decision": "bid", "rate_pct": 9, "amount": 1, "term_months": 12, "rate_valid_days": 0},
+        {**BID, "rate_pct": 0},
+        {**BID, "amount": 600000},  # more than asked
+        {**BID, "term_months": 481},
+        {**BID, "rate_type": "tracker"},
+        {**BID, "rate_valid_days": 0},
+        {k: v for k, v in BID.items() if k != "fees"},  # says nothing about fees
+        {**BID, "fees": [{"label": "Fee", "type": "percent", "value": 1, "when": "monthly"}]},
+        {**BID, "fees": [{"label": "Processing", "value": 1}]},
+        {**BID, "late_charges": ""},
+        {**BID, "reference_rate": {"code": "PLR"}},
     ],
 )
 def test_bad_answers_are_unavailable(payload: Any) -> None:
-    assert parse_answer(payload, 500000).decision == "unavailable"
+    a = parse_answer(payload, 500000)
+    assert a.decision == "unavailable" and a.reason
+
+
+def test_an_answer_carries_every_term() -> None:
+    a = parse_answer(
+        {
+            **BID,
+            "fees": [{"label": "Processing", "type": "percent", "value": 1}],
+            "late_charges": "2% a year",
+            "reference_rate": {"code": "PLR", "margin_pct": 1.5},
+        },
+        500000,
+    )
+    assert a.decision == "bid" and a.late_charges == "2% a year"
+    assert a.fees == [{"label": "Processing", "type": "percent", "value": 1.0, "when": "upfront"}]
+    assert a.reference_rate == {"code": "PLR", "margin_pct": 1.5}
 
 
 def test_ask_refuses_private_address_without_calling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -140,7 +165,7 @@ def test_ask_signs_and_parses(monkeypatch: pytest.MonkeyPatch) -> None:
         seen.update(url=url, body=content, headers=headers)
         return httpx.Response(
             200,
-            json={"decision": "bid", "rate_pct": 9.5, "amount": 450000, "term_months": 60},
+            json={**BID, "rate_pct": 9.5, "amount": 450000, "term_months": 60},
             request=httpx.Request("POST", url),
         )
 

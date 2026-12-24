@@ -434,6 +434,9 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
                 int(answer.term_months or 0),
                 int(answer.rate_valid_days or 14),
                 answer.conditions,
+                fees=answer.fees,
+                late_charges=answer.late_charges,
+                reference_rate=answer.reference_rate,
             )
 
     assert priced is not None
@@ -445,10 +448,16 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
         "amount": priced.amount,
         "term_months": priced.term_months,
         "rate_valid_days": priced.rate_valid_days,
+        "fee_structure": priced.fee_structure(),
     }
     if engine:
         bid_detail["engine"] = engine
     return _act(cfg, rid, priced, rule, ids, bid_detail)
+
+
+def _db_words(e: DBAPIError) -> str:
+    """The database's reason, as the bank reads it under Autobid › Activity."""
+    return str(getattr(e, "orig", e)).split("\n")[0].removeprefix("BID_REFUSED: ")[:300]
 
 
 def _act(
@@ -494,6 +503,7 @@ def _act(
                         term_months=priced.term_months,
                         rate_valid_days=priced.rate_valid_days,
                         conditions=conditions,
+                        fee_structure=priced.fee_structure(),
                         idempotency_key=f"autobid:{iid}:{rid}",
                         submitted_via="autobid",
                     ),
@@ -505,7 +515,7 @@ def _act(
                 return o
             except DBAPIError as e:
                 conn.rollback()
-                msg = str(getattr(e, "orig", e)).split("\n")[0][:300]
+                msg = _db_words(e)
                 kind = "skipped_compliance" if "cannot bid yet" in msg else "error"
                 o = Outcome(iid, kind, **ids, detail={**detail, "reason": msg})
                 _log(conn, rid, o)
@@ -530,6 +540,7 @@ def _act(
                 "term_months": priced.term_months,
                 "rate_valid_days": priced.rate_valid_days,
                 "conditions": conditions,
+                "fee_structure": priced.fee_structure(),
             }
             label = f"Auto-bid: {rule['name']}" if rule else "Auto-bid: decision engine"
             try:
@@ -548,7 +559,7 @@ def _act(
                 ).scalar()
             except DBAPIError as e:
                 conn.rollback()
-                msg = str(getattr(e, "orig", e)).split("\n")[0][:300]
+                msg = _db_words(e)
                 o = Outcome(iid, "error", **ids, detail={**detail, "reason": msg})
                 _log(conn, rid, o)
                 return o
