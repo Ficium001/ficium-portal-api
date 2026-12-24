@@ -165,7 +165,7 @@ def usage(period: Literal["day", "week", "month"] = "day", conn: Session = Depen
         o |= {"title": title_of(o["operation"]), "method": call.method if call else None, "path": call.path if call else None}
     for k in made["keys"]:
         k |= {"label": keys[k["api_key_id"]].label, "key_prefix": keys[k["api_key_id"]].key_prefix}
-    return {**made, "alert": _alert(conn)}
+    return {**made, "time_zone": zone, "alert": _alert(conn)}
 
 
 @router.put("/alert")

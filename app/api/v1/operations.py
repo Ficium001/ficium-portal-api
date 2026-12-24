@@ -27,7 +27,7 @@ OPERATIONS: dict[str, Operation] = {
 
 def title_of(operation: str | None) -> str:
     known = OPERATIONS.get(operation or "")
-    return known.title if known else "Another address"
+    return known.title if known else "Unknown address"
 
 
 def explain(call: dict[str, Any]) -> dict[str, Any]:

@@ -67,7 +67,7 @@ def test_a_call_is_named_explained_and_linked_to_the_reference(bank: Any, api: A
     assert (bids["title"], bids["operation"], bids["docs"], bids["fix"]) == ("List your bids", "list_bids", "/v1/docs/list-bids", None)
     assert (deal["title"], deal["error"]) == ("Read a deal", "missing_scope")
     assert deal["means"] == "The key does not have this permission." and "Create a key" in deal["fix"]
-    assert (unknown["title"], unknown["operation"], unknown["docs"]) == ("Another address", None, "/v1/docs")
+    assert (unknown["title"], unknown["operation"], unknown["docs"]) == ("Unknown address", None, "/v1/docs")
     for call in (bids, deal):
         assert api().get(call["docs"]).status_code == 200
 
@@ -141,7 +141,7 @@ def test_the_overview(bank: Any, api: Any, quiet: Any) -> None:
     assert [(e["error"], e["calls"], e["means"]) for e in day["errors"]] == [("missing_scope", 3, "The key does not have this permission.")]
     assert [(o["title"], o["calls"], o["failed"]) for o in day["operations"]] == [("List your bids", 6, 0), ("Read a deal", 3, 3)]
     assert [(k["label"], k["calls"]) for k in day["keys"]] == [("Loan system", 9)] and day["p95_ms"] == 50
-    assert day["alert"] == {"enabled": True, "percent": 25, "failing_since": None}
+    assert day["alert"] == {"enabled": True, "percent": 25, "failing_since": None} and day["time_zone"] == "Indian/Mauritius"
     for period, bars in (("week", 28), ("month", 30)):
         longer = _get(api, "/api-keys/usage", period=period)
         assert (longer["calls"], len(longer["bars"])) == (10, bars) and len(longer["keys"]) == 2

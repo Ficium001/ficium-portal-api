@@ -135,5 +135,6 @@ form?.addEventListener("submit", async (e) => {
     result.replaceChildren(make("p", { className: "bad", textContent: "No answer. Check your connection and try again." }));
   } finally {
     send.disabled = false;
+    result.scrollIntoView({ block: "nearest" });
   }
 });

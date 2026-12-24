@@ -72,7 +72,7 @@ send your own in the request (up to 64 letters, digits, `.`, `_` or `-`) and it 
 
 Your administrators get a notification and an email when a quarter of your calls fail over ten
 minutes, or over an hour if you make few. They can change that share, or switch it off, under
-**Developers > Overview**. `not_found` and `conflict` don't count: they are answers about your data.
+**Developers > API overview**. `not_found` and `conflict` don't count: they are answers about your data.
 
 ### Limits
 
@@ -106,13 +106,13 @@ reworded. New codes may be added, so treat one you don't know by its status.
 | `not_an_api_key` | 403 | A portal sign-in was sent, not an API key. | Create a key in the portal, under API keys. |
 | `institution_suspended` | 403 | Your institution is suspended. | Contact Ficium. |
 | `institution_not_live` | 403 | Your institution is not live on Ficium yet. | Requests and bids open once Ficium approves it. |
-| `missing_scope` | 403 | The key does not have this permission. | `detail` names it. Create a key that has it. |
+| `missing_scope` | 403 | The key does not have this permission. | Create a key with the permission that the message names. |
 | `forbidden` | 403 | Not allowed for your institution. | Contact Ficium if you expected this to work. |
 | `not_found` | 404 | It does not exist, or is not yours. | Check the id, and that it comes from the same environment. |
 | `unknown_address` | 404 | There is no such address. | Compare it with the reference, letter by letter. |
-| `method_not_allowed` | 405 | This address does not take this method. | `detail` says which it takes. |
-| `conflict` | 409 | Not possible in the current state. | `detail` says why. Read the bid or the deal again before you retry. |
-| `invalid_input` | 422 | Something is missing or wrong. | `fields` names what to correct. The same call will fail again. |
+| `method_not_allowed` | 405 | This address does not take this method. | The message says which it takes. |
+| `conflict` | 409 | Not possible in the current state. | The message says why. Read the bid or the deal again before you retry. |
+| `invalid_input` | 422 | Something is missing or wrong. | The message and `fields` name what to correct. The same call will fail again. |
 | `rate_limited` | 429 | Too many calls. | Try again after the seconds in `Retry-After`. Webhooks save you from polling. |
 | `internal_error` | 500 | Our fault. | Try again later. If it stays, send Ficium the `request_id`. |
 | `unavailable` | 503 | Ficium is busy. | Try again after the seconds in `Retry-After`. |

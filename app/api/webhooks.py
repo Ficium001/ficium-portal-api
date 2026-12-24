@@ -184,7 +184,7 @@ def list_deliveries(
         page.append({**{k: v for k, v in r.items() if k != "payload"},
                      "title": event.label if event else "Test", "body": json.loads(sent)})
     more = {"until": page[-1]["created_at"], "before": page[-1]["id"]} if len(rows) > limit else None
-    return {"deliveries": page, "next": more, "max_attempts": webhooks.ATTEMPTS}
+    return {"deliveries": page, "next": more}
 
 
 @router.get("")
