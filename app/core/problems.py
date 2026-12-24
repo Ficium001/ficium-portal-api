@@ -12,6 +12,7 @@ plain HTTPException everywhere else: its code then follows from the status.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -26,27 +27,39 @@ BY_STATUS = {
     422: "invalid_input", 429: "rate_limited", 500: "internal_error", 503: "unavailable",
 }
 
-# What a bank's system can get from /v1, and what to do about it. Served in /v1/docs.
-BANK_CODES: dict[str, str] = {
-    "missing_api_key": "401. Send `Authorization: Bearer fic_live_...`.",
-    "invalid_api_key": "401. We do not know this key. Check that all of it was copied.",
-    "api_key_not_approved": "401. A second administrator has not approved the key yet.",
-    "api_key_rejected": "401. The key was not approved. Create a new one.",
-    "api_key_expired": "401. Create a new key, or replace a key before it ends.",
-    "api_key_revoked": "401. An administrator stopped this key.",
-    "not_an_api_key": "403. A portal sign-in does not work here.",
-    "institution_suspended": "403. Contact Ficium.",
-    "institution_not_live": "403. Your institution is not live on Ficium yet.",
-    "missing_scope": "403. The key may not do this. Create one that may.",
-    "forbidden": "403. Not allowed for your institution.",
-    "not_found": "404. It does not exist, or is not yours.",
-    "method_not_allowed": "405. This address does not take this method.",
-    "conflict": "409. Not possible in the current state; `detail` says why.",
-    "invalid_input": "422. `fields` names what to correct.",
-    "rate_limited": "429. Wait for the seconds in `Retry-After`.",
-    "internal_error": "500. Our fault. Try again later; quote `request_id` if it stays.",
-    "unavailable": "503. Try again after `Retry-After`.",
-    "channel_paused": "503. Ficium paused the bank API. Try again after `Retry-After`.",
+
+@dataclass(frozen=True)
+class BankCode:
+    status: int
+    means: str
+    fix: str        # what the bank's developer or administrator does about it
+
+
+_WAIT = "Try again after the seconds in `Retry-After`."
+
+# Every code a bank's system can get from /v1. Shown in the reference (/v1/docs/errors) and next to
+# each failed call in the portal, so the advice is written once.
+BANK_CODES: dict[str, BankCode] = {
+    "missing_api_key": BankCode(401, "No API key was sent.", "Send `Authorization: Bearer fic_live_...` with every call."),
+    "invalid_api_key": BankCode(401, "We do not know this key.", "Check that all of it was copied, and nothing else."),
+    "api_key_not_approved": BankCode(401, "The key waits for approval.", "A second administrator approves it in the portal, under Approvals."),
+    "api_key_rejected": BankCode(401, "The key was not approved.", "Create a new one."),
+    "api_key_expired": BankCode(401, "The key has ended.", "Create a new one. Next time replace it before it ends: both work while you switch."),
+    "api_key_revoked": BankCode(401, "An administrator stopped this key.", "Create a new one for this system."),
+    "not_an_api_key": BankCode(403, "A portal sign-in was sent, not an API key.", "Create a key in the portal, under API keys."),
+    "institution_suspended": BankCode(403, "Your institution is suspended.", "Contact Ficium."),
+    "institution_not_live": BankCode(403, "Your institution is not live on Ficium yet.", "Requests and bids open once Ficium approves it."),
+    "missing_scope": BankCode(403, "The key does not have this permission.", "`detail` names it. Create a key that has it."),
+    "forbidden": BankCode(403, "Not allowed for your institution.", "Contact Ficium if you expected this to work."),
+    "not_found": BankCode(404, "It does not exist, or is not yours.", "Check the id, and that it comes from the same environment."),
+    "unknown_address": BankCode(404, "There is no such address.", "Compare it with the reference, letter by letter."),
+    "method_not_allowed": BankCode(405, "This address does not take this method.", "`detail` says which it takes."),
+    "conflict": BankCode(409, "Not possible in the current state.", "`detail` says why. Read the bid or the deal again before you retry."),
+    "invalid_input": BankCode(422, "Something is missing or wrong.", "`fields` names what to correct. The same call will fail again."),
+    "rate_limited": BankCode(429, "Too many calls.", _WAIT + " Webhooks save you from polling."),
+    "internal_error": BankCode(500, "Our fault.", "Try again later. If it stays, send Ficium the `request_id`."),
+    "unavailable": BankCode(503, "Ficium is busy.", _WAIT),
+    "channel_paused": BankCode(503, "Ficium has paused the bank API.", _WAIT),
 }
 
 

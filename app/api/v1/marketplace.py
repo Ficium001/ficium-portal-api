@@ -41,39 +41,39 @@ from ...core.booking import (
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
 from ...core.fees import FeeStructure
-from ...core.live import require_live_api
 from ...core.ratelimit import limiter
-from ...deps import api_key_claims, require_scope
-from ..bids import ImproveBody, stored_conditions
+from ...deps import api_key_claims
+from ..bids import ImproveBody, conditions_text, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
-from . import deals
+from . import deals, schemas
+from .deals import BID_ID, LOAN_ID, STAGE_ID
+from .spec import BIDS, DEALS, FIGURES, call
 
-router = APIRouter(prefix="/v1", tags=["Bank API"])
+router = APIRouter(prefix="/v1")
 router.routes.extend(deals.router.routes)   # one list: /v1/docs and unknown.py read it
+
+
+LIMIT = Query(default=20, ge=1, le=100, description="How many to return.", examples=[20])
+OFFSET = Query(default=0, ge=0, description="How many to skip, for the next page.", examples=[0])
 
 
 # ---------------------------------------------------------------------------
 # GET /v1/requests — Browse marketplace requests eligible for this institution
 # ---------------------------------------------------------------------------
 
-@router.get("/requests", dependencies=[Depends(require_scope("marketplace:read")), Depends(require_live_api)])
+@router.get("/requests", response_model=schemas.RequestList, response_model_exclude_unset=True,
+            **call("List open requests", "marketplace:read", BIDS, live=True))
 def list_requests(
     claims: dict[str, Any] = Depends(api_key_claims),
-    product_type: str | None = Query(default=None, max_length=40),
-    amount_min: float | None = Query(default=None),
-    amount_max: float | None = Query(default=None),
-    limit: int = Query(default=20, le=100),
-    offset: int = Query(default=0, ge=0),
-) -> dict:
+    product_type: str | None = Query(default=None, max_length=40, description="Only this product.", examples=["personal_loan"]),
+    amount_min: float | None = Query(default=None, description="Only this amount or more.", examples=[50000]),
+    amount_max: float | None = Query(default=None, description="Only this amount or less.", examples=[500000]),
+    limit: int = LIMIT,
+    offset: int = OFFSET,
+) -> dict[str, Any]:
     """
-    Open borrower requests this institution may bid on (products it has enabled,
-    not declined by it), as the anonymous request object: the same shape the
-    autobid decision engine receives (app/core/autobid_facts.py).
-
-    Rewritten 2026-11-26: the old query read columns that do not exist
-    (request.product_type, amount_requested, purpose; product_config.product_type,
-    is_active) and status 'open', which ingested requests never take, so this
-    endpoint could never have answered.
+    The client requests you can bid on now: your products, your market, still open, and not
+    declined by you. Newest first. The client is anonymous until they accept a bid.
     """
     iid = claims["institution_id"]
     where = """
@@ -122,13 +122,14 @@ def list_requests(
 # GET /v1/bids — List institution's own bids
 # ---------------------------------------------------------------------------
 
-@router.get("/bids", dependencies=[Depends(require_scope("bids:read"))])
+@router.get("/bids", response_model=schemas.BidList, **call("List your bids", "bids:read", BIDS))
 def list_bids(
     claims: dict[str, Any] = Depends(api_key_claims),
-    status: str | None = Query(default=None),
-    limit: int = Query(default=20, le=100),
-    offset: int = Query(default=0, ge=0),
-) -> dict:
+    status: str | None = Query(default=None, description="Only bids in this state.", examples=["submitted"]),
+    limit: int = LIMIT,
+    offset: int = OFFSET,
+) -> dict[str, Any]:
+    """Your bids and what became of them, newest first."""
     iid = claims["institution_id"]
 
     with _svc() as conn:
@@ -171,7 +172,9 @@ def list_bids(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "bids": [dict(r._mapping) for r in rows],
+        "bids": [{**r._mapping, "conditions": conditions_text(r.conditions),
+                  "counter_reason": r.conditions.get("counter_reason") if isinstance(r.conditions, dict) else None}
+                 for r in rows],
     }
 
 
@@ -180,21 +183,24 @@ def list_bids(
 # ---------------------------------------------------------------------------
 
 class BidSubmitRequest(BaseModel):
-    request_id: uuid.UUID
+    request_id: uuid.UUID = Field(..., description="The request, from `GET /v1/requests`.", examples=[schemas.REQUEST])
     # A fraction, as every bid is stored and shown: 0.0875 = 8.75 % a year. Was gt=0, lt=100,
     # which let a bank send 8.75 meaning 8.75 % and have it shown as 875 %.
-    rate: float = Field(..., gt=0, le=1, description="Annual rate as a fraction: 0.0875 = 8.75 %")
-    rate_type: str = Field(..., pattern="^(fixed|variable)$")
-    amount_offered: float = Field(..., gt=0)
-    term_months: int = Field(..., gt=0, le=600)
-    rate_valid_days: int = Field(default=30, ge=1, le=365)
-    conditions: str | None = Field(default=None, max_length=2000)
-    counter_reason: str | None = Field(
-        default=None, max_length=300,
-        description="For a counter-offer (amount_offered below the amount requested): why it is lower. The client reads it.")
+    rate: float = Field(..., gt=0, le=1, description="Yearly rate as a fraction: 0.0875 is 8.75 %.", examples=[0.0875])
+    rate_type: str = Field(..., pattern="^(fixed|variable)$", description="`fixed` or `variable`.", examples=["fixed"])
+    amount_offered: float = Field(..., gt=0, examples=[250000],
+                                  description="What you offer. Less than was asked is a counter-offer: say why in `counter_reason`.")
+    term_months: int = Field(..., gt=0, le=600, description="Term in months.", examples=[60])
+    rate_valid_days: int = Field(default=30, ge=1, le=365, description="How many days the offer stands.", examples=[30])
+    conditions: str | None = Field(default=None, max_length=2000, examples=["Subject to income verification."],
+                                   description="Your conditions. The client reads them.")
+    counter_reason: str | None = Field(default=None, max_length=300, examples=[None],
+                                       description="Why you offer less than was asked. The client reads it.")
     # {"fees": [{"label", "type": fixed|percent, "value", "when": upfront|monthly}],
     #  "reference": {"code", "margin_pct"}, "late_charges": "..."}. Ficium adds "quote".
-    fee_structure: FeeStructure | None = None
+    fee_structure: FeeStructure | None = Field(
+        default=None, examples=[schemas.FEES],
+        description="Every fee the client pays. Ficium works out the APR from it, so leave none out.")
 
 
 class BidImproveRequest(ImproveBody):
@@ -210,8 +216,6 @@ def _send(claims: dict[str, Any], category: str, payload: dict[str, Any],
     API key, so somebody else has to approve.
     """
     if idempotency_key:
-        if not 8 <= len(idempotency_key) <= 100:
-            raise HTTPException(status_code=422, detail="Idempotency-Key must be 8 to 100 characters.")
         payload["idempotency_key"] = idempotency_key
     try:
         with _svc() as conn:
@@ -229,22 +233,30 @@ def _send(claims: dict[str, Any], category: str, payload: dict[str, Any],
     })
 
 
-@router.post("/bids", status_code=201, response_model=None,
-             dependencies=[Depends(require_scope("bids:write")), Depends(require_live_api)])
+_SENT = {
+    201: (schemas.BidSent, "The client has it."),
+    202: (schemas.BidSent, "Your bank asks for a second person on bids. Somebody other than the person who asked for "
+                           "the key approves it in the portal; then it is in `GET /v1/bids`."),
+}
+_KEY = Header(min_length=8, max_length=100, examples=["los-2027-000123"],
+              description="Your own reference. Sent again with the same one, a call places nothing twice.")
+
+
+@router.post("/bids", status_code=201, response_model=None, **call(
+    "Place a bid", "bids:write", BIDS, live=True, answers=_SENT, refused={
+        "conflict": "Bidding on the request has closed, or your bank has a bid on it already.",
+        "invalid_input": "A field is wrong, or the offer is outside your product limits."}))
 @limiter.limit("60/minute")  # tighter than global default — bid writes are the key abuse vector
 def submit_bid(
     request: Request,  # required by slowapi's per-route limiter
     body: Annotated[BidSubmitRequest, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-    idempotency_key: Annotated[str | None, Header()] = None,
+    idempotency_key: Annotated[str | None, _KEY] = None,
 ) -> JSONResponse:
     """
-    Submit a bid on a marketplace request from an institution system. The same rules as the
-    portal and Autobid (db/111): open request, licensed product, the bank's limits, one offer
-    per request, valid fees. Send an Idempotency-Key to make a retry safe.
-
-    No webhook here: 'bid.accepted' means the BORROWER accepted, and the caller already has
-    the result in this response.
+    Offers your terms on an open request. The same rules hold as in the portal: a product you
+    offer, your own limits, one bid for each request. Always send an `Idempotency-Key`, so a
+    retry is safe. At most 60 a minute for each key.
     """
     p = body.model_dump(mode="json", exclude_none=True, exclude={"conditions", "counter_reason"})
     words = stored_conditions(text=body.conditions, counter_reason=body.counter_reason)
@@ -253,17 +265,23 @@ def submit_bid(
     return _send(claims, "bid.submit", p, idempotency_key)
 
 
-@router.post("/bids/{bid_id}/improve", status_code=201, response_model=None,
-             dependencies=[Depends(require_scope("bids:write")), Depends(require_live_api)])
+@router.post("/bids/{bid_id}/improve", status_code=201, response_model=None, **call(
+    "Improve a bid", "bids:write", BIDS, live=True, answers=_SENT, refused={
+        "conflict": "The bid is no longer open, was improved before, or the new terms are not better.",
+        "invalid_input": "A field is wrong, or the offer is outside your product limits."}))
 @limiter.limit("60/minute")
 def improve_bid(
     request: Request,
-    bid_id: uuid.UUID,
+    bid_id: Annotated[uuid.UUID, BID_ID],
     body: Annotated[BidImproveRequest, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-    idempotency_key: Annotated[str | None, Header()] = None,
+    idempotency_key: Annotated[str | None, _KEY] = None,
 ) -> JSONResponse:
-    """Better terms on a live bid, before the window closes; once per bid in most markets."""
+    """
+    Better terms on a bid the client still has, before the window closes: a lower rate or fee,
+    a higher amount, or longer validity with one of them. Send only what changes. Most markets
+    allow it once for each bid.
+    """
     return _send(claims, "bid.improve", {**body.payload(), "bid_id": str(bid_id)}, idempotency_key)
 
 
@@ -272,31 +290,25 @@ def improve_bid(
 # ---------------------------------------------------------------------------
 
 class StageAdvanceRequest(BaseModel):
-    note: str | None = Field(default=None, max_length=1000)
-    metadata: dict | None = None
+    note: str | None = Field(default=None, max_length=1000, examples=["Documents checked in LOS"],
+                             description="A note for your colleagues, kept on the stage.")
 
 
-@router.put(
-    "/pipeline/{loan_id}/stages/{stage_id}/advance",
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+@router.put("/pipeline/{loan_id}/stages/{stage_id}/advance", response_model=schemas.StageMoved, **call(
+    "Complete a stage", "pipeline:write", DEALS, refused={
+        "not_found": "The deal or the stage is not yours.",
+        "conflict": "It is not the active stage, a required document is open, or it is the credit decision "
+                    "stage. `detail` says which."}))
 def advance_pipeline_stage(
-    loan_id: uuid.UUID,
-    stage_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
+    stage_id: Annotated[uuid.UUID, STAGE_ID],
     body: Annotated[StageAdvanceRequest, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
+) -> dict[str, Any]:
     """
-    Advance a pipeline stage from the institution's LOS.
-
-    The stage must be the deal's active stage. A stage that requires
-    maker-checker goes to 'awaiting_approval' and a portal user approves it
-    (four-eyes stays with people); otherwise it completes and the next stage
-    activates, or the deal completes after the last one.
-
-    Fixed Oct 2026: this compared against 'in_progress' / 'cancelled', which
-    are not values of stage_status_enum / pipeline_status_enum, so every call
-    returned 409 and the endpoint had never worked.
+    Completes the stage the deal is at and starts the next one, or completes the deal after the
+    last. Where your workflow asks for a second person, the stage waits as `awaiting_approval`
+    until a colleague approves it in the portal.
     """
     iid, deal, stage_ref = claims["institution_id"], str(loan_id), str(stage_id)
 
@@ -431,24 +443,21 @@ def _as_key(claims: dict[str, Any], loan_id: uuid.UUID) -> dict[str, Any]:
             "actor_id": None, "actor_email": None, "api_key_id": claims["key_id"]}
 
 
-def _booking(loan_id: uuid.UUID, body: BookingInput, claims: dict[str, Any], correction: bool) -> dict:
+def _booking(loan_id: uuid.UUID, body: BookingInput, claims: dict[str, Any], correction: bool) -> dict[str, Any]:
     with _svc() as conn:
         booking = record_booking(conn, body=body, correction=correction, **_as_key(claims, loan_id))
     return {"loan_id": str(loan_id), **booking}
 
 
-@router.get(
-    "/pipeline/{loan_id}/booking/requirements",
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+@router.get("/pipeline/{loan_id}/booking/requirements", response_model=schemas.BookingNeeds, **call(
+    "See what a booking needs", "pipeline:write", DEALS, refused={"not_found": "The deal is not yours."}))
 def pipeline_booking_requirements(
-    loan_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
+) -> dict[str, Any]:
     """
-    Which optional booking fields this deal needs: monthly_amount (regular
-    savings and investment plans) and/or term_months (term products). Send them
-    with the booking; without them the booking is refused with 422.
+    Which optional fields the booking of this deal must carry: `monthly_amount` for regular savings
+    and investment plans, `term_months` for term products. Without them the booking is refused.
     """
     with _svc() as conn:
         needs = fee_inputs(conn, claims["institution_id"], str(loan_id))
@@ -457,53 +466,59 @@ def pipeline_booking_requirements(
     return {"loan_id": str(loan_id), "requires": needs}
 
 
-@router.post(
-    "/pipeline/{loan_id}/booking/closure",
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+@router.post("/pipeline/{loan_id}/booking/closure", response_model=schemas.Booking, **call(
+    "Report that the account ended", "pipeline:write", DEALS, refused={
+        "not_found": "The deal is not yours, or has no booking.",
+        "conflict": "The booking is closed already.",
+        "invalid_input": "The date is before the booking or in the future, or the reason is too short."}))
 def close_pipeline_booking(
-    loan_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
     body: Annotated[ClosureInput, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
+) -> dict[str, Any]:
     """
-    Report that the booked account ended: the client stopped the plan, closed
-    the deposit or cancelled the loan. Once only; a closed booking can no
-    longer be corrected. Fires the deal.booking_closed webhook.
+    The booked account ended: the client stopped the plan, closed the deposit or cancelled the
+    loan. Once only, and a closed booking can no longer be corrected. Sends `deal.booking_closed`.
     """
     with _svc() as conn:
         booking = record_closure(conn, body=body, **_as_key(claims, loan_id))
     return {"loan_id": str(loan_id), **booking}
 
 
-@router.post(
-    "/pipeline/{loan_id}/booking",
-    status_code=201,
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+_BOOKING_REFUSED = {
+    "not_found": "The deal is not yours.",
+    "conflict": "A stage is still open, the reference is used by another deal, or the booking is recorded or "
+                "closed already. `detail` says which.",
+    "invalid_input": "A field is missing or wrong: a date outside the deal, or an amount above it.",
+}
+
+
+@router.post("/pipeline/{loan_id}/booking", status_code=201, response_model=schemas.Booking, **call(
+    "Record the booking", "pipeline:write", DEALS, refused=_BOOKING_REFUSED))
 def record_pipeline_booking(
-    loan_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
     body: Annotated[BookingInput, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
+) -> dict[str, Any]:
     """
-    Record that the deal's loan is booked in your core banking system.
-    The deal must have completed every processing stage. One booking per deal;
-    use PUT to correct it. Fires the deal.booked webhook.
+    The deal is booked in your core banking system. Every stage must be done first, and a deal has
+    one booking: correct it with `PUT`. Sends `deal.booked`.
     """
     return _booking(loan_id, body, claims, correction=False)
 
 
-@router.put(
-    "/pipeline/{loan_id}/booking",
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+@router.put("/pipeline/{loan_id}/booking", response_model=schemas.Booking, **call(
+    "Correct the booking", "pipeline:write", DEALS, refused={
+        **_BOOKING_REFUSED, "not_found": "The deal is not yours, or has no booking."}))
 def correct_pipeline_booking(
-    loan_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
     body: Annotated[BookingInput, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
-    """Correct a recorded booking. Previous values are kept in the audit trail."""
+) -> dict[str, Any]:
+    """
+    Replaces a recorded booking: send every field again. The old values stay in your audit log.
+    Sends `deal.booking_corrected`.
+    """
     return _booking(loan_id, body, claims, correction=True)
 
 
@@ -512,26 +527,19 @@ def correct_pipeline_booking(
 # its decision, for products whose credit stage is decision_source='external'.
 # ---------------------------------------------------------------------------
 
-@router.post(
-    "/pipeline/{loan_id}/credit-decision",
-    status_code=201,
-    dependencies=[Depends(require_scope("pipeline:write"))],
-)
+@router.post("/pipeline/{loan_id}/credit-decision", status_code=201, response_model=schemas.DecisionRecorded, **call(
+    "Record the credit decision", "pipeline:write", DEALS, refused={
+        "not_found": "The deal is not yours.",
+        "conflict": "The deal is not at its credit decision stage, or credit for this product is decided in the portal.",
+        "invalid_input": "The outcome needs conditions or a reason that you did not send."}))
 def record_pipeline_credit_decision(
-    loan_id: uuid.UUID,
+    loan_id: Annotated[uuid.UUID, LOAN_ID],
     body: Annotated[CreditDecisionInput, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-) -> dict:
+) -> dict[str, Any]:
     """
-    Record the credit decision made in your own system.
-
-    outcome: approved | approved_with_conditions | referred_back | declined.
-    external_reference is required (your application or minute number).
-    conditions are required for approved_with_conditions; reason for
-    referred_back and declined. Approval advances the deal, refer-back keeps
-    the stage open, decline declines the deal. Fires deal.credit_decided (and
-    deal.closed on decline). Refused with 409 for products whose credit is
-    decided in Ficium's approval engine.
+    The decision your own credit system made. An approval moves the deal on, `referred_back` keeps the
+    stage open, and `declined` ends the deal. Sends `deal.credit_decided`, and `deal.closed` when declined.
     """
     with _svc() as conn:
         decision = record_decision(conn, body=body, **_as_key(claims, loan_id))
@@ -542,12 +550,12 @@ def record_pipeline_credit_decision(
 # GET /v1/analytics/summary
 # ---------------------------------------------------------------------------
 
-@router.get("/analytics/summary", dependencies=[Depends(require_scope("analytics:read"))])
+@router.get("/analytics/summary", response_model=schemas.Figures, **call("Read your totals", "analytics:read", FIGURES))
 def analytics_summary(
     claims: dict[str, Any] = Depends(api_key_claims),
-    days: int = Query(default=30, ge=1, le=365),
-) -> dict:
-    """Summarised bid/pipeline performance metrics for the institution."""
+    days: int = Query(default=30, ge=1, le=365, description="How many days back.", examples=[30]),
+) -> dict[str, Any]:
+    """Your bids and deals over a period, counted and averaged."""
     iid = claims["institution_id"]
 
     with _svc() as conn:

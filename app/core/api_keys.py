@@ -117,5 +117,5 @@ def warn_expiring() -> list[Alert]:
         return [raise_alert(
             conn, k.institution_id, f"API key ends soon: {k.label}",
             f"The key {k.key_prefix}... stops working on {k.expires_at:%d %B %Y}. Replace it under "
-            "Setup > API keys: both keys work while you switch over.",
+            "Developers > API keys: both keys work while you switch over.",
             "/setup?section=institution&tab=api-keys", {"api_key_id": k.id}) for k in due]

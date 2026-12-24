@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (sentences read better on one line)
 # =============================================================================
 # ficium-portal-api — Booking hand-off (core banking)
 #
@@ -45,28 +46,27 @@ MODULE_KEY = "inst:booking"
 
 
 class BookingInput(BaseModel):
-    core_reference:   str = Field(
-        ..., min_length=1, max_length=64,
-        description="Loan account / contract number in the core banking system.",
-    )
-    booked_on:        date
-    disbursed_amount: Decimal = Field(..., gt=0, max_digits=18, decimal_places=2)
-    disbursed_on:     date | None = None
-    monthly_amount:   Decimal | None = Field(
-        default=None, ge=0, max_digits=18, decimal_places=2,
-        description="Regular contribution the client committed to (savings and investment plans).",
-    )
-    term_months:      int | None = Field(
-        default=None, ge=1, le=600,
-        description="Term of the booked product in months, when it differs from the accepted deal.",
-    )
-    notes:            str | None = Field(default=None, max_length=1000)
+    core_reference: str = Field(
+        ..., min_length=1, max_length=64, examples=["LN-000817"],
+        description="The account or contract number in your core banking system.")
+    booked_on: date = Field(..., description="Booking date, not in the future.", examples=["2027-01-20"])
+    disbursed_amount: Decimal = Field(
+        ..., gt=0, max_digits=18, decimal_places=2, examples=[250000],
+        description="Amount paid out, at most the amount agreed.")
+    disbursed_on: date | None = Field(default=None, description="Date paid out.", examples=["2027-01-20"])
+    monthly_amount: Decimal | None = Field(
+        default=None, ge=0, max_digits=18, decimal_places=2, examples=[None],
+        description="Regular contribution the client committed to, for savings and investment plans.")
+    term_months: int | None = Field(
+        default=None, ge=1, le=600, examples=[None],
+        description="Term booked, when it differs from the deal.")
+    notes: str | None = Field(default=None, max_length=1000, description="A note for your colleagues.", examples=[None])
 
 
 class ClosureInput(BaseModel):
-    closed_on: date
-    reason:    str = Field(..., min_length=5, max_length=500,
-                           description="Why the account ended, e.g. 'client stopped the plan'.")
+    closed_on: date = Field(..., description="When it ended: from the booking date to today.", examples=["2027-06-30"])
+    reason: str = Field(..., min_length=5, max_length=500, examples=["Client repaid early"],
+                        description="Why the account ended.")
 
 
 # code -> (HTTP status, message shown to the officer / API client)

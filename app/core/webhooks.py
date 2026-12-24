@@ -281,7 +281,7 @@ def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> 
     if hook["switched_off"]:
         title = f"Webhook switched off: {hook['label']}"
         body = (f"It has not worked for {SWITCH_OFF_AFTER}. Last answer: {said}. New events are kept for "
-                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Setup > Webhooks.")
+                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Developers > Webhooks.")
         conn.execute(text("""
             INSERT INTO audit.event (actor_type, institution_id, action, resource_type, resource_id, resource_label,
                                      outcome, metadata)

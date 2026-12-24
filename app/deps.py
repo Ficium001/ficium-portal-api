@@ -230,6 +230,6 @@ def require_scope(scope: str):
     def _check(claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
         if scope not in claims.get("scopes", []):
             raise Problem(403, "missing_scope", f"This API key does not have the scope {scope}. "
-                                                "Create a key with it in Setup > API keys.")
+                                                "Create a key with it under Developers > API keys.")
         return claims
     return _check

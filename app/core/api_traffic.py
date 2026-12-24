@@ -63,7 +63,7 @@ CHANNELS: dict[str, Channel] = {
 }
 
 # Calls that are not business traffic: probes, metrics, docs, CORS preflight.
-_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/openapi.json", "/v1/docs", "/v1/openapi.json"})
+_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/openapi.json", "/v1/openapi.json"})
 
 OK, CLIENT, SERVER, NETWORK, BLOCKED = (
     "ok",
@@ -99,7 +99,7 @@ _PORTAL_UNDER_V1 = ("/v1/autobid", "/v1/entitlements")
 
 def inbound_channel(path: str, method: str = "GET") -> str | None:
     """Which channel an inbound request belongs to, or None for probes, docs and CORS preflight."""
-    if method == "OPTIONS" or path in _EXEMPT_PATHS:
+    if method == "OPTIONS" or path in _EXEMPT_PATHS or f"{path}/".startswith("/v1/docs/"):
         return None
     if path.startswith("/internal/admin/v1"):
         return "admin.channel"

@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (sentences read better on one line)
 # =============================================================================
 # ficium-portal-api — Credit decision, irrespective of where it is made
 #
@@ -38,21 +39,22 @@ Outcome = Literal["approved", "approved_with_conditions", "referred_back", "decl
 
 
 class CreditDecisionInput(BaseModel):
-    outcome: Outcome
+    outcome: Outcome = Field(..., description="The decision.", examples=["approved_with_conditions"])
     external_reference: str = Field(
-        ..., min_length=1, max_length=64,
-        description="Reference in your credit system (application or minute number).",
+        ..., min_length=1, max_length=64, examples=["CR-2027-0042"],
+        description="Reference in your credit system: the application or minute number.",
     )
     conditions: list[str] = Field(
-        default_factory=list, max_length=30,
-        description="Required for approved_with_conditions; not allowed otherwise.",
+        default_factory=list, max_length=30, examples=[["Proof of income"]],
+        description="Needed for `approved_with_conditions`, not allowed otherwise. Each becomes a required document at payout.",
     )
     reason: str | None = Field(
-        default=None, max_length=2000,
-        description="Required for referred_back and declined (at least 5 characters).",
+        default=None, max_length=2000, examples=[None],
+        description="Needed for `referred_back` and `declined`, at least 5 characters.",
     )
     decided_at: datetime | None = Field(
-        default=None, description="When your credit system decided. Defaults to now.",
+        default=None, description="When your credit system decided. Now, if you leave it out.",
+        examples=["2027-01-12T15:20:00Z"],
     )
 
     @field_validator("conditions")

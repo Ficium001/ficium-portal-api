@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.routing import APIRoute
 
+from ...core.problems import Problem
 from ...deps import api_key_claims
 from . import marketplace
 
@@ -23,4 +24,4 @@ def unknown_address(request: Request, claims: dict[str, Any] = Depends(api_key_c
     if takes:
         raise HTTPException(405, f"This address takes {', '.join(takes)}, not {request.method}.",
                             headers={"Allow": ", ".join(takes)})
-    raise HTTPException(404, "There is no such address in the bank API. The list is at /v1/docs.")
+    raise Problem(404, "unknown_address", "There is no such address in the bank API. The list is at /v1/docs.")

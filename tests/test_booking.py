@@ -30,6 +30,7 @@ INST = "31b3ee32-2864-4875-8920-cc5f27240971"
 USER = "4224540d-d59c-4584-8271-cb6ef24c472d"
 DEAL = "5a0c7c1e-1111-4222-8333-944455556666"
 STAGE = "6b1d8d2f-2222-4333-8444-a55566667777"
+NEXT = "7c2e9e30-3333-4444-8555-b66677778888"
 
 BODY = {
     "core_reference": "LN-2026-0001", "booked_on": "2026-10-15", "disbursed_amount": "950000.00",
@@ -439,7 +440,7 @@ class _AdvanceSession(FakeSession):
                                       requires_maker_checker=self.mc,
                                       approval_route=False, decision_source="internal"))
         if "RETURNING id, position" in q:
-            return _Result(first=_Row(id="s2", position=2) if self.has_next else None)
+            return _Result(first=_Row(id=NEXT, position=2) if self.has_next else None)
         return _Result()
 
 
@@ -466,7 +467,7 @@ def test_v1_advance_completes_active_stage_and_activates_next() -> None:
     with _advance(s) as client:
         r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.status_code == 200, r.text
-    assert r.json()["next_stage_id"] == "s2"
+    assert r.json()["next_stage_id"] == NEXT
     assert any("SET status     = 'active'" in q for q in s.sql)
     assert any("current_stage_id" in q for q in s.sql)
 

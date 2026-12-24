@@ -17,21 +17,25 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from sqlalchemy import text
 
 from ...core.autobid_facts import load_request, request_object
 from ...core.client_ip import client_ip
 from ...core.db import service_session as _svc
 from ...core.ratelimit import limiter
-from ...deps import api_key_claims, require_scope
+from ...deps import api_key_claims
 from ..bids import conditions_text
+from . import schemas
+from .spec import CLIENTS, DEALS, call
 
-router = APIRouter(prefix="/v1", tags=["Bank API"])
+router = APIRouter(prefix="/v1")
 
-_READ = [Depends(require_scope("pipeline:read"))]
+BID_ID = Path(description="The bid: `id` in `GET /v1/bids`.", examples=[schemas.BID])
+LOAN_ID = Path(description="The deal: `loan_id` in `GET /v1/pipeline` and in the webhooks.", examples=[schemas.DEAL])
+STAGE_ID = Path(description="The stage the deal is at: `stage_id` in `GET /v1/pipeline/{loan_id}`.", examples=[schemas.STAGE])
 
 _DEAL = """
     SELECT lp.id AS loan_id, lp.bid_id, lp.request_id, lp.status::text AS status,
@@ -50,12 +54,12 @@ _DEAL = """
 """
 
 
-@router.get("/pipeline", dependencies=_READ)
+@router.get("/pipeline", response_model=schemas.DealList, **call("List your deals", "pipeline:read", DEALS))
 def list_deals(
     claims: dict[str, Any] = Depends(api_key_claims),
-    status: Literal["active", "completed", "declined", "withdrawn"] | None = Query(default=None),
-    limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    status: Literal["active", "completed", "declined", "withdrawn"] | None = Query(default=None, description="Only deals in this state.", examples=["active"]),
+    limit: int = Query(default=20, ge=1, le=100, description="How many to return.", examples=[20]),
+    offset: int = Query(default=0, ge=0, description="How many to skip, for the next page.", examples=[0]),
 ) -> dict[str, Any]:
     """Your deals, newest first, each with the stage it is at. For the rest of a deal, read it by its `loan_id`."""
     of = {"iid": claims["institution_id"], "status": status, "lim": limit, "off": offset}
@@ -70,8 +74,9 @@ def list_deals(
     return {"total": total, "limit": limit, "offset": offset, "deals": [dict(r) for r in rows]}
 
 
-@router.get("/pipeline/{loan_id}", dependencies=_READ)
-def read_deal(loan_id: uuid.UUID, claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
+@router.get("/pipeline/{loan_id}", response_model=schemas.Deal, **call(
+    "Read a deal", "pipeline:read", DEALS, refused={"not_found": "The deal is not yours."}))
+def read_deal(loan_id: Annotated[uuid.UUID, LOAN_ID], claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
     """
     One deal: the terms the client accepted, every stage and document, the credit decisions and
     the booking. No personal data: the client is at `GET /v1/bids/{bid_id}/client`.
@@ -116,14 +121,15 @@ def read_deal(loan_id: uuid.UUID, claims: dict[str, Any] = Depends(api_key_claim
     }
 
 
-@router.get("/bids/{bid_id}/client", dependencies=[Depends(require_scope("clients:read"))])
+@router.get("/bids/{bid_id}/client", response_model=schemas.Client, response_model_exclude_unset=True, **call(
+    "Read the client", "clients:read", CLIENTS, refused={"not_found": "The bid is not yours, or the client has not accepted it."}))
 @limiter.limit("60/minute")  # one client per won bid: more than this is copying, not opening accounts
-def read_client(request: Request, bid_id: uuid.UUID,
+def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
                 claims: dict[str, Any] = Depends(api_key_claims)) -> dict[str, Any]:
     """
-    Who the client is, once they accepted your bid, and the figures they gave with their request
-    (`facts`, named as in `GET /v1/requests`). Personal data: every read is in your audit log with
-    the key that made it. `404` until the bid is accepted. A detail the client did not give is null.
+    Who the client is, once they accepted your bid, and the figures they gave with their request.
+    Personal data: every read is in your audit log with the key that made it, and a key may make 60
+    a minute. A detail the client did not give is null.
     """
     iid = claims["institution_id"]
     with _svc() as conn:
