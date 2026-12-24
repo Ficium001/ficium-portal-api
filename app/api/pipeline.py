@@ -51,7 +51,7 @@ from .notifications import _write_notification
 log = structlog.get_logger()
 
 # Every route below requires the institution to be licensed for the
-# "pipeline" module (institution.institution.modules) — a pricing/
+# "pipeline" module (institution.licensed_modules) — a pricing/
 # entitlement gate. Each route then asks for the person's own access.
 router = APIRouter(
     prefix="/pipelines",

@@ -13,6 +13,7 @@ import pytest
 
 from scripts.schema_baseline import SCHEMAS
 from tests.test_bid_rules_db import DSN, World
+from tests.test_reconcile import reconcile
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
@@ -106,6 +107,32 @@ def test_with_real_rows_it_reads_statuses_and_nothing_else(w: World) -> None:
     assert w.q("SELECT status FROM ops.check_request WHERE id = %s", w.request) == "accepted"
     assert w.q("SELECT status FROM ops.check_bid WHERE id = %s", bid) == "accepted"
     assert w.q("SELECT can_bid FROM ops.check_live_bank WHERE name = 'Test Bank'") is not None
+
+
+@pytest.mark.parametrize(("status", "ends", "reported"), [
+    (None, None, False),               # no Deals: no deal, by design (db/056)
+    ("active", None, True),            # switched on in the admin site
+    ("active", "yesterday", False),    # ran out
+    ("suspended", None, False),
+])
+def test_an_accepted_offer_without_a_deal_is_reported_if_the_bank_has_deals(
+    w: World, status: str | None, ends: str | None, reported: bool
+) -> None:
+    """Since db/115 a bank gets Deals through entitlements. The check looked at the older
+    institution.modules only, so it skipped every bank licensed that way (db/125)."""
+    bid = w.place()
+    w.accept(bid)
+    if status:
+        w.q("""INSERT INTO entitlements.institution_entitlement
+                 (institution_id, module_code, status, valid_from, valid_to)
+               VALUES (%s, 'DEALS', %s, now() - interval '9 days', %s::timestamptz)""",
+            w.bank, status, ends)
+    w.q("SET LOCAL ROLE ci_readonly")
+    bids = _all(w, "SELECT to_jsonb(b) FROM ops.check_bid b WHERE id = %s", bid)
+    found = reconcile.find(
+        {"requests": [], "deal_progress": []}, {"requests": [], "bids": bids, "pipelines": []}
+    )
+    assert [(rule, i) for rule, i, _ in found] == ([("R8", bid)] if reported else [])
 
 
 def test_the_checks_run_as_this_login(monkeypatch: pytest.MonkeyPatch) -> None:

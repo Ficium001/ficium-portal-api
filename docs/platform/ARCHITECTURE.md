@@ -197,7 +197,7 @@ Three independent layers, all of which must pass.
 
 | Layer | Mechanism | Stored in |
 |---|---|---|
-| **Entitlement** — is this module licensed to the tenant? | `require_module(...)` dependency on the route | `institution.institution.modules` (jsonb) |
+| **Entitlement** — is this module licensed to the tenant? | `require_module(...)` dependency on the route | `entitlements.institution_entitlement`, set in the admin site, plus the older `institution.institution.modules`. Ask `institution.licensed_modules()`, never one of the two |
 | **Permission** — is this module granted to the user's group? | `module_permissions[]` checked in `PortalShell` and on the API | `institution.group` / `portal_admin.user_groups` |
 | **Row scope** — may this row be read? | RLS via `institution.get_my_institution_id()` | Policy per table |
 
@@ -210,7 +210,7 @@ permitted still never rendered. It now has a fallback "Other" bucket.
 vs `("inst:doctemplates")` vs `("AUTOBID")`. That inconsistency mirrors genuinely
 inconsistent backend keys. Normalising the frontend map alone silently revokes
 live entitlements; it needs a backend change plus a migration of
-`institution.modules` values, in that order.
+`institution.modules` and `entitlements.module.portal_module` values, in that order.
 
 ## 6. Request lifecycle
 
@@ -322,7 +322,7 @@ entry also fails, so an exception cannot quietly become permanent.
 
 Every feature is a self-contained module with its own `pages/`, `components/`,
 `hooks/`, `api/`, `types/`. No cross-module imports except through `shared/`.
-Each portal module has a key in `institution.modules`.
+Each licensed portal module has its key in `institution.licensed_modules()`.
 
 Server state is TanStack Query v5. Query keys are declared in a `*QueryKeys`
 object in the feature's hook file, `staleTime` is always explicit, and mutations

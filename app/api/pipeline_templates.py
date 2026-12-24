@@ -27,7 +27,7 @@ from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, require_module, tenant_conn
 
 # Every route below requires the institution to be licensed for the
-# "pipeline" module (institution.institution.modules) — a pricing/
+# "pipeline" module (institution.licensed_modules) — a pricing/
 # entitlement gate, separate from per-user group RBAC.
 router = APIRouter(
     prefix="/pipelines/templates",

@@ -7,7 +7,7 @@
 # generation against a deal (loan_pipeline) snapshot, and .docx/.pdf output.
 #
 # Gate: institution-level licensing via require_module("inst:doctemplates")
-# (institution.institution.modules) — same mechanism as the pipeline module.
+# (institution.licensed_modules) — same mechanism as the pipeline module.
 # Documents made from a deal carry the client's name, birth date and ID number, so
 # those routes also ask for the person's own access (require_permission).
 #

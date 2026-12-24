@@ -159,7 +159,7 @@ missing mandatory documents cannot bid regardless of its module entitlements.
 ### 4.2 Modules
 
 Sixteen institution modules. Each is separately licensed
-(`institution.institution.modules`) and separately permissioned per group
+(`institution.licensed_modules()`) and separately permissioned per group
 (`module_permissions[]`).
 
 | Key | Label | Function |
