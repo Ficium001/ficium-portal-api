@@ -81,10 +81,10 @@ class SubmitBody(Terms):
 
 class ImproveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    rate: float | None = Field(default=None, ge=0, le=1)
-    amount_offered: float | None = Field(default=None, gt=0)
-    rate_valid_days: int | None = Field(default=None, ge=1, le=365)
-    fee_structure: FeeStructure | None = None
+    rate: float | None = Field(default=None, ge=0, le=1, description="Lower yearly rate, as a fraction.", examples=[0.085])
+    amount_offered: float | None = Field(default=None, gt=0, description="Higher amount.", examples=[None])
+    rate_valid_days: int | None = Field(default=None, ge=1, le=365, description="Longer validity, with one of the others.", examples=[None])
+    fee_structure: FeeStructure | None = Field(default=None, description="Lower fees: every fee again, not only the one that changes.", examples=[None])
 
     def payload(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)

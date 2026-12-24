@@ -39,7 +39,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -156,7 +156,7 @@ def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
 
 
 def encode(event_id: str, event_type: str, occurred_at: datetime, payload: dict[str, Any]) -> bytes:
-    return json.dumps({"event_id": event_id, "event_type": event_type, "occurred_at": occurred_at.isoformat(),
+    return json.dumps({"event_id": event_id, "event_type": event_type, "occurred_at": occurred_at.astimezone(UTC).isoformat(),
                        **payload}, separators=(",", ":"), ensure_ascii=False).encode()
 
 
@@ -281,7 +281,7 @@ def _alert(conn: Session, d: Delivery, hook: dict[str, Any], answer: Answer) -> 
     if hook["switched_off"]:
         title = f"Webhook switched off: {hook['label']}"
         body = (f"It has not worked for {SWITCH_OFF_AFTER}. Last answer: {said}. New events are kept for "
-                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Setup > Webhooks.")
+                f"{KEEP_WAITING}. Fix the endpoint, then switch it on again under Developers > Webhooks.")
         conn.execute(text("""
             INSERT INTO audit.event (actor_type, institution_id, action, resource_type, resource_id, resource_label,
                                      outcome, metadata)

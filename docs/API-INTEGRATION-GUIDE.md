@@ -2,22 +2,25 @@
 
 For the engineers who connect a bank's own systems to Ficium.
 
-- **You call us** (section 2 to 4): read requests, place bids, move deals forward.
-- **We call you** (section 5): signed webhooks when something happens.
-
-Every route, field and answer: `<base URL>/v1/docs`. The same as a file for Postman or a client
-generator: `<base URL>/v1/openapi.json`. Both are open, no key needed.
+- **You call us**: read requests, place bids, move deals forward.
+- **We call you**: signed webhooks when something happens.
 
 | Environment | Base URL |
 |---|---|
 | UAT | `https://portal-api-uat.ficium.net` |
 | Production | Ficium gives it to you at go-live |
 
+<!-- The site at /v1/docs shows the guide up to here on its first page. -->
+
+This guide is also at `<base URL>/v1/docs`, with every call, field and event, samples in five
+languages and a form to try each call. As a file for Postman or a client generator:
+`<base URL>/v1/openapi.json`. Both are open, no key needed.
+
 ---
 
-## 1. Get a key
+## Get a key
 
-1. In the portal, an administrator opens **API keys**, names the key after the
+1. In the portal, an administrator opens **Developers > API keys**, names the key after the
    system that will use it and picks what it may do.
 2. The key (`fic_live_...`) is shown **once**. Put it in your vault. Ficium keeps only a fingerprint
    of it and cannot show it again.
@@ -45,7 +48,7 @@ before a key ends.
 
 ---
 
-## 2. Call the API
+## Call the API
 
 ```http
 GET /v1/bids HTTP/1.1
@@ -57,50 +60,19 @@ Bodies and answers are JSON. Times are UTC (ISO 8601). **Rates are fractions**: 
 a year. Amounts are in the request's currency. New fields may be added to an answer at any time, so
 ignore the ones you don't know. Anything that would break you goes to `/v2`.
 
-### Errors
-
-Every error, on every route, has the same shape:
-
-```json
-{"error": "missing_scope",
- "detail": "This API key does not have the scope bids:write. Create a key with it in Setup > API keys.",
- "request_id": "6f1f0f7e2c0d4b7c9a5e8b3d1c2a4f60"}
-```
-
-Let your code act on `error`: a code never changes its meaning. `detail` is for people and may be
-reworded. New codes may be added, so treat one you don't know by its status.
-
-| `error` | Status | What it means |
-|---|---|---|
-| `missing_api_key` | 401 | Send `Authorization: Bearer fic_live_...`. |
-| `invalid_api_key` | 401 | We do not know this key. Check that all of it was copied. |
-| `api_key_not_approved` | 401 | A second administrator has not approved the key yet. |
-| `api_key_rejected` | 401 | The key was not approved. Create a new one. |
-| `api_key_expired` | 401 | Create a new key, or replace a key before it ends. |
-| `api_key_revoked` | 401 | An administrator stopped this key. |
-| `not_an_api_key` | 403 | A portal sign-in does not work here. |
-| `institution_suspended` | 403 | Contact Ficium. |
-| `institution_not_live` | 403 | Your institution is not live on Ficium yet. |
-| `missing_scope` | 403 | The key may not do this. Create one that may. |
-| `forbidden` | 403 | Not allowed for your institution. |
-| `not_found` | 404 | It does not exist, or is not yours. |
-| `method_not_allowed` | 405 | This address does not take this method. |
-| `conflict` | 409 | Not possible in the current state; `detail` says why. |
-| `invalid_input` | 422 | `fields` names what to correct. |
-| `rate_limited` | 429 | Wait for the seconds in `Retry-After`. |
-| `internal_error` | 500 | Our fault. Try again later; quote `request_id` if it stays. |
-| `unavailable` | 503 | Try again after `Retry-After`. |
-| `channel_paused` | 503 | Ficium paused the bank API. Try again after `Retry-After`. |
-
-With `invalid_input` you also get `fields`: `[{"field": "rate", "message": "..."}]`.
-
 ### Find a call
 
 Every answer carries an **`X-Request-Id`**, the same as `request_id` in an error. Your administrators
-find that call in the portal under **API calls**: time, address, answer and reason, for 90
-days, including calls with a key that no longer works. Request bodies and query values are not kept.
-Quote the id to Ficium and we find the call too. You may
+find that call in the portal under **Developers > API calls**: time, address, answer, reason and what
+to do, for 90 days, including calls with a key that no longer works. Request bodies and query values
+are not kept. Quote the id to Ficium and we find the call too. You may
 send your own in the request (up to 64 letters, digits, `.`, `_` or `-`) and it is kept.
+
+### When calls start failing
+
+Your administrators get a notification and an email when a quarter of your calls fail over ten
+minutes, or over an hour if you make few. They can change that share, or switch it off, under
+**Developers > API overview**. `not_found` and `conflict` don't count: they are answers about your data.
 
 ### Limits
 
@@ -110,7 +82,49 @@ Webhooks save you from polling.
 
 ---
 
-## 3. Bid
+## Errors
+
+Every error, on every route, has the same shape:
+
+```json
+{"error": "missing_scope",
+ "detail": "This API key does not have the scope bids:write. Create a key with it under Developers > API keys.",
+ "request_id": "6f1f0f7e2c0d4b7c9a5e8b3d1c2a4f60"}
+```
+
+Let your code act on `error`: a code never changes its meaning. `detail` is for people and may be
+reworded. New codes may be added, so treat one you don't know by its status.
+
+| `error` | Status | What it means | What to do |
+|---|---|---|---|
+| `missing_api_key` | 401 | No API key was sent. | Send `Authorization: Bearer fic_live_...` with every call. |
+| `invalid_api_key` | 401 | We do not know this key. | Check that all of it was copied, and nothing else. |
+| `api_key_not_approved` | 401 | The key waits for approval. | A second administrator approves it in the portal, under Approvals. |
+| `api_key_rejected` | 401 | The key was not approved. | Create a new one. |
+| `api_key_expired` | 401 | The key has ended. | Create a new one. Next time replace it before it ends: both work while you switch. |
+| `api_key_revoked` | 401 | An administrator stopped this key. | Create a new one for this system. |
+| `not_an_api_key` | 403 | A portal sign-in was sent, not an API key. | Create a key in the portal, under API keys. |
+| `institution_suspended` | 403 | Your institution is suspended. | Contact Ficium. |
+| `institution_not_live` | 403 | Your institution is not live on Ficium yet. | Requests and bids open once Ficium approves it. |
+| `missing_scope` | 403 | The key does not have this permission. | Create a key with the permission that the message names. |
+| `forbidden` | 403 | Not allowed for your institution. | Contact Ficium if you expected this to work. |
+| `not_found` | 404 | It does not exist, or is not yours. | Check the id, and that it comes from the same environment. |
+| `unknown_address` | 404 | There is no such address. | Compare it with the reference, letter by letter. |
+| `method_not_allowed` | 405 | This address does not take this method. | The message says which it takes. |
+| `conflict` | 409 | Not possible in the current state. | The message says why. Read the bid or the deal again before you retry. |
+| `invalid_input` | 422 | Something is missing or wrong. | The message and `fields` name what to correct. The same call will fail again. |
+| `rate_limited` | 429 | Too many calls. | Try again after the seconds in `Retry-After`. Webhooks save you from polling. |
+| `internal_error` | 500 | Our fault. | Try again later. If it stays, send Ficium the `request_id`. |
+| `unavailable` | 503 | Ficium is busy. | Try again after the seconds in `Retry-After`. |
+| `channel_paused` | 503 | Ficium has paused the bank API. | Try again after the seconds in `Retry-After`. |
+
+With `invalid_input` you also get `fields`: `[{"field": "rate", "message": "..."}]`.
+
+---
+
+## Bid
+
+Read the requests you can bid on: your products, your market, still open. The client is anonymous.
 
 ```http
 GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
@@ -123,9 +137,9 @@ GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
     "request_id": "3f8a1b2c-...",
     "product_type": "personal_loan",
     "status": "open",
-    "bid_window_closes_at": "2027-01-08T14:00:00+00:00",
-    "created_at": "2027-01-05T09:12:44+00:00",
-    "allocation_mode": "single",
+    "bid_window_closes_at": "2027-01-08T14:00:00Z",
+    "created_at": "2027-01-05T09:12:44Z",
+    "allocation_mode": null,
     "facts": {"product": "personal_loan", "amount": 250000, "term_months": 60, "currency": "MUR",
               "risk_tier": "B", "ficium_score": 712},
     "already_bid": false
@@ -133,7 +147,7 @@ GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
 }
 ```
 
-Only requests you can bid on: your products, your market, still open. The client is anonymous.
+Then place your bid:
 
 ```http
 POST /v1/bids
@@ -175,11 +189,11 @@ Idempotency-Key: los-2027-000123
   reference rates) and `"late_charges": "..."` (required in some markets).
 
 Improve a live bid, for the client's benefit only and before the window closes:
-`POST /v1/bids/{id}/improve` with `{"rate": 0.085}`.
+`POST /v1/bids/{bid_id}/improve` with `{"rate": 0.085}`.
 
 ---
 
-## 4. Work a deal
+## Work a deal
 
 A won bid opens a deal. You learn of it from the `bid.accepted` webhook, which names the deal
 (`loan_id`) and its first stage (`stage_id`).
@@ -193,7 +207,7 @@ A won bid opens a deal. You learn of it from the `bid.accepted` webhook, which n
 | The client: name, contact details, date of birth, ID number, and the figures they gave | `GET /v1/bids/{bid_id}/client` | `clients:read` |
 
 ```json
-{"bid_id": "9c1d...", "request_id": "3f8a...", "loan_id": "77aa...", "revealed_at": "2027-01-06T09:30:00+00:00",
+{"bid_id": "9c1d...", "request_id": "3f8a...", "loan_id": "77aa...", "revealed_at": "2027-01-06T09:30:00Z",
  "full_name": "...", "email": "...", "phone": "...", "address": "...", "date_of_birth": "1988-04-12",
  "document_label": "NIC", "document_number": "...",
  "facts": {"product": "personal_loan", "amount": 250000, "gross_monthly_income": 85000}}
@@ -235,11 +249,11 @@ Your totals: `GET /v1/analytics/summary?days=30`.
 
 ---
 
-## 5. Receive webhooks
+## Receive webhooks
 
 ### Set up
 
-1. An administrator opens **Webhooks**, enters your address and picks events.
+1. An administrator opens **Developers > Webhooks**, enters your address and picks events.
    It must be `https://` with a valid certificate and reachable from the internet.
 2. The signing secret (`whsec_...`) is shown **once**. Put it in your vault.
 3. A second administrator approves it in **Approvals**. Changing the address or the events is approved
@@ -312,9 +326,9 @@ leaked, choose "Stop it now". One administrator is enough.
 | When it answers again | everything that waited is sent at once |
 | While it is switched off or paused | events wait up to 7 days |
 
-Every event is in the portal under **Webhooks > Log**, with your server's last answer, for 90 days.
-**Send again** there repeats one event, or all that were never delivered. The `webhook-id` stays the
-same.
+Every event is in the portal under **Developers > Events**, with what we sent and your server's last
+answer, for 90 days. **Send again** there repeats one event, and on the endpoint all that were never
+delivered. The `webhook-id` stays the same.
 
 ### Events
 
@@ -346,7 +360,7 @@ Ficium never puts a client's name, contact details or documents in an event. `no
 
 ---
 
-## 6. Before go-live
+## Before go-live
 
 - [ ] Keys and secrets are in a vault, one key per system
 - [ ] Webhook signatures and timestamps are checked, on the raw body

@@ -148,6 +148,8 @@ change an in-flight decision.
 
 A bank's API calls are in `institution.api_call` for 90 days: time, key, address, path,
 status and error code, never a body. Bank sessions can read their own; nobody can change it.
+Added up by hour in `institution.api_usage` for 400 days. A bank's administrators are told by
+email when a quarter of the calls fails, or the share they chose.
 
 What needs approval is on `audit.event` twice: when it is asked for (`<category>.requested`)
 and when it is decided.
@@ -160,7 +162,8 @@ intermediate event is detectable.
 
 ## 7. Application-layer controls
 
-- **CSP** — `script-src 'self'`, no `unsafe-eval`. (An `eval` console error
+- **CSP** — `script-src 'self'`, no `unsafe-eval`. The bank API's reference (`/v1/docs`), where a
+  bank types its key to try a call, allows our own files and nothing else. (An `eval` console error
   observed in the field came from a browser extension's `ContentScript.js`, not
   app code.)
 - **SSRF** — `app/core/ssrf.py` checks a webhook address when it is registered and

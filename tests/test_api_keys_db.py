@@ -255,7 +255,7 @@ def test_a_wrong_address_or_method_is_in_the_log_too(bank: Any, api: Any) -> Non
     key = _live_key(api)
     system = api(key=key["raw_key"])
     typo, method = system.get("/v1/bidz"), system.delete("/v1/bids")
-    assert (typo.status_code, typo.json()["error"]) == (404, "not_found") and "/v1/docs" in typo.json()["detail"]
+    assert (typo.status_code, typo.json()["error"]) == (404, "unknown_address") and "/v1/docs" in typo.json()["detail"]
     assert (method.status_code, method.json()["error"]) == (405, "method_not_allowed") and method.headers["allow"] == "GET, POST"
     assert [(c["method"], c["path"], c["status"]) for c in _calls(api, key_id=key["id"])] == [
         ("DELETE", "/v1/bids", 405), ("GET", "/v1/bidz", 404)]

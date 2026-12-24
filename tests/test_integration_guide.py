@@ -91,5 +91,6 @@ def test_the_numbers_are_the_real_ones() -> None:
 def test_the_guide_lists_every_error_code() -> None:
     """The table is the code's own list, word for word."""
     from app.core.problems import BANK_CODES
-    rows = dict(re.findall(r"^\| `(\w+)` \| (\d{3} \| .*) \|$", GUIDE, re.M))
-    assert {k: v.replace(" | ", ". ", 1) for k, v in rows.items() if k in BANK_CODES} == BANK_CODES
+    rows = re.findall(r"^\| `(\w+)` \| (\d{3}) \| (.*) \| (.*) \|$", GUIDE, re.M)
+    assert {c: (int(status), means, fix) for c, status, means, fix in rows} == {
+        c: (x.status, x.means, x.fix) for c, x in BANK_CODES.items()}

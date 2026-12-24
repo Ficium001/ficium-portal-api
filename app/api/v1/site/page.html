@@ -1,0 +1,146 @@
+{% macro fields(rows, sending) %}
+<ul class="fields">
+{% for r in rows %}
+  <li class="in-{{ r.depth }}">
+    <p><code>{{ r.name }}</code> <span class="type">{{ r.type }}</span>{% if sending and r.needed %} <span class="needed">required</span>{% endif %}</p>
+    <p>{{ r.about }}</p>
+    {% if r.limits or r.values %}<p class="small">{{ r.limits }}{% if r.values %}{% if r.limits %}. {% endif %}One of {% for v in r["values"] %}<code>{{ v }}</code>{{ ", " if not loop.last }}{% endfor %}{% endif %}</p>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ page.title }} · Ficium Bank API</title>
+<link rel="icon" type="image/svg+xml" href="{{ asset('logo.svg') }}">
+<link rel="preload" href="{{ root }}/assets/inter-tight.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ asset('style.css') }}">
+<script src="{{ asset('site.js') }}" defer></script>
+</head>
+<body data-search="{{ asset('search.json') }}">
+<a class="skip" href="#main">Skip to the text</a>
+<header>
+  <button type="button" id="menu" aria-expanded="false" aria-controls="nav" aria-label="Menu"><i></i><i></i><i></i></button>
+  <a class="brand" href="{{ root }}"><img src="{{ asset('logo.svg') }}" alt="" width="30" height="21">Ficium <span>Bank API</span></a>
+  {% if stage %}<span class="stage">{{ stage }}</span>{% endif %}
+  <div class="search">
+    <label for="q" class="hidden">Search the reference</label>
+    <input id="q" type="search" placeholder="Search calls, fields, errors" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="hits" aria-autocomplete="list">
+    <ul id="hits" role="listbox" aria-label="Results" hidden></ul>
+  </div>
+</header>
+<div class="shell">
+<nav id="nav" aria-label="Reference">
+  {% for g in groups %}
+  <p>{{ g }}</p>
+  <ul>
+    {% for p in pages if p.group == g %}
+    <li><a href="{{ p.url }}"{% if p is sameas page %} aria-current="page"{% endif %}>{{ p.title }}{% if p.method %}<b class="verb {{ p.method|lower }}">{{ p.method }}</b>{% endif %}</a></li>
+    {% endfor %}
+  </ul>
+  {% endfor %}
+  <p>For tools</p>
+  <ul><li><a href="/v1/openapi.json" download="ficium-bank-api.json">OpenAPI file</a></li></ul>
+</nav>
+<main id="main" class="{{ page.kind }}">
+  <p class="where">{{ page.group }}</p>
+  <h1>{{ "Ficium Bank API" if not page.slug else page.title }}</h1>
+
+  {% if page.kind == "guide" %}
+  <div class="text">{{ page.data.html }}</div>
+  {% if not page.slug %}
+  <div class="cards">
+    {% for p in pages if p.kind == "guide" and p.slug in ("get-a-key", "call-the-api", "receive-webhooks", "errors") %}
+    <a href="{{ p.url }}"><strong>{{ p.title }}</strong><span>{{ {"get-a-key": "Who creates it, who approves it and how to replace it.", "call-the-api": "Addresses, limits and how to find a call again.", "receive-webhooks": "Be told when a client accepts, a stage moves or a deal ends.", "errors": "Every code, what it means and what to do."}[p.slug] }}</span></a>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% elif page.kind == "call" %}
+  {% set d = page.data %}
+  <p class="address"><b class="verb {{ page.method|lower }}">{{ page.method }}</b> <code>{{ page.path }}</code><button type="button" class="copy" data-copy="{{ base }}{{ page.path }}">Copy</button><a href="#try">Try it</a></p>
+  <div class="columns">
+  <div class="text">
+    {{ d.about }}
+    <p class="permission">Permission <code>{{ d.scope.key }}</code> <span>{{ d.scope.label }}</span></p>
+
+    {% if d.takes or d.body %}<h2 id="send">What you send</h2>{% endif %}
+    {% for place, name in (("path", "Path"), ("query", "Query"), ("header", "Header")) %}
+    {% for p in d.takes if p["in"] == place %}
+    {% if loop.first %}<h3>{{ name }}</h3><ul class="fields">{% endif %}
+      <li><p><code>{{ p.name }}</code> <span class="type">{{ p.type }}</span>{% if p.required %} <span class="needed">required</span>{% endif %}</p>
+      <p>{{ p.about }}</p>{% if p.limits %}<p class="small">{{ p.limits }}</p>{% endif %}</li>
+    {% if loop.last %}</ul>{% endif %}
+    {% endfor %}
+    {% endfor %}
+    {% if d.body %}<h3>Body</h3>{{ fields(d.body, true) }}{% endif %}
+
+    <h2 id="answer">What you get back</h2>
+    {% for a in d.answers %}
+    {% if a.means or d.answers|length > 1 %}<p><code class="ok">{{ a.status }}</code> {{ a.means }}</p>{% endif %}
+    {% endfor %}
+    {{ fields(d.answers[0].rows, false) }}
+
+    <h2 id="refused">When it is refused</h2>
+    {% if d.refused %}
+    <ul class="fields">
+      {% for c, status, why in d.refused %}<li><p><code>{{ c }}</code> <span class="type">{{ status }}</span></p><p>{{ why }}</p></li>{% endfor %}
+    </ul>
+    {% endif %}
+    <p class="small">Any call can also answer {% for c in always %}<code>{{ c }}</code>{{ ", " if not loop.last }}{% endfor %}.</p>
+  </div>
+
+  <div class="aside">
+    <section class="code tabs" aria-label="Sample call">
+      <div role="tablist" aria-label="Language">
+        {% for name, _ in d.samples %}<button type="button" role="tab" id="tab-{{ loop.index }}" aria-controls="code-{{ loop.index }}" aria-selected="{{ 'true' if loop.first else 'false' }}" data-language="{{ name }}">{{ name }}</button>{% endfor %}
+        <button type="button" class="copy">Copy</button>
+      </div>
+      {% for name, sample in d.samples %}<div role="tabpanel" id="code-{{ loop.index }}" aria-labelledby="tab-{{ loop.index }}"{% if not loop.first %} hidden{% endif %}>{{ sample }}</div>{% endfor %}
+    </section>
+    {% for a in d.answers %}
+    <section class="code" aria-label="Sample answer {{ a.status }}"><div class="bar"><span><b class="ok">{{ a.status }}</b> Answer</span><button type="button" class="copy">Copy</button></div>{{ a.sample }}</section>
+    {% endfor %}
+    <form id="try" data-method="{{ page.method }}" data-path="{{ page.path }}" autocomplete="off">
+      <h2>Try it</h2>
+      {% if d.changes %}<p class="careful">This is not a rehearsal: it changes your bank's data{{ " in UAT" if stage == "UAT" }}.</p>{% endif %}
+      <label>API key<input name="key" type="password" placeholder="fic_live_..." spellcheck="false" autocomplete="off" required></label>
+      <p class="small">Stays on this page: it is sent with the call and not kept.</p>
+      {% for p in d.takes %}<label>{{ p.name }}<input name="{{ p.name }}" data-in="{{ p['in'] }}" placeholder="{{ p.example }}"{% if p["in"] == "path" %} required{% endif %} spellcheck="false"></label>{% endfor %}
+      {% if d.send %}<label>Body<textarea name="body" rows="12" spellcheck="false">{{ d.send }}</textarea></label>{% endif %}
+      {% if d.changes %}<label class="tick"><input type="checkbox" required> I want to change real data</label>{% endif %}
+      <button type="submit">Send</button>
+      <div id="result" role="status" hidden></div>
+    </form>
+  </div>
+  </div>
+
+  {% else %}
+  <div class="text">
+    <p>Each arrives as a signed <code>POST</code> to your endpoint, with <code>event_id</code>, <code>event_type</code> and <code>occurred_at</code>, then the fields below. How to set one up and check the signature: <a href="{{ root }}/receive-webhooks">Receive webhooks</a>.</p>
+  </div>
+  {% for group, events in page.data.groups.items() %}
+  <h2 id="{{ group|lower }}">{{ group }}</h2>
+  {% for e in events %}
+  <details id="{{ e.key }}">
+    <summary><code>{{ e.key }}</code><span>{{ e.about }}</span></summary>
+    <div class="columns">
+      <ul class="fields">{% for name, about in e.fields %}<li><p><code>{{ name }}</code></p><p>{{ about }}</p></li>{% endfor %}</ul>
+      <section class="code"><div class="bar"><span>Body</span><button type="button" class="copy">Copy</button></div>{{ e.sample }}</section>
+    </div>
+  </details>
+  {% endfor %}
+  {% endfor %}
+  {% endif %}
+
+  <div class="next">
+    {% if before %}<a href="{{ before.url }}">← {{ before.title }}</a>{% endif %}
+    {% if after %}<a href="{{ after.url }}" class="to">{{ after.title }} →</a>{% endif %}
+  </div>
+</main>
+</div>
+</body>
+</html>

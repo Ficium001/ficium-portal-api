@@ -1,5 +1,6 @@
 # ruff: noqa: E501  (SQL and message text)
-"""The bank's own log of its API calls (institution.api_call, db/121).
+"""The bank's own log of its API calls (institution.api_call, db/121). What it says and adds up to:
+core/call_report.py.
 
 Every /v1 call whose key we know becomes one row, a refused key included: "our integration stopped"
 is then a question the bank can answer itself. No body and no query string are kept.
@@ -23,14 +24,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from starlette.requests import Request
 
-from . import api_keys, bank_alerts, sealed
+from . import api_keys, bank_alerts, failure_alert, sealed
 from .client_ip import client_ip
 from .db import service_session
 from .problems import code_for
 
 log = structlog.get_logger()
 
-KEEP_DAYS = 90
+KEEP_DAYS, KEEP_TOTALS_DAYS = 90, 400
 FLUSH_EVERY_S, UPKEEP_EVERY_S = 2.0, 3600.0
 _MAX_WAITING, _BATCH, _PRUNE_BATCH = 50_000, 1000, 10_000
 _waiting: deque[dict[str, Any]] = deque()
@@ -45,13 +46,18 @@ def record(request: Request, status: int, elapsed_s: float) -> None:
     if "api_key_id" not in who:
         return
     code, message = getattr(request.state, "problem", (None, None))
+    error = (code or code_for(status)) if status >= 400 else None
+    route: Any = request.scope.get("route")
     row = {
         "k": who["api_key_id"], "at": datetime.now(UTC).isoformat(),
         "r": request.state.request_id, "m": request.method, "p": request.url.path.replace("\x00", "")[:300], "s": status,
+        # The route's name is the call's operationId. An address that does not exist has none.
+        "o": route.name if getattr(route, "include_in_schema", False) else None,
         "d": round(elapsed_s * 1000), "ip": client_ip(request),
-        "e": (code or code_for(status)) if status >= 400 else None,
-        "msg": message[:300] if status >= 400 and message else None,
+        "e": error, "msg": message[:300] if error and message else None,
     }
+    if error and "institution_id" in who:
+        failure_alert.seen(who["institution_id"], error)
     with _lock:
         if len(_waiting) >= _MAX_WAITING:
             _waiting.popleft()
@@ -62,9 +68,9 @@ def record(request: Request, status: int, elapsed_s: float) -> None:
 # One statement for the whole batch. The bank is read from the key, not from the row.
 _INSERT = text("""
     INSERT INTO institution.api_call
-           (institution_id, api_key_id, at, request_id, method, path, status, duration_ms, client_ip, error, message)
-    SELECT k.institution_id, k.id, x.at, x.r, x.m, x.p, x.s, x.d, x.ip, x.e, x.msg
-      FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(k uuid, at timestamptz, r text, m text, p text, s smallint,
+           (institution_id, api_key_id, at, request_id, operation, method, path, status, duration_ms, client_ip, error, message)
+    SELECT k.institution_id, k.id, x.at, x.r, x.o, x.m, x.p, x.s, x.d, x.ip, x.e, x.msg
+      FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(k uuid, at timestamptz, r text, o text, m text, p text, s smallint,
                                                          d integer, ip inet, e text, msg text)
       JOIN institution.api_key k ON k.id = x.k
      ORDER BY x.at
@@ -98,7 +104,10 @@ def flush() -> int:
 
 
 def prune() -> int:
-    """Delete what is older than KEEP_DAYS, a little at a time so no lock is held for long."""
+    """Delete what is too old, a little at a time so no lock is held for long. Returns how many calls."""
+    with service_session() as conn:
+        conn.execute(text("DELETE FROM institution.api_usage WHERE hour < now() - make_interval(days => :d)"),
+                     {"d": KEEP_TOTALS_DAYS})
     removed = 0
     while True:
         with service_session() as conn:
@@ -127,13 +136,16 @@ async def _upkeep() -> None:
 
 async def run_forever(stop: asyncio.Event) -> None:
     log.info("call_log_started")
-    next_upkeep = 0.0
+    next_check = next_upkeep = 0.0
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=FLUSH_EVERY_S)
         except TimeoutError:
             pass
         await asyncio.to_thread(flush)
+        if not stop.is_set() and time.monotonic() >= next_check:
+            next_check = time.monotonic() + failure_alert.CHECK_EVERY_S
+            await failure_alert.watch()
         if not stop.is_set() and time.monotonic() >= next_upkeep:
             next_upkeep = time.monotonic() + UPKEEP_EVERY_S
             await _upkeep()

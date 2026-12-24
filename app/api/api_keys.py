@@ -7,7 +7,9 @@
   POST /api-keys/{id}/replace a new key with the same scopes; once approved, both work until the
                               overlap ends, so a system can be switched over without a gap
   POST /api-keys/{id}/revoke  stops it at once; one administrator is enough
-  GET  /api-keys/calls        every call made with the bank's keys (core/call_log.py)
+  GET  /api-keys/calls        every call made with the bank's keys: what it was, why it failed, what to do
+  GET  /api-keys/usage        the same added up over a day, a week or a month, and the alert
+  PUT  /api-keys/alert        when to tell the administrators that calls are failing
 
 Keys are never deleted: bookings and credit decisions name the key that recorded them.
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -23,11 +26,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from ..core import call_report, failure_alert
 from ..core.api_keys import generate_api_key
 from ..core.call_log import KEEP_DAYS
 from ..core.integration_access import integration_admin, refusal
+from ..core.problems import BANK_CODES
 from ..core.scopes import SCOPE_KEYS, SCOPES
 from ..deps import tenant_conn
+from .v1.operations import OPERATIONS, explain, title_of
 
 router = APIRouter(prefix="/api-keys", tags=["api-keys"], dependencies=[Depends(integration_admin)])
 
@@ -60,6 +66,11 @@ class CreateKeyRequest(BaseModel):
 class ReplaceKeyRequest(BaseModel):
     expires_days: int = Field(default=365, ge=1, le=366)
     overlap_days: int = Field(default=7, ge=1, le=30, description="How long the old key keeps working")
+
+
+class AlertRequest(BaseModel):
+    enabled: bool
+    percent: int = Field(..., ge=5, le=100, description="Tell us when this share of the calls fails")
 
 
 @router.get("/scopes")
@@ -118,39 +129,51 @@ def revoke_key(key_id: uuid.UUID, conn: Session = Depends(tenant_conn)) -> dict[
 def list_calls(
     conn: Session = Depends(tenant_conn),
     key_id: uuid.UUID | None = None,
+    operation: str | None = Query(default=None, max_length=60, description="An operationId, or unknown"),
     result: Literal["all", "failed"] = "all",
-    q: str | None = Query(default=None, max_length=300, description="A request id, or the start of a path"),
+    error: str | None = Query(default=None, max_length=60, description="An error code"),
+    q: str | None = Query(default=None, max_length=300,
+                          description="A request id, the start of a path, or the id of a deal or bid"),
+    since: datetime | None = Query(default=None, description="Calls at or after this time"),
     until: datetime | None = Query(default=None, description="Calls at or before this time"),
     before: int | None = Query(default=None, description="With until: also before this call id (next page)"),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     """Newest first. For the next page, pass back `next`: {until, before}."""
-    where: list[str] = ["true"]                      # row level security keeps it to this bank
-    params: dict[str, Any] = {"lim": limit + 1}
-    if key_id:
-        where.append("c.api_key_id = :key")
-        params["key"] = key_id
-    if result == "failed":
-        where.append("c.status >= 400")
-    if q and (term := q.strip()):
-        if term.startswith("/"):
-            where.append("starts_with(c.path, :q)")
-        else:
-            where.append("c.request_id = :q")
-        params["q"] = term
-    if until and before is not None:
-        where.append("(c.at, c.id) < (:until, :before)")
-        params |= {"until": until, "before": before}
-    elif until:
-        where.append("c.at <= :until")
-        params["until"] = until
-    # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant pieces; values are bound)
-    rows = conn.execute(text(f"""
-        SELECT c.id, c.at, c.request_id, c.method, c.path, c.status, c.duration_ms, host(c.client_ip) AS client_ip,
-               c.error, c.message, c.api_key_id, k.label AS key_label, k.key_prefix
-          FROM institution.api_call c JOIN institution.api_key k ON k.id = c.api_key_id
-         WHERE {' AND '.join(where)} ORDER BY c.at DESC, c.id DESC LIMIT :lim
-    """), params).mappings().all()
-    page = [dict(r) for r in rows[:limit]]
-    more = {"until": page[-1]["at"], "before": page[-1]["id"]} if len(rows) > limit else None
-    return {"calls": page, "next": more, "kept_days": KEEP_DAYS}
+    rows, more = call_report.calls(conn, key=str(key_id) if key_id else None, operation=operation, failed=result == "failed",
+                                   error=error, q=q, since=since, until=until, before=before, limit=limit)
+    return {"calls": [explain(r) for r in rows], "next": more, "kept_days": KEEP_DAYS}
+
+
+def _alert(conn: Session) -> dict[str, Any]:
+    row = conn.execute(text("SELECT enabled, percent, failing_since FROM institution.api_alert")).mappings().first()
+    return dict(row) if row else {"enabled": True, "percent": failure_alert.DEFAULT_PERCENT, "failing_since": None}
+
+
+@router.get("/usage")
+def usage(period: Literal["day", "week", "month"] = "day", conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    zone = conn.execute(text("""
+        SELECT timezone FROM institution.institution WHERE id = institution.current_institution_id()
+    """)).scalar_one()
+    made = call_report.usage(conn, period, ZoneInfo(zone))
+    keys = {str(k.id): k for k in conn.execute(text("SELECT id, label, key_prefix FROM institution.api_key"))}
+    for e in made["errors"]:
+        if known := BANK_CODES.get(e["error"]):
+            e |= {"means": known.means, "fix": known.fix}
+    for o in made["operations"]:
+        call = OPERATIONS.get(o["operation"])
+        o |= {"title": title_of(o["operation"]), "method": call.method if call else None, "path": call.path if call else None}
+    for k in made["keys"]:
+        k |= {"label": keys[k["api_key_id"]].label, "key_prefix": keys[k["api_key_id"]].key_prefix}
+    return {**made, "time_zone": zone, "alert": _alert(conn)}
+
+
+@router.put("/alert")
+def set_alert(body: Annotated[AlertRequest, Body()], conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    try:
+        conn.execute(text("SELECT institution.set_api_alert(:e, :p)"), {"e": body.enabled, "p": body.percent})
+    except DBAPIError as exc:
+        raise refusal(exc) from exc
+    row = _alert(conn)
+    conn.commit()
+    return row

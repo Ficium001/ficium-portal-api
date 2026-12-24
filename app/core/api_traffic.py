@@ -63,7 +63,7 @@ CHANNELS: dict[str, Channel] = {
 }
 
 # Calls that are not business traffic: probes, metrics, docs, CORS preflight.
-_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/openapi.json", "/v1/docs", "/v1/openapi.json"})
+_EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/openapi.json", "/v1/openapi.json"})
 
 OK, CLIENT, SERVER, NETWORK, BLOCKED = (
     "ok",
@@ -99,7 +99,7 @@ _PORTAL_UNDER_V1 = ("/v1/autobid", "/v1/entitlements")
 
 def inbound_channel(path: str, method: str = "GET") -> str | None:
     """Which channel an inbound request belongs to, or None for probes, docs and CORS preflight."""
-    if method == "OPTIONS" or path in _EXEMPT_PATHS:
+    if method == "OPTIONS" or path in _EXEMPT_PATHS or f"{path}/".startswith("/v1/docs/"):
         return None
     if path.startswith("/internal/admin/v1"):
         return "admin.channel"
@@ -389,7 +389,7 @@ class ApiTrafficMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 
 
-def _percentile_ms(buckets: list[int], q: float) -> int | None:
+def percentile_ms(buckets: list[int], q: float) -> int | None:
     n = sum(buckets)
     if n == 0:
         return None
@@ -448,8 +448,8 @@ def overview(conn: Any, now: float | None = None) -> dict[str, Any]:
                 "server_errors": agg["server_errors"],
                 "network_errors": agg["network_errors"],
                 "blocked": agg["blocked"],
-                "p50_ms": _percentile_ms(lat, 0.50),
-                "p95_ms": _percentile_ms(lat, 0.95),
+                "p50_ms": percentile_ms(lat, 0.50),
+                "p95_ms": percentile_ms(lat, 0.95),
                 "last_ok_at": st.last_ok_at.isoformat() if st and st.last_ok_at else None,
                 "last_error_at": st.last_error_at.isoformat() if st and st.last_error_at else None,
                 "last_error": st.last_error if st else None,

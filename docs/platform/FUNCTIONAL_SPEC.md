@@ -285,11 +285,14 @@ as a hash. An administrator creates it, a second one approves it in the Inbox, a
 one is enough to revoke it. Keys end after a year at most and are never deleted, so
 the record of who could do what stays. Scopes are per key.
 
-Endpoints: `GET /v1/requests`, `GET|POST /v1/bids`,
-`PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance`,
-the credit decision and booking of a deal, `GET /v1/analytics/summary`. The full
-reference is served at `/v1/docs`; the guide for banks is
-`docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`.
+A bank can read requests, bid, read the client it won, and work a deal from its first
+stage to the booking. The reference for its engineers is served at `/v1/docs`: the guide
+(`docs/API-INTEGRATION-GUIDE.md` in `ficium-portal-api`), every call, field, event and
+error, samples in five languages and a form to try each call.
+
+**Setup > Developers** in the portal is for the bank's administrators: an overview (calls,
+failures, speed, what fails most), every call and every event with why it failed and what to
+do, the keys and the endpoints. They get an email when calls start failing.
 
 **Webhooks** deliver events outbound in the Standard Webhooks format. A second
 administrator approves each endpoint and each change to one. An event is stored
