@@ -110,13 +110,13 @@ def _require_module(claims: dict) -> None:
             status_code=403, detail=f"Requires module permission '{MODULE_KEY}'."
         )
 
-def _require_module_or_participant(conn: Session, claims: dict, instance_id: str) -> None:
+def takes_part(conn: Session, claims: dict, instance_id: str) -> bool:
     """Approval-chain admins, or the people in this decision: its maker, anyone who
     acted on it, or anyone eligible at one of its stages."""
     role = claims.get("user_role", "")
     if role in INSTITUTION_ADMIN_ROLES or MODULE_KEY in claims.get("module_permissions", []):
-        return
-    involved = conn.execute(text("""
+        return True
+    return bool(conn.execute(text("""
         SELECT EXISTS (
           SELECT 1 FROM institution.approval_instance i
            WHERE i.id = :id AND (
@@ -128,8 +128,11 @@ def _require_module_or_participant(conn: Session, claims: dict, instance_id: str
              OR EXISTS (SELECT 1 FROM institution.approval_stage_instance si
                          WHERE si.instance_id = i.id
                            AND institution.approvals_is_eligible(si.id, :uid))))
-    """), {"id": instance_id, "uid": claims["sub"]}).scalar()
-    if not involved:
+    """), {"id": instance_id, "uid": claims["sub"]}).scalar())
+
+
+def _require_module_or_participant(conn: Session, claims: dict, instance_id: str) -> None:
+    if not takes_part(conn, claims, instance_id):
         raise HTTPException(status_code=403, detail=f"Requires module permission '{MODULE_KEY}'.")
 
 

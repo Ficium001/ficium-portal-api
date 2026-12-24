@@ -40,7 +40,8 @@ class Eligible:
     asked_share: float | None
 
 
-def _num(v: Any) -> float | None:
+def number(v: Any) -> float | None:
+    """The figure, if it is one: these come from the client's file, some as text."""
     try:
         n = float(v)
     except (TypeError, ValueError):
@@ -64,9 +65,9 @@ def _factor(rate: float, term: int) -> float:
 
 def _existing(facts: dict[str, Any], income: float) -> float:
     """What the client already repays each month: the amount, else the ratio Ficium worked out."""
-    known = _num(facts.get("existing_monthly_repayment"))
+    known = number(facts.get("existing_monthly_repayment"))
     if known is None:
-        known = (_num(facts.get("dsr_current_pct")) or 0) / 100 * income
+        known = (number(facts.get("dsr_current_pct")) or 0) / 100 * income
     return max(known, 0)
 
 
@@ -74,7 +75,7 @@ def repayment_share(
     *, amount: float, rate: float, term: int, monthly_fees: float, facts: dict[str, Any]
 ) -> float | None:
     """Share of income all repayments take with this loan, interest and monthly fees included."""
-    income = _num(facts.get("gross_monthly_income"))
+    income = number(facts.get("gross_monthly_income"))
     if not income or income <= 0 or term < 1:
         return None
     committed = _existing(facts, income) + monthly_fees
@@ -94,7 +95,7 @@ def eligible(
     instalments: bool,
 ) -> Eligible | None:
     """None: the amount asked fits, or there is nothing to judge it by."""
-    income = _num(facts.get("gross_monthly_income"))
+    income = number(facts.get("gross_monthly_income"))
     affordable: float | None = None
     asked_share: float | None = None
     if instalments and max_share and income and income > 0:

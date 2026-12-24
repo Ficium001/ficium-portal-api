@@ -162,7 +162,14 @@ def list_pipelines(
              AND psi_cur.status NOT IN ('completed','skipped'))            AS sla_breached,
             -- booked in the bank's core system (db/025)
             EXISTS (SELECT 1 FROM marketplace.loan_booking b
-                    WHERE b.pipeline_id = lp.id)                           AS booked
+                    WHERE b.pipeline_id = lp.id)                           AS booked,
+            -- the people with an open task on it (db/124), and whether the reader is one
+            ARRAY(SELECT DISTINCT COALESCE(NULLIF(btrim(m.full_name), ''), m.email)
+                    FROM marketplace.deal_task t JOIN institution.member m ON m.id = t.assignee_id
+                   WHERE t.pipeline_id = lp.id AND t.status = 'open' ORDER BY 1) AS tasked,
+            EXISTS (SELECT 1 FROM marketplace.deal_task t
+                    WHERE t.pipeline_id = lp.id AND t.status = 'open'
+                      AND t.assignee_id = CAST(:me AS uuid))               AS tasked_me
         FROM marketplace.loan_pipeline lp
         JOIN marketplace.pipeline_stage_instance psi_cur
             ON  psi_cur.id = lp.current_stage_id
@@ -175,7 +182,7 @@ def list_pipelines(
         WHERE lp.institution_id = :iid
           AND (:status = 'all' OR lp.status = :status)
         ORDER BY lp.started_at DESC
-    """), {"iid": institution_id, "status": status}))
+    """), {"iid": institution_id, "status": status, "me": claims.get("member_id")}))
 
     return rows
 
@@ -469,15 +476,17 @@ def _complete_stage(
     notes:          str | None,
     institution_id: str = "",
 ) -> dict:
-    # Mark this stage complete
+    # Mark this stage complete. Where one person is enough, this is also where we learn who it was.
     conn.execute(text("""
         UPDATE marketplace.pipeline_stage_instance
         SET status       = 'completed',
             completed_at = now(),
+            submitted_by = COALESCE(submitted_by, CAST(:member AS uuid)),
+            submitted_at = COALESCE(submitted_at, now()),
             notes        = COALESCE(:notes, notes),
             updated_at   = now()
         WHERE id = :sid
-    """), {"sid": stage_id, "notes": notes})
+    """), {"sid": stage_id, "notes": notes, "member": member_id})
 
     # Find next pending stage
     next_stage = _one(conn.execute(text("""

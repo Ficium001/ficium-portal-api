@@ -73,6 +73,25 @@ Module-gated routes carry a `require_module(...)` dependency and return **403** 
 | `POST` | `/pipelines/{pipeline_id}/stages/{stage_id}/advance` | — | Move a stage forward (maker) |
 | `POST` | `/pipelines/{pipeline_id}/stages/{stage_id}/approve` | — | Approve a stage awaiting checker sign-off |
 
+### `app/api/deal_tasks.py`
+
+| Method | Path | Module | Description |
+|---|---|---|---|
+| `GET` | `/tasks/people` | — | Who can be asked: whoever may work on deals, not view-only members |
+| `GET` | `/pipelines/{pipeline_id}/tasks` | — | Everything asked on one deal, open first |
+| `GET` | `/tasks` | — | The caller's tasks. `?view=asked`: what they asked others for; `?state=closed`: the last ones closed |
+| `POST` | `/pipelines/{pipeline_id}/tasks` | — | Ask up to ten people, about the deal, a stage or a document |
+| `POST` | `/tasks/{task_id}/done` | — | Done, with an answer if there is one. Only the person it is with |
+| `POST` | `/tasks/{task_id}/cancel` | — | No longer needed. Who asked, or an administrator |
+| `POST` | `/tasks/{task_id}/pass` | — | Give it to somebody else |
+
+### `app/api/deal_report.py`
+
+| Method | Path | Module | Description |
+|---|---|---|---|
+| `GET` | `/pipelines/{pipeline_id}/standing` | — | Where a deal stands, in words: what is missing, who has it, when it is due |
+| `GET` | `/pipelines/{pipeline_id}/report.pdf` | — | The proposal report. Also open to the people deciding this deal's credit |
+
 ### `app/api/pipeline_templates.py`
 
 | Method | Path | Module | Description |

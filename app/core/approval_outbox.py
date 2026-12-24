@@ -36,6 +36,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from . import deal_tasks
 from .config import settings
 from .db import service_session
 from .identity_sync import reconcile_once
@@ -213,10 +214,23 @@ async def tick() -> None:
             log.info(f"approval_outbox_{name}", **counts)
 
 
+async def tell_late_tasks() -> None:
+    """Tasks on deals that passed their day (core/deal_tasks.py). Here because this loop always
+    runs and already tells people what is overdue."""
+    try:
+        emails = await asyncio.to_thread(deal_tasks.tell_late)
+    except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+        log.exception("approval_outbox_error", step="late_tasks")
+        return
+    for email in emails:
+        await deal_tasks.send(email)
+
+
 async def run_forever(stop: asyncio.Event) -> None:
     log.info("approval_outbox_started", interval_s=settings.approval_outbox_interval_s)
     while not stop.is_set():
         await tick()
+        await tell_late_tasks()
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.approval_outbox_interval_s)
         except TimeoutError:
