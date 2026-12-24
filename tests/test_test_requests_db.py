@@ -136,6 +136,29 @@ def test_what_is_refused(d: Flow, kit: Any, monkeypatch: pytest.MonkeyPatch) -> 
     kit("POST", f"/test-requests/{uuid.uuid4()}/answer", 404, json={"answer": "accept"})
 
 
+def test_autobid_bids_on_it_and_is_not_billed(d: Flow, kit: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    w = d.w
+    monkeypatch.setattr(settings, "autobid_engine_enabled", True)
+    monkeypatch.setattr(eng, "_can_bid", lambda *_: (True, []))         # the bank's papers are not the point here
+    w.q("INSERT INTO entitlements.module (module_code, name, billing_model) VALUES ('AUTOBID', 'Autobid', 'flat') ON CONFLICT DO NOTHING")
+    w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from) VALUES (%s, 'AUTOBID', now() - interval '1 day')", w.bank)
+    w.q("INSERT INTO autobid.institution_config (institution_id, enabled, decision_mode, approval_mode, max_bids_per_day, max_amount_per_day, changed_by) "
+        "VALUES (%s, true, 'rules', 'pre_approved', 50, 1e9, %s)", w.bank, w.maker)
+    rule = w.q("INSERT INTO autobid.rule (institution_id, name, status, created_by) VALUES (%s, 'Good clients', 'active', %s) RETURNING id", w.bank, w.maker)
+    version = w.q("INSERT INTO autobid.rule_version (rule_id, institution_id, version_no, predicate, action, guardrails, submitted_by, approved_by, approved_at) "
+                  "VALUES (%s, %s, 1, %s, %s, %s, %s, %s, now()) RETURNING id", rule, w.bank,
+                  json.dumps({"field": "risk_tier", "op": "in", "value": ["A", "B"]}),
+                  json.dumps({"rate_pct": 8.75, "rate_type": "fixed", "amount": {"mode": "requested"}, "term": {"mode": "requested"}, "rate_valid_days": 14}),
+                  json.dumps({"max_bids_per_day": 10, "max_amount_per_day": 1e9}), w.maker, w.checker)
+    w.q("UPDATE autobid.rule SET current_version_id = %s, live_version_id = %s WHERE id = %s", version, version, rule)
+
+    ids = {p: kit("POST", "/test-requests", 201, json={"product_type": "mortgage", "profile": p})["request_id"] for p in ("strong", "weak")}
+    ran = dict(_all(d, "SELECT loan_request_id::text, outcome FROM autobid.execution"))
+    assert ran[ids["strong"]] == "bid_placed" and ran[ids["weak"]] != "bid_placed"
+    assert _all(d, "SELECT count(*) FROM entitlements.usage_event WHERE module_code = 'AUTOBID'") == [(0,)]
+    assert kit("POST", f"/test-requests/{ids['strong']}/answer", json={"answer": "accept"})["loan_id"]
+
+
 def test_it_is_in_no_market_figure(d: Flow, kit: Any) -> None:
     figures = "SELECT integration.build_market_intelligence() - 'as_of'"
     before = _all(d, figures)
