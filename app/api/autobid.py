@@ -42,6 +42,7 @@ import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core import autobid_decision, four_eyes, sealed
@@ -49,6 +50,7 @@ from ..core.autobid_engine import bank_limits, reference_rates
 from ..core.autobid_facts import REQUEST_SQL, build_facts
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
+    PricedBid,
     RuleValidationError,
     action_rates_pct,
     action_reference_code,
@@ -62,6 +64,7 @@ from ..core.autobid_rules import (
     vocabulary,
 )
 from ..core.autobid_templates import TemplateError, starter_rule
+from ..core.bidding import refusal
 from ..core.counter_offer import BankLimits
 from ..core.db import service_session
 from ..core.entitlements import require_module
@@ -166,6 +169,15 @@ def _json(obj: Any) -> str:
     return json.dumps(obj, default=str)
 
 
+def _market(svc: Session, institution_id: str) -> dict[str, bool]:
+    """What an offer must state in the bank's country besides the rate (Admin › Countries)."""
+    row = svc.execute(text("""
+        SELECT late_charges_required, reference_required FROM catalog.market_rule
+         WHERE country = institution.home_market(CAST(:iid AS uuid))
+    """), {"iid": institution_id}).mappings().first()
+    return dict(row) if row else {"late_charges_required": False, "reference_required": False}
+
+
 def _check_product_limits(institution_id: str, predicate: dict[str, Any],
                           action: dict[str, Any]) -> None:
     """A rule can't bid outside the bank's own product limits (Products page). Checked
@@ -184,11 +196,22 @@ def _check_product_limits(institution_id: str, predicate: dict[str, Any],
         # reference is caught when a bid is placed (db/103) and when the reference
         # change is asked for (app/api/reference_rates.py lists the rules it pushes out).
         rates = [r / 100 for r in action_rates_pct(action, refs)]
+        market = _market(svc, institution_id)
         for product in sorted(rule_products(predicate)):
             pid = svc.execute(text("SELECT catalog.product_id_for_app_type(:t)"),
                               {"t": product}).scalar()
             if pid is None:
                 continue
+            if any(market.values()) and svc.execute(
+                    text("SELECT pricing FROM catalog.product WHERE id = CAST(:p AS uuid)"),
+                    {"p": str(pid)}).scalar() != "pays_customer":
+                if market["late_charges_required"] and not action.get("late_charges"):
+                    raise HTTPException(status_code=422, detail=(
+                        "In your country an offer must say what late payment costs. Add it to the rule."))
+                if market["reference_required"] and not code:
+                    raise HTTPException(status_code=422, detail=(
+                        "In your country an offer must state the reference rate and your margin over it. "
+                        "Price this rule from one of your reference rates."))
             if action["amount"]["mode"] == "qualified":
                 limit = bank_limits(svc, institution_id, [pid]).get(str(pid), BankLimits())
                 name = product.replace("_", " ")
@@ -591,6 +614,27 @@ def preview_rule(
     with service_session() as svc:
         refs = reference_rates(svc, m.institution_id)
         limits = bank_limits(svc, m.institution_id, [r["product_id"] for r in rows])
+        return _preview(svc, m.institution_id, body, rows, refs, limits)
+
+
+def _client_view(svc: Session, institution_id: str, request_id: str, bid: PricedBid
+                 ) -> tuple[dict[str, Any] | None, str | None]:
+    """(the client's figures for this offer, or why it would be refused): what the database works
+    out for a real offer."""
+    try:
+        with svc.begin_nested():
+            stored = svc.execute(text("""
+                SELECT marketplace.bid_terms(CAST(:i AS uuid), CAST(:r AS uuid), :rate, :rt, :amt, :term,
+                                             CAST(:fs AS jsonb))
+            """), {"i": institution_id, "r": request_id, "rate": bid.rate_pct / 100, "rt": bid.rate_type,
+                   "amt": bid.amount, "term": bid.term_months, "fs": _json(bid.fee_structure())}).scalar_one()
+        return stored["quote"], None
+    except DBAPIError as e:
+        return None, str(refusal(e).detail)
+
+
+def _preview(svc: Session, institution_id: str, body: PreviewRequest, rows: Any,
+             refs: dict[str, float], limits: dict[str, BankLimits]) -> dict[str, Any]:
     sample: list[dict[str, Any]] = []
     matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
@@ -607,6 +651,8 @@ def preview_rule(
         elif pricing.declined:
             declined_n += 1
         if len(sample) < 20:
+            quote, refused = (_client_view(svc, institution_id, str(r["id"]), bid) if bid
+                              else (None, pricing.reason))
             sample.append(
                 {
                     "request_id": str(r["id"]),
@@ -614,9 +660,10 @@ def preview_rule(
                     "amount": facts.get("amount"),
                     "term_months": facts.get("term_months"),
                     "risk_tier": facts.get("risk_tier"),
-                    "bid": bid.__dict__ if bid else None,
+                    "bid": bid.__dict__ if quote else None,
                     "pricing": pricing.trace or None,
-                    "reason": pricing.reason,
+                    "quote": quote,
+                    "reason": refused,
                 }
             )
     return {
@@ -878,8 +925,11 @@ def get_config(
     if p:
         p["mine"] = str(p["proposed_by"]) == m.id
         p["can_approve"] = m.may_approve and not p["mine"]
+    with service_session() as svc:
+        market = _market(svc, m.institution_id)
     return {
         "config": live,
+        "market": market,
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},

@@ -38,10 +38,11 @@ from ...core.booking import (
 )
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
+from ...core.fees import FeeStructure
 from ...core.live import require_live_api
 from ...core.ratelimit import limiter
 from ...deps import api_key_claims, require_scope
-from ..bids import FeeStructure, ImproveBody, stored_conditions
+from ..bids import ImproveBody, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
 
 router = APIRouter(prefix="/v1", tags=["Bank API"])

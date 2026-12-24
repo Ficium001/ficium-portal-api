@@ -36,13 +36,14 @@ import hmac
 import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 import structlog
 
 from . import api_traffic, sealed
+from .fees import read_fees, read_late_charges, read_reference
 from .ssrf import WebhookUrlError, validate_webhook_url
 
 log = structlog.get_logger(__name__)
@@ -66,6 +67,9 @@ class EngineAnswer:
     term_months: int | None = None
     rate_valid_days: int | None = None
     conditions: str | None = None
+    fees: list[dict[str, Any]] = field(default_factory=list)
+    late_charges: str | None = None
+    reference_rate: dict[str, Any] | None = None
     reference: str | None = None
     reason: str | None = None  # decline reason_code, or why it was unavailable
     status_code: int | None = None
@@ -108,6 +112,19 @@ def parse_answer(payload: Any, requested_amount: float | None) -> EngineAnswer:
     cond = payload.get("conditions")
     if cond is not None and (not isinstance(cond, str) or len(cond) > 1000):
         problems.append("conditions must be text of at most 1000 characters")
+    fees: list[dict[str, Any]] = []
+    late = ref_rate = None
+    try:
+        # Asked for even when there are none: a fee nobody mentions is an APR that is too low.
+        if "fees" not in payload:
+            raise ValueError("fees is missing (send [] when you charge none)")
+        fees = read_fees(payload["fees"])
+        if payload.get("late_charges") is not None:
+            late = read_late_charges(payload["late_charges"])
+        if payload.get("reference_rate") is not None:
+            ref_rate = read_reference(payload["reference_rate"])
+    except ValueError as e:
+        problems.append(str(e))
     if problems:
         return EngineAnswer("unavailable", reason="; ".join(problems), reference=ref)
     return EngineAnswer(
@@ -118,6 +135,9 @@ def parse_answer(payload: Any, requested_amount: float | None) -> EngineAnswer:
         term_months=int(term or 0),
         rate_valid_days=int(days),
         conditions=cond,
+        fees=fees,
+        late_charges=late,
+        reference_rate=ref_rate,
         reference=ref,
     )
 

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from ..core.bidding import refusal
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
+from ..core.fees import FeeStructure
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -38,27 +39,6 @@ PAGE = 25
 
 
 # ── Input ────────────────────────────────────────────────────────────────────
-
-
-class Fee(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    label: str = Field(min_length=1, max_length=60)
-    type: Literal["fixed", "percent"]
-    value: float = Field(gt=0)
-    when: Literal["upfront", "monthly"] = "upfront"
-
-
-class Reference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    code: str = Field(min_length=1, max_length=40)
-    margin_pct: float = Field(ge=-100, le=100)
-
-
-class FeeStructure(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    fees: list[Fee] = Field(default_factory=list, max_length=12)
-    reference: Reference | None = None
-    late_charges: str | None = Field(default=None, max_length=500)
 
 
 class Split(BaseModel):
