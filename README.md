@@ -203,6 +203,7 @@ CI runs ruff + mypy + pytest on every push.
 | `DEPLOYMENT_MODEL` | No | `saas` / `client_cloud` / `on_prem` (default: `saas`) |
 | `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them |
 | `TRUST_CF_CONNECTING_IP` | In production | `true` only where Cloudflare is the one way in. Without it signing evidence and per-address limits see the tunnel, not the caller |
+| `RATE_LIMIT_STORE_URL` | With more than one copy | Redis that the copies count rate limits in. Empty: each copy counts on its own |
 | `METRICS_TOKEN` | No | Bearer token for `GET /metrics`. Empty: closed |
 | `SECRETS_KEY` | **Yes** | Encrypts webhook and decision-engine signing secrets (`core/sealed.py`). `openssl rand -base64 32`. Missing: none can be added and nothing signed is sent |
 | `WEBHOOK_QUEUE_ENABLED` | No | `false` stops this process from sending webhooks; events wait (default `true`) |

@@ -211,6 +211,9 @@ class Settings(BaseSettings):
     # Believe Cloudflare's CF-Connecting-IP. True only while the Cloudflare Tunnel is the sole
     # way in (no public domain on the service): see core/client_ip.py.
     trust_cf_connecting_ip: bool = False
+    # Redis for the rate limits (core/ratelimit.py), needed once this service runs in more than one
+    # copy: redis://:password@host:6379/0. Empty = each copy counts on its own.
+    rate_limit_store_url: str = ""
     # GET /metrics answers only to "Authorization: Bearer <this>". Empty = closed.
     metrics_token: str = ""
 

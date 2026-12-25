@@ -36,7 +36,11 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
     env:
+      RATE_LIMIT_TEST_STORE: redis://localhost:6379/0
       MIGRATE_TEST_PG: postgresql://postgres:ci-only@localhost:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
