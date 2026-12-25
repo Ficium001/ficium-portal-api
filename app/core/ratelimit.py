@@ -10,28 +10,66 @@ Three, each counting something nobody can forge:
            address is the tunnel's own (core/client_ip.py): that would count everyone as one.
   route    tighter limits on single endpoints, with @limiter.limit(...).
 
-Counters are in memory: right for one instance. With more, give both a shared storage
-(storage_uri="redis://..."), or each instance allows the full amount.
+Counters are in memory: right for one copy of this service. With more, set RATE_LIMIT_STORE_URL
+(Redis) and the copies count caller and route together; without it each allows the full amount.
+Flood is counted by each copy, as it runs before everything and only has to be roughly right.
+If the store does not answer, each copy counts on its own for a while: a limit must never be the
+reason a bank cannot bid.
 """
 from __future__ import annotations
 
 import math
 import time
+from typing import Any
 
+import structlog
 from fastapi import Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from limits import RateLimitItem, parse
-from limits.storage import MemoryStorage
+from limits.storage import MemoryStorage, storage_from_string
 from limits.strategies import FixedWindowRateLimiter
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 
 from .client_ip import client_ip, is_public
+from .config import settings
 from .problems import problem_response
 
 CALLER_LIMIT = parse("600/minute")
 FLOOD_LIMIT = parse("3000/minute")
 _window = FixedWindowRateLimiter(MemoryStorage())
+_STORE_TIMEOUTS: dict[str, Any] = {"socket_timeout": 0.25, "socket_connect_timeout": 0.25}
+RETRY_STORE_S = 15.0
+log = structlog.get_logger()
+
+
+class _Shared:
+    """Counts in the store all copies share, or here while it does not answer."""
+
+    def __init__(self, url: str) -> None:
+        self._window = FixedWindowRateLimiter(storage_from_string(url, **_STORE_TIMEOUTS))
+        self._not_before = 0.0
+
+    def count(self, limit: RateLimitItem, who: str) -> tuple[bool, float, int]:
+        if time.monotonic() >= self._not_before:
+            try:
+                return _count(self._window, limit, who)
+            except Exception as e:  # noqa: BLE001 - whatever is wrong with the store, the call goes on
+                self._not_before = time.monotonic() + RETRY_STORE_S
+                log.error("rate_limit_store_down", reason=type(e).__name__)
+        return _count(_window, limit, who)
+
+
+def _count(
+    window: FixedWindowRateLimiter, limit: RateLimitItem, who: str,
+) -> tuple[bool, float, int]:
+    allowed = window.hit(limit, who)
+    reset_at, remaining = window.get_window_stats(limit, who)
+    return allowed, reset_at, remaining
+
+
+_shared = _Shared(settings.rate_limit_store_url) if settings.rate_limit_store_url else None
 
 
 class TooManyRequests(Exception):
@@ -39,11 +77,13 @@ class TooManyRequests(Exception):
         self.limit, self.reset_at = limit, reset_at
 
 
-def charge_caller(request: Request, who: str) -> None:
+async def charge_caller(request: Request, who: str) -> None:
     """Count one call for a verified caller. `who` is what the counters and logs are kept by."""
     request.state.caller = who
-    allowed = _window.hit(CALLER_LIMIT, who)
-    reset_at, remaining = _window.get_window_stats(CALLER_LIMIT, who)
+    if _shared:
+        allowed, reset_at, remaining = await run_in_threadpool(_shared.count, CALLER_LIMIT, who)
+    else:
+        allowed, reset_at, remaining = _count(_window, CALLER_LIMIT, who)
     request.state.rate_limit = (CALLER_LIMIT.amount, remaining, reset_at)
     if not allowed:
         raise TooManyRequests(CALLER_LIMIT, reset_at)
@@ -90,4 +130,7 @@ def _route_key(request: Request) -> str:
 
 # headers_enabled stays off: with it on, slowapi raises after the work is done whenever a
 # decorated endpoint returns a plain dict (a saved bid once came back as a 500).
-limiter = Limiter(key_func=_route_key, headers_enabled=False)
+limiter = Limiter(key_func=_route_key, headers_enabled=False,
+                  storage_uri=settings.rate_limit_store_url or "memory://",
+                  storage_options=dict(_STORE_TIMEOUTS) if settings.rate_limit_store_url else {},
+                  in_memory_fallback_enabled=bool(settings.rate_limit_store_url))

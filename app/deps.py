@@ -76,7 +76,7 @@ async def current_claims(request: Request, authorization: str = Header(default="
         raise HTTPException(status_code=401, detail="Missing bearer token.")
     claims = await _user_claims(authorization[7:].strip(), origin)
     _name_caller(request, claims)
-    charge_caller(request, f"person:{claims.get('sub')}")
+    await charge_caller(request, f"person:{claims.get('sub')}")
     return claims
 
 
@@ -137,7 +137,7 @@ async def api_key_claims(
             _name_caller(request, {"institution_id": e.institution_id, "key_id": e.key_id})
         raise Problem(e.status, e.code, str(e)) from e
     _name_caller(request, claims)
-    charge_caller(request, f"key:{claims['key_id']}")
+    await charge_caller(request, f"key:{claims['key_id']}")
     return claims
 
 
