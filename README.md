@@ -290,4 +290,5 @@ tests/
 
 **GitHub Actions workflows:**
 - `ci.yml` — ruff + mypy + pytest on every push
-- `keepalive.yml` — `GET /health` every 5 min (prevent Railway cold start)
+
+Uptime is watched by Cloudflare: `GET /health` every minute, with an email to staff (ficium-infra, `uptime.tf`).
