@@ -915,6 +915,36 @@ def test_bid_disclosure_validation(args: dict, code: int) -> None:
     assert conn.mode == "named" and conn.actions() == []
 
 
+# ── days to answer a client (db/133) ───────────────────────────────────────────
+
+
+class AnswerDaysConn(InstConn):
+    days = 5
+
+    def execute(self, stmt: Any, params: dict | None = None) -> _Res:
+        q, p = str(stmt), params or {}
+        if "SELECT answer_days" in q:
+            return _Res([SimpleNamespace(answer_days=self.days)])
+        if "SET answer_days" in q:
+            self.days = p["d"]
+            return _Res([])
+        return super().execute(stmt, params)
+
+
+@pytest.mark.parametrize(
+    ("days", "code"), [(3, 200), (5, 409), (0, 422), (31, 422), ("3", 422), (True, 422)])
+def test_answer_days(days: Any, code: int) -> None:
+    conn = AnswerDaysConn(approved=True, stage="approved")
+    args = {"institution_id": INST, "answer_days": days, "reason": "Agreed with the bank"}
+    with inst_channel(conn) as c:
+        own = cmd("institution.set_answer_days", args, maker=CHECKER)
+        assert call(c, "commands", own).status_code == 403
+        r = call(c, "commands", cmd("institution.set_answer_days", args))
+    assert r.status_code == code, r.text
+    assert conn.days == (days if code == 200 else 5)
+    assert conn.actions() == (["institution.answer_days_set"] if code == 200 else [])
+
+
 # ── anonymous bids, every bank (db/113) ───────────────────────────────────────
 
 

@@ -20,4 +20,4 @@ markdown-it-py==4.4.0
 Pygments==2.21.1
 # Integration contract, vendored (ficium-integration is private; no token at install).
 # Built from release 1.13.0, checked against vendor/SHA256SUMS. How to update: vendor/README.md
-./vendor/ficium_contract-1.13.0-py3-none-any.whl
+./vendor/ficium_contract-1.15.0-py3-none-any.whl

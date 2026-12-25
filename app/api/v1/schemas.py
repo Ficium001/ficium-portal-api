@@ -112,7 +112,7 @@ class Bid(Answer):
     id: uuid.UUID = f("The bid.", BID, ...)
     request_id: uuid.UUID = f("The request it is for.", REQUEST, ...)
     status: str = f("Where it stands.", "submitted", ..., values="submitted under_review accepted rejected expired withdrawn")
-    closed_reason: str | None = f("Why it ended without a deal.", None, values="another_offer withdrawn lapsed client_cancelled no_decision")
+    closed_reason: str | None = f("Why it ended without a deal.", None, values="another_offer withdrawn lapsed client_cancelled no_decision bank_declined client_withdrew")
     product_type: str | None = f("Product type.", "personal_loan")
     currency: str | None = f("Currency of every amount.", "MUR")
     amount_requested: float | None = f("What the client asked for.", 250000)
@@ -140,6 +140,18 @@ class BidSent(Answer):
     id: uuid.UUID | None = f("The bid. Null while a colleague still has to approve it.", BID)
     action_id: uuid.UUID | None = f("The entry in your approvals and audit log.", "16ea80be-ae2d-462f-8189-90938924c159")
     status: str = f("`submitted`: the client has it. `pending_approval`: a colleague approves it first.", "submitted", ..., values="submitted pending_approval")
+
+
+class BidAnswer(Answer):
+    accepted_at: Time = f("When the client accepted.", "2027-01-04T06:12:00Z", ...)
+    due_at: Time | None = f("When your answer was due. The client saw this date.", "2027-01-11T19:59:59Z")
+    answer: str | None = f("Your answer. `withdrawn`: the client left first.", "confirmed", values="confirmed declined withdrawn")
+    reason: str | None = f("Why you declined.", None, values="repayments_too_high information_unconfirmed repayment_history client_unreachable other")
+    reason_text: str | None = f("The reason as the client reads it.", None)
+    answered_at: Time | None = f("When you answered.", "2027-01-08T11:20:00Z")
+    money: str | None = f("Whether the money arrived, as the client says.", None, values="arrived not_yet different")
+    money_amount: float | None = f("What the client received, if it was a different amount.", None)
+    money_at: Time | None = f("When the client said so.", None)
 
 
 # ── Clients ──────────────────────────────────────────────────────────────────

@@ -110,12 +110,25 @@ def _handle_chat_message(session: Session, envelope: dict[str, Any]) -> None:
     session.execute(text("SELECT integration.apply_chat_message(CAST(:e AS jsonb))"), {"e": json.dumps(envelope)})
 
 
+def _handle_acceptance_client_update(session: Session, envelope: dict[str, Any]) -> None:
+    """After accepting: the client changed their mind, did not sign, or says whether the money
+    arrived (contract 1.15.0, db/133)."""
+    d = envelope["data"]
+    outcome = str(session.execute(
+        text("SELECT marketplace.client_update(CAST(:b AS uuid), CAST(:r AS uuid), :o, :a, CAST(:t AS timestamptz))"),
+        {"b": d["bid_id"], "r": d["request_id"], "o": d["outcome"], "a": d.get("amount"), "t": d["reported_at"]},
+    ).scalar_one())
+    if outcome != "stored":
+        log.warning("client_update_not_applied", event_id=envelope.get("id"), outcome=outcome)
+
+
 HANDLERS: dict[str, Handler] = {
     "ping": _handle_ping,
     "request.published": _handle_request_published,
     "request.status_changed": _handle_request_status_changed,
     "chat.message": _handle_chat_message,
     "request.identity_disclosed": _handle_identity_disclosed,
+    "acceptance.client_update": _handle_acceptance_client_update,
 }
 
 

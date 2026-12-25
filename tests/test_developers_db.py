@@ -73,7 +73,7 @@ def test_a_call_is_named_explained_and_linked_to_the_reference(bank: Any, api: A
 
 
 def test_every_call_of_the_reference_is_named() -> None:
-    assert len(OPERATIONS) == 16 and OPERATIONS["submit_bid"].title == "Place a bid"
+    assert len(OPERATIONS) == 17 and OPERATIONS["submit_bid"].title == "Place a bid"
     assert (OPERATIONS["submit_bid"].method, OPERATIONS["submit_bid"].path) == ("POST", "/v1/bids")
 
 

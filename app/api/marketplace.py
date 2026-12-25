@@ -255,7 +255,7 @@ def get_bid_reveal(
             SELECT full_name, email, phone, address, date_of_birth,
                    document_number, revealed_at
             FROM marketplace.bid_acceptance
-            WHERE bid_id = :bid_id AND institution_id = :iid
+            WHERE bid_id = :bid_id AND institution_id = :iid AND released_at IS NULL
         """),
         {"bid_id": bid_id, "iid": institution_id},
     ).fetchone()
@@ -396,16 +396,19 @@ def close_expired_once() -> dict[str, int]:
             text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _CLOSE_EXPIRED_LOCK_KEY}
         ).scalar()
         if not got:
-            return {"closed": 0, "expired": 0, "lapsed": 0, "skipped": 1}
+            return {"closed": 0, "expired": 0, "lapsed": 0, "reminded": 0, "skipped": 1}
         rows = conn.execute(
             text("SELECT request_id, new_status FROM marketplace.close_expired_windows()")
         ).fetchall()
         # Offers past the date they can be accepted by, and closed requests left with none.
         lapsed = conn.execute(text("SELECT marketplace.expire_lapsed_offers()")).scalar()
+        # Accepted offers the bank has not answered: due tomorrow, or late (db/133).
+        reminded = conn.execute(text("SELECT marketplace.remind_answers()")).scalar()
     return {
         "closed": sum(1 for r in rows if r.new_status == "closed"),
         "expired": sum(1 for r in rows if r.new_status == "expired"),
         "lapsed": int(lapsed or 0),
+        "reminded": int(reminded or 0),
         "skipped": 0,
     }
 

@@ -63,6 +63,7 @@ APP_APPLIERS = {
     "deal.documents_updated": "integration_apply_deal_documents_event",
     "request.window_closed": "integration_apply_request_window_closed_event",
     "request.declined": "integration_apply_request_declined_event",
+    "acceptance.answered": "integration_apply_acceptance_answered_event",
 }
 
 
@@ -264,9 +265,11 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
     fc.validate_acceptance_response(first)
     assert first["institution"]["institution_id"] == j.bank
     pipeline_id = first["pipeline_id"]
+    assert first["answer_due_at"], "4: the client is told no date for the bank's answer"
     app.sql(
-        "SELECT integration_complete_acceptance(:ref, 'accepted', CAST(:i AS uuid))",
-        {"ref": prep["consent_ref"], "i": j.bank},
+        "SELECT integration_complete_acceptance(:ref, 'accepted', CAST(:i AS uuid), "
+        "CAST(:due AS timestamptz))",
+        {"ref": prep["consent_ref"], "i": j.bank, "due": first["answer_due_at"]},
     )
     state = app.sql(
         """SELECT status::text, accepted_bid_id::text FROM public.requests
@@ -307,6 +310,8 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
     types = sorted({e["type"] for e in deal_events})
     j.say(f"   events for the borrower: {types}")
     assert "deal.progress_updated" in types, f"6: the portal queued no deal progress: {types}"
+    yes = [e["data"]["answer"] for e in deal_events if e["type"] == "acceptance.answered"]
+    assert yes == ["confirmed"], f"6: the credit approval is the bank's yes, said once: {yes}"
     for env in deal_events:
         outcome = app.deliver(env)
         assert outcome in ("apply", "duplicate", "stale"), f"6: {env['type']} -> {outcome}"
@@ -318,6 +323,29 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
     )
     assert progress, "6: the borrower's tracker is empty after a completed, booked deal"
     j.say(f"   borrower tracker: {json.dumps(progress)[:300]}")
+
+    # 7 ── The client says the money arrived ─────────────────────────────────────
+    j.say("7. App DB: the client says the money arrived; the portal hears it")
+    app.sql("SELECT set_config('request.jwt.claims', :c, true)",
+            {"c": json.dumps({"sub": client_id, "role": "authenticated"})})
+    mine = app.one("SELECT my_acceptance(CAST(:r AS uuid))", {"r": request_id})
+    assert mine["answer"] == "confirmed", f"7: the client's screen says {mine}"
+    assert mine["institution_id"] == j.bank, f"7: the client's screen says {mine}"
+    app.sql("SELECT after_accept(CAST(:r AS uuid), 'money_arrived')", {"r": request_id})
+    app.sql("SELECT set_config('request.jwt.claims', '', true)")
+    for env in [r[0] for r in app.sql(
+        """SELECT envelope FROM integration.outbox
+            WHERE aggregate_id = :r AND sequence > :n ORDER BY sequence""",
+        {"r": request_id, "n": published["sequence"]},
+    )]:
+        fc.validate_event(env)
+        ok(j.signed("/integration/v1/events", env, B2I_KEY), f"7: {env['type']}", 200, 202)
+    said = j.sql("SELECT money FROM marketplace.bid_acceptance WHERE bid_id = CAST(:b AS uuid)",
+                 {"b": bid_id})
+    assert said and said[0][0] == "arrived", f"7: the portal has {said}"
+    state = j.sql("SELECT status FROM marketplace.request WHERE id = CAST(:r AS uuid)",
+                  {"r": request_id})
+    assert state[0][0] == "accepted", f"7: the request is {state} on the portal"
     j.say(f"   App DB applied {len(app.applied)} events: {app.applied}")
     # On CI this becomes a check-run annotation: proof the journey ran (a skip writes nothing).
     print(
