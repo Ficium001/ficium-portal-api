@@ -166,10 +166,12 @@ def test_golden_path_two_sides(journey: Journey, app_side: AppSide) -> None:  # 
              phone = excluded.phone""",
         {"c": client_id, "e": f"two.sides.{client_id[:8]}@example.com"},
     )
-    # A loan request needs an income the borrower confirmed (ficium 20261228090000).
+    # A loan request needs the income and debts the borrower confirmed (ficium 20261228090000).
     app.sql("SELECT set_config('request.jwt.claims', :c, true)",
             {"c": json.dumps({"sub": client_id, "role": "authenticated"})})
-    app.sql("SELECT save_my_income('employed', 45000, 3, 5000)")
+    app.sql("SELECT save_my_income('employed', 45000, 3, CAST(:l AS jsonb))", {"l": json.dumps([
+        {"loan_type": "personal", "bank_name": "Blue Bay Bank", "outstanding_amount": 90000,
+         "monthly_repayment": 5000}])})
     app.sql("SELECT set_config('request.jwt.claims', '', true)")
     app.sql(
         """INSERT INTO public.requests (id, client_id, product_type, amount, preferred_term_months,
