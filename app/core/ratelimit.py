@@ -61,7 +61,9 @@ class _Shared:
         return _count(_window, limit, who)
 
 
-def _count(window: FixedWindowRateLimiter, limit: RateLimitItem, who: str) -> tuple[bool, float, int]:
+def _count(
+    window: FixedWindowRateLimiter, limit: RateLimitItem, who: str,
+) -> tuple[bool, float, int]:
     allowed = window.hit(limit, who)
     reset_at, remaining = window.get_window_stats(limit, who)
     return allowed, reset_at, remaining
