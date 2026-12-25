@@ -24,12 +24,13 @@ import json
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from ...core import repeats
 from ...core.autobid_facts import REQUEST_SQL, request_object
 from ...core.bidding import refusal
 from ...core.booking import (
@@ -48,14 +49,11 @@ from ..bids import ImproveBody, conditions_text, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
 from . import deals, schemas, testing
 from .deals import BID_ID, LOAN_ID, STAGE_ID
-from .spec import BIDS, DEALS, FIGURES, call
+from .paging import Paged
+from .spec import BIDS, DEALS, FIGURES, IDEMPOTENCY_KEY, call
 
 router = APIRouter(prefix="/v1")
 router.routes.extend(deals.router.routes + testing.router.routes)   # one list: /v1/docs and unknown.py read it
-
-
-LIMIT = Query(default=20, ge=1, le=100, description="How many to return.", examples=[20])
-OFFSET = Query(default=0, ge=0, description="How many to skip, for the next page.", examples=[0])
 
 
 # ---------------------------------------------------------------------------
@@ -65,16 +63,16 @@ OFFSET = Query(default=0, ge=0, description="How many to skip, for the next page
 @router.get("/requests", response_model=schemas.RequestList, response_model_exclude_unset=True,
             **call("List open requests", "marketplace:read", BIDS, live=True))
 def list_requests(
+    paged: Paged,
     claims: dict[str, Any] = Depends(api_key_claims),
     product_type: str | None = Query(default=None, max_length=40, description="Only this product.", examples=["personal_loan"]),
     amount_min: float | None = Query(default=None, description="Only this amount or more.", examples=[50000]),
     amount_max: float | None = Query(default=None, description="Only this amount or less.", examples=[500000]),
-    limit: int = LIMIT,
-    offset: int = OFFSET,
 ) -> dict[str, Any]:
     """
     The client requests you can bid on now: your products, your market, still open, and not
-    declined by you. Newest first. The client is anonymous until they accept a bid.
+    declined by you. Newest first. The client is anonymous until they accept a bid. One that closes
+    leaves this list.
     """
     iid = claims["institution_id"]
     where = """
@@ -90,16 +88,17 @@ def list_requests(
                integration.app_type_for_product(p.code)) = CAST(:pt AS text))
           AND (CAST(:amin AS numeric) IS NULL OR r.amount >= CAST(:amin AS numeric))
           AND (CAST(:amax AS numeric) IS NULL OR r.amount <= CAST(:amax AS numeric))
+          AND (CAST(:since AS timestamptz) IS NULL OR r.updated_at >= :since)
     """
     params: dict[str, Any] = {"iid": iid, "pt": product_type, "amin": amount_min,
-                              "amax": amount_max, "lim": limit, "off": offset}
+                              "amax": amount_max, **paged.params}
     with _svc() as conn:
         rows = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
-            text(REQUEST_SQL + where + """
-                 ORDER BY r.created_at DESC LIMIT :lim OFFSET :off"""),
+            text(REQUEST_SQL + where + paged.sql("r.created_at", "r.updated_at", "r.id")),
             params,
         ).mappings().all()
+        rows, next_cursor = paged.cut(rows, "created_at", "id")
         total = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
             text("SELECT count(*) FROM marketplace.request r "
@@ -114,9 +113,10 @@ def list_requests(
 
     return {
         "total": total,
-        "limit": limit,
-        "offset": offset,
-        "requests": [{**request_object(dict(r)), "already_bid": str(r["id"]) in mine} for r in rows],
+        "limit": paged.limit,
+        "next_cursor": next_cursor,
+        "requests": [{**request_object(dict(r)), "updated_at": r["updated_at"], "already_bid": str(r["id"]) in mine}
+                     for r in rows],
     }
 
 
@@ -126,21 +126,21 @@ def list_requests(
 
 @router.get("/bids", response_model=schemas.BidList, **call("List your bids", "bids:read", BIDS))
 def list_bids(
+    paged: Paged,
     claims: dict[str, Any] = Depends(api_key_claims),
     status: str | None = Query(default=None, description="Only bids in this state.", examples=["submitted"]),
-    limit: int = LIMIT,
-    offset: int = OFFSET,
 ) -> dict[str, Any]:
     """Your bids and what became of them, newest first."""
     iid = claims["institution_id"]
 
     with _svc() as conn:
-        params: dict[str, Any] = {"iid": iid, "lim": limit, "off": offset}
+        params: dict[str, Any] = {"iid": iid, **paged.params}
         filters = ["b.institution_id = CAST(:iid AS uuid)"]
         if status:
             filters.append("b.status = :status")
             params["status"] = status
-
+        if paged.since:
+            filters.append("b.updated_at >= :since")
         where = " AND ".join(filters)
 
         rows = conn.execute(
@@ -149,7 +149,7 @@ def list_bids(
                 SELECT
                     b.id, b.request_id, b.status,
                     b.rate, b.rate_type, b.amount_offered, b.term_months,
-                    b.rate_valid_days, b.conditions, b.fee_structure, b.submitted_at, b.expires_at,
+                    b.rate_valid_days, b.conditions, b.fee_structure, b.submitted_at, b.updated_at, b.expires_at,
                     marketplace.accept_by(b.id) AS accept_by, b.version, b.closed_reason, r.currency,
                     coalesce(r.params ->> 'app_product_type',
                              integration.app_type_for_product(p.code)) AS product_type,
@@ -157,12 +157,11 @@ def list_bids(
                 FROM marketplace.bid b
                 JOIN marketplace.request r ON r.id = b.request_id
                 JOIN catalog.product p ON p.id = r.product_id
-                WHERE {where}
-                ORDER BY b.submitted_at DESC
-                LIMIT :lim OFFSET :off
+                WHERE {where} {paged.sql("b.submitted_at", "b.updated_at", "b.id")}
             """),
             params,
-        ).fetchall()
+        ).mappings().all()
+        rows, next_cursor = paged.cut(rows, "submitted_at", "id")
 
         total = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
@@ -172,10 +171,10 @@ def list_bids(
 
     return {
         "total": total,
-        "limit": limit,
-        "offset": offset,
-        "bids": [{**r._mapping, "conditions": conditions_text(r.conditions),
-                  "counter_reason": r.conditions.get("counter_reason") if isinstance(r.conditions, dict) else None}
+        "limit": paged.limit,
+        "next_cursor": next_cursor,
+        "bids": [{**r, "conditions": conditions_text(r["conditions"]),
+                  "counter_reason": r["conditions"].get("counter_reason") if isinstance(r["conditions"], dict) else None}
                  for r in rows],
     }
 
@@ -240,8 +239,7 @@ _SENT = {
     202: (schemas.BidSent, "Your bank asks for a second person on bids. Somebody other than the person who asked for "
                            "the key approves it in the portal; then it is in `GET /v1/bids`."),
 }
-_KEY = Header(min_length=8, max_length=100, examples=["los-2027-000123"],
-              description="Your own reference. Sent again with the same one, a call places nothing twice.")
+
 
 
 @router.post("/bids", status_code=201, response_model=None, **call(
@@ -253,7 +251,7 @@ def submit_bid(
     request: Request,  # required by slowapi's per-route limiter
     body: Annotated[BidSubmitRequest, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-    idempotency_key: Annotated[str | None, _KEY] = None,
+    idempotency_key: Annotated[str | None, IDEMPOTENCY_KEY] = None,
 ) -> JSONResponse:
     """
     Offers your terms on an open request. The same rules hold as in the portal: a product you
@@ -277,7 +275,7 @@ def improve_bid(
     bid_id: Annotated[uuid.UUID, BID_ID],
     body: Annotated[BidImproveRequest, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
-    idempotency_key: Annotated[str | None, _KEY] = None,
+    idempotency_key: Annotated[str | None, IDEMPOTENCY_KEY] = None,
 ) -> JSONResponse:
     """
     Better terms on a bid the client still has, before the window closes: a lower rate or fee,
@@ -310,23 +308,20 @@ def advance_pipeline_stage(
     """
     Completes the stage the deal is at and starts the next one, or completes the deal after the
     last. Where your workflow asks for a second person, the stage waits as `awaiting_approval`
-    until a colleague approves it in the portal.
+    until a colleague approves it in the portal. Sent again for a stage that is done, it changes
+    nothing and answers the same.
     """
     iid, deal, stage_ref = claims["institution_id"], str(loan_id), str(stage_id)
 
     with _svc() as conn:
-        # Verify pipeline belongs to institution
-        pipeline = conn.execute(
-            text("""
-                SELECT id, status FROM marketplace.loan_pipeline
-                WHERE id = CAST(:lid AS uuid) AND institution_id = CAST(:iid AS uuid)
-            """),
-            {"lid": deal, "iid": iid},
-        ).fetchone()
-        if pipeline is None:
+        # Held until the end: two calls at the same moment would each move the deal on.
+        status = repeats.lock_deal(conn, iid, deal)
+        if status is None:
             raise HTTPException(status_code=404, detail="Pipeline not found.")
-        if pipeline.status != "active":
-            raise HTTPException(status_code=409, detail=f"Pipeline is {pipeline.status}.")
+        if status in ("active", "completed") and (done := repeats.stage(conn, deal, stage_ref)):
+            return done
+        if status != "active":
+            raise HTTPException(status_code=409, detail=f"Pipeline is {status}.")
 
         # Verify stage belongs to this pipeline and is in_progress
         stage = conn.execute(
@@ -447,7 +442,8 @@ def _as_key(claims: dict[str, Any], loan_id: uuid.UUID) -> dict[str, Any]:
 
 def _booking(loan_id: uuid.UUID, body: BookingInput, claims: dict[str, Any], correction: bool) -> dict[str, Any]:
     with _svc() as conn:
-        booking = record_booking(conn, body=body, correction=correction, **_as_key(claims, loan_id))
+        booking = (repeats.booking(conn, claims["institution_id"], str(loan_id), body)
+                   or record_booking(conn, body=body, correction=correction, **_as_key(claims, loan_id)))
     return {"loan_id": str(loan_id), **booking}
 
 
@@ -471,7 +467,7 @@ def pipeline_booking_requirements(
 @router.post("/pipeline/{loan_id}/booking/closure", response_model=schemas.Booking, **call(
     "Report that the account ended", "pipeline:write", DEALS, refused={
         "not_found": "The deal is not yours, or has no booking.",
-        "conflict": "The booking is closed already.",
+        "conflict": "The booking is closed already, with another date or reason.",
         "invalid_input": "The date is before the booking or in the future, or the reason is too short."}))
 def close_pipeline_booking(
     loan_id: Annotated[uuid.UUID, LOAN_ID],
@@ -480,17 +476,18 @@ def close_pipeline_booking(
 ) -> dict[str, Any]:
     """
     The booked account ended: the client stopped the plan, closed the deposit or cancelled the
-    loan. Once only, and a closed booking can no longer be corrected. Sends `deal.booking_closed`.
+    loan. A closed booking can no longer be corrected. Sends `deal.booking_closed`.
     """
     with _svc() as conn:
-        booking = record_closure(conn, body=body, **_as_key(claims, loan_id))
+        booking = (repeats.closure(conn, claims["institution_id"], str(loan_id), body)
+                   or record_closure(conn, body=body, **_as_key(claims, loan_id)))
     return {"loan_id": str(loan_id), **booking}
 
 
 _BOOKING_REFUSED = {
     "not_found": "The deal is not yours.",
-    "conflict": "A stage is still open, the reference is used by another deal, or the booking is recorded or "
-                "closed already. `detail` says which.",
+    "conflict": "A stage is still open, the reference is used by another deal, or the booking is closed or "
+                "recorded already with other values. `detail` says which.",
     "invalid_input": "A field is missing or wrong: a date outside the deal, or an amount above it.",
 }
 
@@ -544,7 +541,8 @@ def record_pipeline_credit_decision(
     stage open, and `declined` ends the deal. Sends `deal.credit_decided`, and `deal.closed` when declined.
     """
     with _svc() as conn:
-        decision = record_decision(conn, body=body, **_as_key(claims, loan_id))
+        decision = (repeats.decision(conn, claims["institution_id"], str(loan_id), body)
+                    or record_decision(conn, body=body, **_as_key(claims, loan_id)))
     return {"loan_id": str(loan_id), **decision}
 
 

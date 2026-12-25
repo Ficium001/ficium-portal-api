@@ -338,6 +338,7 @@ def advance_stage(
             SELECT lp.id, lp.status, lp.current_stage_id
             FROM marketplace.loan_pipeline lp
             WHERE lp.id = :pid AND lp.institution_id = :iid
+            FOR UPDATE   -- two calls at the same moment take turns
         """), {"pid": pipeline_id, "iid": institution_id}))
         if not pipeline:
             raise HTTPException(status_code=404, detail="Pipeline not found.")
@@ -424,6 +425,7 @@ def approve_stage(
         pipeline = _one(conn.execute(text("""
             SELECT lp.id, lp.status FROM marketplace.loan_pipeline lp
             WHERE lp.id = :pid AND lp.institution_id = :iid
+            FOR UPDATE   -- two calls at the same moment take turns
         """), {"pid": pipeline_id, "iid": institution_id}))
         if not pipeline:
             raise HTTPException(status_code=404, detail="Pipeline not found.")

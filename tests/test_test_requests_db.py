@@ -119,7 +119,7 @@ def test_the_other_answers(d: Flow, kit: Any) -> None:
         bid = kit("POST", "/bids", 201, json=_offer(made))["id"]
         assert kit("POST", f"/test-requests/{made['request_id']}/answer", json={"answer": how})["loan_id"] is None
         assert next(b for b in kit("GET", "/bids")["bids"] if b["id"] == bid)["closed_reason"] == reason
-        again = kit("POST", f"/test-requests/{made['request_id']}/answer", 409, json={"answer": how})
+        again = kit("POST", f"/test-requests/{made['request_id']}/answer", 409, json={"answer": "accept"})
         assert "Make a new one" in again["detail"]
     sent = [p["reason"] for (p,) in _all(d, "SELECT payload FROM institution.webhook_delivery WHERE event_type = 'bid.rejected'")]
     assert sorted(sent) == ["another_offer", "client_cancelled"]

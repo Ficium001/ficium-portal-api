@@ -29,6 +29,7 @@ from ...core.ratelimit import limiter
 from ...deps import api_key_claims
 from ..bids import conditions_text
 from . import schemas
+from .paging import Paged
 from .spec import CLIENTS, DEALS, call
 
 router = APIRouter(prefix="/v1")
@@ -42,6 +43,9 @@ _DEAL = """
            coalesce(r.params ->> 'app_product_type', integration.app_type_for_product(p.code)) AS product_type,
            r.currency::text AS currency, r.test_for IS NOT NULL AS test, lp.deal_amount, lp.deal_rate, lp.deal_term_months,
            lp.started_at, lp.completed_at, lp.closed_at, lp.closed_reason,
+           greatest(lp.updated_at, bk.updated_at,
+             (SELECT max(x.updated_at) FROM marketplace.pipeline_stage_instance x WHERE x.pipeline_id = lp.id),
+             (SELECT max(x.updated_at) FROM marketplace.deal_document x WHERE x.pipeline_id = lp.id)) AS updated_at,
            lp.current_stage_id AS stage_id, d.stage_key::text AS stage_key, d.label AS stage_label,
            bk.core_reference
       FROM marketplace.loan_pipeline lp
@@ -50,28 +54,39 @@ _DEAL = """
       LEFT JOIN marketplace.pipeline_stage_instance s ON s.id = lp.current_stage_id
       LEFT JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
       LEFT JOIN marketplace.loan_booking bk ON bk.pipeline_id = lp.id
-     WHERE lp.institution_id = CAST(:iid AS uuid)
+"""
+_MINE = " WHERE lp.institution_id = CAST(:iid AS uuid)"
+# Deals of which anything changed: only the changes are read, not every deal of the bank.
+_CHANGED = """
+      JOIN (SELECT x.id, max(x.at) AS at FROM (
+              SELECT id, updated_at AS at FROM marketplace.loan_pipeline WHERE institution_id = CAST(:iid AS uuid) AND updated_at >= :since
+              UNION ALL SELECT pipeline_id, updated_at FROM marketplace.loan_booking WHERE institution_id = CAST(:iid AS uuid) AND updated_at >= :since
+              UNION ALL SELECT pipeline_id, updated_at FROM marketplace.deal_document WHERE institution_id = CAST(:iid AS uuid) AND updated_at >= :since
+              UNION ALL SELECT s.pipeline_id, s.updated_at FROM marketplace.pipeline_stage_instance s
+                          JOIN marketplace.loan_pipeline p ON p.id = s.pipeline_id AND p.institution_id = CAST(:iid AS uuid)
+                         WHERE s.updated_at >= :since) x GROUP BY x.id) c ON c.id = lp.id
 """
 
 
 @router.get("/pipeline", response_model=schemas.DealList, **call("List your deals", "pipeline:read", DEALS))
 def list_deals(
+    paged: Paged,
     claims: dict[str, Any] = Depends(api_key_claims),
     status: Literal["active", "completed", "declined", "withdrawn"] | None = Query(default=None, description="Only deals in this state.", examples=["active"]),
-    limit: int = Query(default=20, ge=1, le=100, description="How many to return.", examples=[20]),
-    offset: int = Query(default=0, ge=0, description="How many to skip, for the next page.", examples=[0]),
 ) -> dict[str, Any]:
     """Your deals, newest first, each with the stage it is at. For the rest of a deal, read it by its `loan_id`."""
-    of = {"iid": claims["institution_id"], "status": status, "lim": limit, "off": offset}
+    of = {"iid": claims["institution_id"], "status": status, **paged.params}
+    changed = _CHANGED if paged.since else ""
+    which = " AND (CAST(:status AS text) IS NULL OR lp.status::text = :status)"
     with _svc() as conn:
         rows = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
-            text(_DEAL + """ AND (CAST(:status AS text) IS NULL OR lp.status::text = :status)
-                 ORDER BY lp.started_at DESC, lp.id LIMIT :lim OFFSET :off"""), of).mappings().all()
-        total = conn.execute(text("""
-            SELECT count(*) FROM marketplace.loan_pipeline WHERE institution_id = CAST(:iid AS uuid)
-               AND (CAST(:status AS text) IS NULL OR status::text = :status)"""), of).scalar()
-    return {"total": total, "limit": limit, "offset": offset, "deals": [dict(r) for r in rows]}
+            text(_DEAL + changed + _MINE + which + paged.sql("lp.started_at", "c.at", "lp.id")), of).mappings().all()
+        rows, next_cursor = paged.cut(rows, "started_at", "loan_id")
+        total = conn.execute(
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
+            text("SELECT count(*) FROM marketplace.loan_pipeline lp" + changed + _MINE + which), of).scalar()
+    return {"total": total, "limit": paged.limit, "next_cursor": next_cursor, "deals": [dict(r) for r in rows]}
 
 
 @router.get("/pipeline/{loan_id}", response_model=schemas.Deal, **call(
@@ -85,7 +100,7 @@ def read_deal(loan_id: Annotated[uuid.UUID, LOAN_ID], claims: dict[str, Any] = D
     with _svc() as conn:
         deal = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
-            text(_DEAL + " AND lp.id = CAST(:id AS uuid)"), of).mappings().first()
+            text(_DEAL + _MINE + " AND lp.id = CAST(:id AS uuid)"), of).mappings().first()
         if deal is None:
             raise HTTPException(status_code=404, detail="Deal not found.")
         # A document the workflow asks for since the deal began is on its list only after this.

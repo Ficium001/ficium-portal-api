@@ -28,7 +28,7 @@ REQUEST_SQL = """
            coalesce(r.params ->> 'app_product_type',
                     integration.app_type_for_product(p.code)) AS product_type,
            r.amount, r.term_months, r.currency, r.status,
-           r.bid_window_closes_at, r.created_at, r.allocation_mode,
+           r.bid_window_closes_at, r.created_at, r.updated_at, r.allocation_mode,
            r.ficium_risk_tier, r.ficium_score, r.params, r.metadata, r.product_id, p.pricing,
            r.test_for
       FROM marketplace.request r

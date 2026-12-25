@@ -111,6 +111,29 @@ def _audit(conn: Session, institution_id: str, action: str, request_id: str, act
            "i": institution_id, "a": action, "r": request_id, "m": json.dumps({**key, **more})})
 
 
+def made_with(conn: Session, institution_id: str, key: str, body: TestRequestInput) -> str | None:
+    """The request this Idempotency-Key made before. Calls of one bank take turns, as in the database."""
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('test_request:' || CAST(CAST(:i AS uuid) AS text)))"), {"i": institution_id})
+    was = conn.execute(text("""
+        SELECT id::text AS id, params ->> 'app_product_type' AS product, metadata ->> 'sent' AS sent FROM marketplace.request
+         WHERE idempotency_key = :k AND test_for = CAST(:i AS uuid)"""), {"k": _stored(institution_id, key), "i": institution_id}).first()
+    if was is None:
+        return None
+    if was.sent != body.model_dump_json():
+        raise Problem(409, "conflict", "This Idempotency-Key was already used for a different test request.")
+    return str(was.id)
+
+
+def keep_key(conn: Session, institution_id: str, key: str, body: TestRequestInput, request_id: str) -> None:
+    conn.execute(text("""
+        UPDATE marketplace.request SET idempotency_key = :k, metadata = metadata || jsonb_build_object('sent', CAST(:s AS text))
+         WHERE id = CAST(:r AS uuid)"""), {"k": _stored(institution_id, key), "s": body.model_dump_json(), "r": request_id})
+
+
+def _stored(institution_id: str, key: str) -> str:
+    return f"test:{institution_id}:{key}"
+
+
 def create(conn: Session, institution_id: str, body: TestRequestInput, actor: dict[str, Any]) -> str:
     """The new request's id. The caller commits, then lets Autobid look at it."""
     usual_amount, usual_term = _USUAL.get(body.product_type, (500_000, 60))
@@ -148,6 +171,13 @@ def announce(conn: Session, request_id: str) -> None:
 def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answer, actor: dict[str, Any]
            ) -> dict[str, Any]:
     rid = str(request_id)
+    was = conn.execute(text("""
+        SELECT r.cancellation_reason, b.id AS bid_id, b.status AS bid,
+               (SELECT lp.id FROM marketplace.loan_pipeline lp WHERE lp.bid_id = b.id) AS loan_id
+          FROM marketplace.request r LEFT JOIN marketplace.bid b ON b.request_id = r.id AND b.institution_id = r.test_for
+         WHERE r.id = CAST(:r AS uuid) AND r.test_for = CAST(:i AS uuid) FOR UPDATE OF r"""), {"r": rid, "i": institution_id}).first()
+    if was and (was.bid == "accepted" if how == "accept" else was.cancellation_reason == f"test: {how}"):
+        return {"request_id": rid, "answer": how, "bid_id": was.bid_id, "loan_id": was.loan_id}     # sent again
     try:
         done = conn.execute(text("""
             SELECT marketplace.answer_test_request(CAST(:i AS uuid), CAST(:r AS uuid), :a, CAST(:c AS jsonb))
