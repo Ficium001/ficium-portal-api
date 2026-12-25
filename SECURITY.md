@@ -44,6 +44,20 @@ even if a query ever runs as the table owner.
 > tenant policy, (d) `GRANT`s to `authenticated`. Migration `006_pipeline_rls.sql`
 > is the reference example.
 
+### One bank per copy (`CELL_BANK`)
+
+The first lock, in front of RLS, for environments where every bank has its own copy of this API and its
+own database (ficium-infra ADR 0001). `CELL_BANK=mcb` makes a copy serve that bank alone
+(`core/cell.py`, `tests/test_one_bank_db.py`):
+
+- the database belongs to the bank (`ops.cell`, db/132) and refuses to store another; the API does not start on
+  another bank's database, nor on one that banks share;
+- only the bank's own realm is asked who somebody is, whatever address the request came from;
+- another bank's API key is unknown, because keys are rows of the database;
+- no other bank can be set up there, and applications from new banks are not taken.
+
+Empty: the banks share the copy and its database, and RLS alone keeps them apart.
+
 ### `service_session()` — the RLS bypass
 
 Some admin/cross-project operations use `service_session()` (runs as `portal_service`,

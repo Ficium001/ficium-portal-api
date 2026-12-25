@@ -218,6 +218,9 @@ class Settings(BaseSettings):
     metrics_token: str = ""
 
     # ── Deployment ────────────────────────────────────────────
+    # The one bank this copy serves, by its address part, e.g. "mcb" (core/cell.py). Empty = the
+    # banks share this copy and its database.
+    cell_bank:        str = Field(default="", pattern=r"^([a-z][a-z0-9-]{1,28}[a-z0-9])?$")
     deployment_model: str = "saas"
     log_level:        str = "INFO"
 

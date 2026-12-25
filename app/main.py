@@ -7,7 +7,7 @@ import re
 from contextlib import asynccontextmanager
 
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
@@ -56,7 +56,7 @@ from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.v1.unknown import router as v1_unknown_router
 from .api.webhooks import router as webhooks_router
-from .core import api_traffic, approval_outbox, call_log, problems, sealed, webhooks
+from .core import api_traffic, approval_outbox, call_log, cell, problems, sealed, webhooks
 from .core.config import settings
 from .core.db import close_pool, init_pool
 from .core.health import CHECKS
@@ -78,6 +78,7 @@ log = structlog.get_logger()
 async def lifespan(app: FastAPI):
     log.info("portal_api_starting", env=settings.env, model=settings.deployment_model)
     init_pool()
+    await asyncio.to_thread(cell.claim_database)   # another bank's database: the API does not start
     stop = asyncio.Event()
     dispatcher: asyncio.Task[None] | None = None
     if settings.integration_outbound_enabled:
@@ -272,7 +273,8 @@ app.include_router(deal_document_uploads_router)  # contract 1.5 borrower upload
 app.include_router(controls_router)        # four-eyes switches (Setup > Controls)
 app.include_router(test_requests_router)  # Setup > Test requests (TEST_REQUESTS only)
 app.include_router(internal_admin_router)  # admin site channel: signed + staff MFA token, API only
-app.include_router(access_requests_router)  # institution applications (public, record only)
+# Institution applications (public, record only): never in a bank's own copy.
+app.include_router(access_requests_router, dependencies=[Depends(cell.shared_only)])
 app.include_router(v1_unknown_router)      # LAST: any other /v1 address
 # Open self-registration (/auth/register, /auth/provision-member) was removed on 2026-11-14:
 # institutions apply via /access-requests and are provisioned by two admins.
