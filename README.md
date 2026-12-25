@@ -283,9 +283,10 @@ tests/
 
 ## Deployment (Railway)
 
-1. Deploy from GitHub — Railway uses the `Dockerfile`.
-2. Set all environment variables above in Railway → Variables.
-3. Under Settings → Networking, generate a public domain, port 8000.
+1. A merge to `main` puts the commit on UAT once its checks pass: Portal DB migrations, then this API
+   (`.github/workflows/deliver.yml`, `deploy/pipeline.json`; `ficium-infra` `docs/PIPELINE.md`).
+2. Variables come from Doppler. `PORT` must be `8000`: Railway's health check calls that port.
+3. How it runs (copies, health check, region) is in `ficium-infra` `pipeline/railway/railway.ts`.
 4. `GET /health` → `{"status":"ok",...}` confirms liveness.
 5. `GET /members/my-group` without a token → `401` confirms auth gate.
 
