@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends
+from fastapi import Depends, Header
 
 from ...core.live import require_live_api
 from ...deps import require_scope
@@ -12,6 +12,10 @@ from ...deps import require_scope
 # The groups of the reference, in order.
 BIDS, CLIENTS, DEALS, FIGURES, TESTING = "Requests and bids", "Clients", "Deals", "Figures", "Testing"
 GROUPS = (BIDS, CLIENTS, DEALS, FIGURES, TESTING)
+
+
+IDEMPOTENCY_KEY = Header(min_length=8, max_length=100, examples=["los-2027-000123"],
+                         description="Your own reference. Sent again with the same one, a call does nothing twice.")
 
 
 def call(summary: str, scope: str, group: str, *, live: bool = False,

@@ -50,7 +50,7 @@ class Answer(BaseModel):
 class _Page(Answer):
     total: int = f("How many there are in all.", 1, 0)
     limit: int = f("How many this answer can hold.", 20, 20)
-    offset: int = f("How many were skipped.", 0, 0)
+    next_cursor: str | None = f("Send it as `cursor` for the next page. Null: this is the last.", None)
 
 
 # ── Requests ─────────────────────────────────────────────────────────────────
@@ -95,6 +95,7 @@ class OpenRequest(Answer):
     status: str | None = f("Always `open` in this list.", "open")
     bid_window_closes_at: Time | None = f("Last moment to bid.", "2027-01-08T14:00:00Z")
     created_at: Time | None = f("When the client asked.", "2027-01-05T09:12:44Z")
+    updated_at: Time | None = f("When it last changed.", "2027-01-05T09:12:44Z")
     test: bool = f("Your bank made it to test with. No client did.", False, False)
     allocation_mode: str | None = f("Who splits a mixed portfolio, if it is one.", None, values="client_specified institution_decides")
     facts: Facts = Field(..., description="The client's figures. A fact we do not have is left out.", examples=[_FACTS])
@@ -125,6 +126,7 @@ class Bid(Answer):
     fee_structure: dict[str, Any] | None = f("Your fees, with `quote`: the instalment, total cost and APR Ficium worked out from them.", {**FEES, "quote": QUOTE})
     ficium_risk_tier: str | None = f("Ficium's risk tier for the request.", "B")
     submitted_at: Time = f("When it was placed.", "2027-01-05T10:02:11Z", ...)
+    updated_at: Time | None = f("When it last changed.", "2027-01-05T10:02:11Z")
     expires_at: Time | None = f("When the offer lapses.", "2027-02-04T10:02:11Z")
     accept_by: Time | None = f("Last moment the client can accept it.", "2027-01-15T14:00:00Z")
     version: int = f("Goes up by one with each improvement.", 1, 1)
@@ -171,6 +173,7 @@ class _DealBase(Answer):
     deal_rate: float = f("Yearly rate agreed, as a fraction.", 0.085, ...)
     deal_term_months: int = f("Term agreed.", 60, ...)
     started_at: Time = f("When the client accepted.", "2027-01-06T09:30:00Z", ...)
+    updated_at: Time | None = f("When anything about it last changed: a stage, a document, the booking.", "2027-01-06T09:30:00Z")
     completed_at: Time | None = f("When the last stage was done.", None)
     closed_at: Time | None = f("When it ended without a booking.", None)
     closed_reason: str | None = f("Why it ended.", None)

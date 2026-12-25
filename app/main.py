@@ -59,6 +59,7 @@ from .api.webhooks import router as webhooks_router
 from .core import api_traffic, approval_outbox, call_log, problems, sealed, webhooks
 from .core.config import settings
 from .core.db import close_pool, init_pool
+from .core.health import CHECKS
 from .core.observability import (
     RequestObservabilityMiddleware,
     configure_logging,
@@ -212,6 +213,23 @@ app.add_middleware(
 @app.get("/health", tags=["health"])
 async def health() -> dict:
     return {"status": "ok", "service": "ficium-portal-api", "version": settings.version}
+
+
+def _works(what: str) -> JSONResponse:
+    ok = CHECKS[what].ok()
+    return JSONResponse({"status": "ok" if ok else "down"}, status_code=200 if ok else 503)
+
+
+@app.get("/health/database", tags=["health"])
+def health_database() -> JSONResponse:
+    """200, or 503 when our database does not answer (core/health.py)."""
+    return _works("database")
+
+
+@app.get("/health/sign-in", tags=["health"])
+def health_sign_in() -> JSONResponse:
+    """200, or 503 when nobody can sign in (core/health.py)."""
+    return _works("sign-in")
 
 
 app.add_route("/metrics", metrics_endpoint, methods=["GET"], include_in_schema=False)

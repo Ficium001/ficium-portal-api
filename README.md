@@ -40,6 +40,7 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET`  | `/health` | Liveness |
+| `GET`  | `/health/database`, `/health/sign-in` | 200, or 503 when it does not work |
 | `GET`  | `/institutions/me` | Institution profile + onboarding state |
 | `GET`  | `/members/me` | Current member profile |
 | `GET`  | `/members/my-group` | My group + module access |
@@ -291,4 +292,4 @@ tests/
 **GitHub Actions workflows:**
 - `ci.yml` — ruff + mypy + pytest on every push
 
-Uptime is watched by Cloudflare: `GET /health` every minute, with an email to staff (ficium-infra, `uptime.tf`).
+Uptime is watched by Cloudflare: `GET /health/database` and `/health/sign-in` every minute, with an email to staff (ficium-infra, `uptime.tf`).

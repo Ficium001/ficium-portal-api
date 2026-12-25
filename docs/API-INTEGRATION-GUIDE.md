@@ -61,6 +61,31 @@ Bodies and answers are JSON. Times are UTC (ISO 8601). **Rates are fractions**: 
 a year. Amounts are in the request's currency. New fields may be added to an answer at any time, so
 ignore the ones you don't know. Anything that would break you goes to `/v2`.
 
+### Read long lists
+
+Requests, bids and deals come newest first, up to 100 at a time (`limit`). While `next_cursor` is not
+null there is more: send it as `cursor`, with the same filters. New rows meanwhile don't move your
+place, so nothing is missed or read twice.
+
+To keep a copy up to date, ask only for what changed:
+
+```http
+GET /v1/pipeline?updated_since=2027-01-05T00:00:00Z
+```
+
+You get what is new or changed since then, oldest change first. Next time, start five minutes before
+your last run began, and overwrite what you have by its id: something may come twice, never too late.
+
+### Send it again
+
+When a connection drops you don't know whether a call worked. Send it again: the same call does
+nothing twice, and you get the first answer.
+
+- **Bids and test requests** need your own reference in `Idempotency-Key` for that.
+- **Stages, credit decisions, bookings and closures** need nothing: the deal itself shows it was done.
+
+The same call with other values is refused with `conflict`.
+
 ### Find a call
 
 Every answer carries an **`X-Request-Id`**, the same as `request_id` in an error. Your administrators
@@ -133,13 +158,14 @@ GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
 
 ```json
 {
-  "total": 47, "limit": 20, "offset": 0,
+  "total": 47, "limit": 20, "next_cursor": "bnwyMDI3...",
   "requests": [{
     "request_id": "3f8a1b2c-...",
     "product_type": "personal_loan",
     "status": "open",
     "bid_window_closes_at": "2027-01-08T14:00:00Z",
     "created_at": "2027-01-05T09:12:44Z",
+    "updated_at": "2027-01-05T09:12:44Z",
     "allocation_mode": null,
     "facts": {"product": "personal_loan", "amount": 250000, "term_months": 60, "currency": "MUR",
               "risk_tier": "B", "ficium_score": 712},
@@ -387,6 +413,8 @@ limits, reports and Autobid's daily caps. You can have 50 open at a time.
 - [ ] Webhook signatures and timestamps are checked, on the raw body
 - [ ] A repeated `webhook-id` changes nothing
 - [ ] Bids carry an `Idempotency-Key`
+- [ ] A call that got no answer is sent again
+- [ ] Lists are read until `next_cursor` is null
 - [ ] `429` and `503` wait for `Retry-After`
 - [ ] Your code acts on `error`, not on `detail`
 - [ ] You have replaced a key and a webhook secret once, in UAT

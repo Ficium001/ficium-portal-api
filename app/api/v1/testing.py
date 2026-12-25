@@ -12,7 +12,7 @@ from ...core.autobid_facts import load_request, request_object
 from ...core.db import service_session as _svc
 from ...deps import api_key_claims
 from . import schemas
-from .spec import TESTING, call
+from .spec import IDEMPOTENCY_KEY, TESTING, call
 
 router = APIRouter(prefix="/v1")
 _ELSEWHERE = {"not_found": "Test requests are switched off in this environment, or this one is not yours."}
@@ -25,6 +25,7 @@ def create_test_request(
     background: BackgroundTasks,
     body: Annotated[test_requests.TestRequestInput, Body()],
     claims: dict[str, Any] = Depends(api_key_claims),
+    idempotency_key: Annotated[str | None, IDEMPOTENCY_KEY] = None,
 ) -> dict[str, Any]:
     """
     A request like a client's, that only your bank sees. Everything else is real: `request.new`,
@@ -32,11 +33,16 @@ def create_test_request(
     """
     test_requests.require_available()
     with _svc() as conn:
-        rid = test_requests.create(conn, claims["institution_id"], body, test_requests.by_key(claims))
+        iid = claims["institution_id"]
+        repeat = test_requests.made_with(conn, iid, idempotency_key, body) if idempotency_key else None
+        rid = repeat or test_requests.create(conn, iid, body, test_requests.by_key(claims))
+        if idempotency_key and not repeat:
+            test_requests.keep_key(conn, iid, idempotency_key, body, rid)
         made = load_request(conn, rid)
         conn.commit()
     assert made is not None
-    background.add_task(autobid_engine.evaluate_request, rid)
+    if not repeat:
+        background.add_task(autobid_engine.evaluate_request, rid)
     return {**request_object(made), "already_bid": False}
 
 

@@ -432,8 +432,8 @@ class _AdvanceSession(FakeSession):
     def execute(self, stmt: Any, params: Any = None) -> _Result:
         q = str(stmt)
         self.sql.append(q)
-        if "FROM marketplace.loan_pipeline" in q and "SELECT id, status" in q:
-            return _Result(first=_Row(id=DEAL, status="active"))
+        if "FROM marketplace.loan_pipeline" in q and "FOR UPDATE" in q:
+            return _Result(scalar="active")
         if "FROM marketplace.pipeline_stage_instance psi" in q:
             return _Result(first=_Row(id="s1", status=self.stage_status, position=1,
                                       stage_key="kyc", borrower_label="KYC",

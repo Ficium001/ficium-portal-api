@@ -27,7 +27,7 @@ BANK_API = {route.path for route in bank_api.routes}
 def _reads() -> list[tuple[str, dict[str, str]]]:
     out = []
     for path, operations in main.app.openapi()["paths"].items():
-        if "get" in operations and not path.startswith("/integration/"):
+        if "get" in operations and not path.startswith(("/integration/", "/health/sign-in")):  # no Keycloak here
             needed = [p["name"] for p in operations["get"].get("parameters", [])
                       if p["in"] == "query" and p.get("required")]
             out.append((path, {n: VALUES[n] for n in needed}))

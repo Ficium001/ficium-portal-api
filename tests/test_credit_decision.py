@@ -59,6 +59,9 @@ class _Result:
     def scalar_one(self) -> Any:
         return self._scalar
 
+    def scalar(self) -> Any:
+        return self._scalar
+
     def first(self) -> Any:
         return self._first
 
@@ -93,7 +96,8 @@ class FakeSession:
         if "institution.licensed_modules" in q:
             return _Result(first=_Row(modules=["pipeline"]))
         if "FROM marketplace.loan_pipeline" in q:
-            return _Result(first=_Row(id=DEAL, status="active", current_stage_id=STAGE))
+            return _Result(scalar="active",
+                           first=_Row(id=DEAL, status="active", current_stage_id=STAGE))
         if "FROM marketplace.pipeline_stage_instance psi" in q and self.stage is not None:
             return _Result(first=self.stage)
         if "modules" in q:
