@@ -54,7 +54,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core import api_traffic, call_report
+from ..core import api_traffic, call_report, cell
 from ..core.aio import run_async
 from ..core.config import settings
 from ..core.db import service_session
@@ -1628,6 +1628,8 @@ def _portal_slug(conn: Session, raw: Any) -> str:
         slug = validate_slug(str(raw or ""))
     except ValueError as e:
         raise ChannelError(422, "invalid_field", f"portal_slug: {e}") from None
+    if not cell.serves(slug):
+        raise ChannelError(409, "other_bank", f"This is the API of {settings.cell_bank} alone.")
     if conn.execute(text("SELECT 1 FROM institution.institution WHERE portal_slug = :s"),
                     {"s": slug}).fetchone():
         raise ChannelError(409, "slug_taken", f"The address '{slug}' is already used by another bank.")

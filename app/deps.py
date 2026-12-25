@@ -27,6 +27,7 @@ from fastapi.concurrency import contextmanager_in_threadpool, run_in_threadpool
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from .core import cell
 from .core.api_keys import ApiKeyError, verify_api_key
 from .core.client_ip import client_ip
 from .core.config import settings
@@ -52,7 +53,7 @@ async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
     The token carries identity only: the bank, role and module permissions are read
     from the bank database at each request (core/member_context.py)."""
     try:
-        claims = await verify_token(token, bank_realm=realm_for_origin(origin))
+        claims = await verify_token(token, bank_realm=cell.realm() or realm_for_origin(origin))
     except TokenError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
     amr = claims.get("amr")

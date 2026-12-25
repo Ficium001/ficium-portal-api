@@ -60,6 +60,9 @@ holding each DSN (from Doppler); a connection string in the file is rejected.
 Put the internal test cell first so it takes every release before a bank
 does. See `cells.example.json`.
 
+A database belongs to its bank from the first time that bank's API starts on it (`CELL_BANK`, `ops.cell`, 132):
+it then refuses to store any other. To hand one over, its owner deletes the `ops.cell` row by hand.
+
 What `--apply` guarantees:
 
 - **Every cell is checked before any is changed.** An unreachable cell, a file
