@@ -34,6 +34,8 @@ CREATE TABLE public.portal_email (
   UNIQUE (member_id, alert, ref)
 );
 CREATE INDEX portal_email_due_idx ON public.portal_email (due_at) WHERE state IN ('waiting', 'sending');
+CREATE INDEX portal_email_institution_idx ON public.portal_email (institution_id);
+COMMENT ON COLUMN public.portal_email.bid_id IS 'The offer it links to. No foreign key: an email already sent outlives it.';
 COMMENT ON TABLE public.portal_email IS 'Emails to bank staff, waiting or sent. No client detail is ever stored here.';
 ALTER TABLE public.portal_email ENABLE ROW LEVEL SECURITY;
 
