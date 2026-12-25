@@ -6,6 +6,7 @@ POST /marketplace/quote               what the client would pay, and anything th
 POST /marketplace/bids                make an offer
 POST /marketplace/bids/{id}/improve   better terms, before the window closes
 GET  /marketplace/bids/{id}           one offer with every version and who did what
+POST /marketplace/bids/{id}/answer    yes or no to a client who accepted it
 
 The rules (licence, limits, market, fees, APR, one improvement, ...) live in the database
 (db/111), so the portal, the API and Autobid cannot differ. This module reads, submits
@@ -25,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from ..core.answers import AnswerBody, record_answer
 from ..core.bidding import refusal
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
@@ -181,10 +183,14 @@ _BID_SQL = """
                     WHERE d.request_id = mb.request_id)
            -- Items shared from posting (db/113): visible while the request runs.
            OR rc.request_id IS NOT NULL AS identity_disclosed,
-           rc.full_name AS client_name
+           coalesce(ba.full_name, rc.full_name) AS client_name,
+           -- The client took another bank's offer and waits for its answer: this one stays open (db/133).
+           (mb.request_status = 'accepted' AND mb.status IN ('submitted', 'under_review')) AS on_hold,
+           ba.answer_due_at, ba.answer, ba.answer_reason, ba.answered_at, ba.money, ba.money_amount, ba.money_at
       FROM marketplace.my_bids mb
       LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = mb.id
       LEFT JOIN marketplace.request_client rc ON rc.request_id = mb.request_id
+      LEFT JOIN marketplace.bid_acceptance ba ON ba.bid_id = mb.id
 """
 _STAGE = {
     "live": "mb.status IN ('submitted', 'under_review')",
@@ -415,6 +421,8 @@ def timeline(bid: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[st
         "lapsed": "The offer reached its end date",
         "client_cancelled": "The client cancelled the request",
         "no_decision": "The client did not choose in time",
+        "bank_declined": "Your bank said no",
+        "client_withdrew": "The client changed their mind",
     }
     if bid["status"] == "accepted":
         out.append(
@@ -425,6 +433,8 @@ def timeline(bid: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[st
                 "note": None,
             }
         )
+        if bid.get("answer") == "confirmed":
+            out.append({"at": bid["answered_at"], "kind": "approved", "text": "Your bank said yes", "note": None})
     elif bid.get("closed_reason") in end:
         out.append(
             {
@@ -480,8 +490,24 @@ def get_bid(
             "improve": bool(bid["can_improve"]) and _can(claims, "inst:marketplace"),
             "withdraw": bid["status"] in ("draft", "submitted", "under_review")
             and _can(claims, "inst:bids"),
+            "answer": bid["status"] == "accepted" and bid["answer"] is None and _can(claims, "inst:bids"),
         },
     }
+
+
+@router.post("/bids/{bid_id}/answer")
+def answer_bid(
+    bid_id: str,
+    body: AnswerBody = Body(...),
+    claims: dict = Depends(current_claims),
+) -> dict[str, Any]:
+    """Will the bank lend to the client who accepted this offer? Said once (db/133)."""
+    iid = _iid(claims)
+    if not _can(claims, "inst:bids"):
+        raise HTTPException(status_code=403, detail="You do not have access to answering clients.")
+    with service_session() as conn:
+        return record_answer(conn, iid, _uuid(bid_id), body, actor=str(claims["sub"]),
+                             email=claims.get("email"), role=claims.get("user_role"))
 
 
 # ── Pricing and sending ──────────────────────────────────────────────────────

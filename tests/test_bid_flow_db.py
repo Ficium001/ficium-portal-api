@@ -169,7 +169,7 @@ def test_price_approve_improve_win(f: Flow) -> None:
     w.accept(live["id"])
     d = f.http.get(f"/marketplace/bids/{live['id']}").json()
     assert [v["version"] for v in d["versions"]] == [1, 2]
-    assert d["timeline"][-1]["kind"] == "won" and d["can"] == {"improve": False, "withdraw": False}
+    assert d["timeline"][-1]["kind"] == "won" and d["can"] == {"improve": False, "withdraw": False, "answer": True}
     assert _ws(f, w.maker)["win_rate_pct"] == 100
 
 

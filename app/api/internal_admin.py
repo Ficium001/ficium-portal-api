@@ -73,6 +73,7 @@ FOUR_EYES_OPS = frozenset({
     "waiver.grant", "waiver.revoke",
     "institution.approve", "institution.suspend", "entitlement.set",
     "institution.set_bid_disclosure", "institution.set_anonymous_bids", "institution.set_products",
+    "institution.set_answer_days",
     "four_eyes.lock", "four_eyes.unlock",
     "commission.set", "commission.end",
     "institution.provision", "institution.invite_admin", "institution.move_to_own_realm",
@@ -315,7 +316,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
         SELECT i.id AS institution_id, i.name, i.legal_name, i.institution_type, i.country,
                i.onboarding_stage, i.approved, i.approved_at, i.suspended_at, i.suspension_reason,
                i.primary_contact_name, i.primary_contact_email, i.created_at,
-               i.portal_slug, i.keycloak_realm, i.bid_disclosure,
+               i.portal_slug, i.keycloak_realm, i.bid_disclosure, i.answer_days,
                (SELECT count(*) FROM institution.member m
                  WHERE m.institution_id = i.id AND m.deactivated_at IS NULL) AS active_members,
                (SELECT count(*) FROM institution.member m
@@ -895,6 +896,32 @@ def _c_institution_set_bid_disclosure(conn: Session, args: dict, ctx: dict) -> d
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
             "before": before, "after": mode})
     return {**_institution_row(conn, iid), "bid_disclosure": mode}
+
+
+def _c_institution_set_answer_days(conn: Session, args: dict, ctx: dict) -> dict:
+    """How many working days a bank has to say yes or no after a client accepts (db/133). From its
+    next acceptance: a date a client has already seen never moves."""
+    iid = _uuid(args.get("institution_id"), "institution_id")
+    days = args.get("answer_days")
+    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 30:
+        raise ChannelError(422, "invalid_field", "answer_days must be a whole number from 1 to 30")
+    reason = _reason(args.get("reason"))
+    row = conn.execute(text(
+        "SELECT answer_days FROM institution.institution WHERE id = CAST(:iid AS uuid) FOR UPDATE"
+    ), {"iid": iid}).fetchone()
+    if row is None:
+        raise ChannelError(404, "not_found", "Institution not found.")
+    before = row.answer_days
+    if before == days:
+        raise ChannelError(409, "unchanged", f"This bank already has {days} working days.")
+    conn.execute(text(
+        "UPDATE institution.institution SET answer_days = :d, updated_at = now() "
+        "WHERE id = CAST(:iid AS uuid) -- answer days"
+    ), {"iid": iid, "d": days})
+    _audit(conn, ctx["checker"], "institution.answer_days_set", "institution", iid, iid,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
+            "before": before, "after": days})
+    return {**_institution_row(conn, iid), "answer_days": days}
 
 
 def _q_marketplace_settings(conn: Session, args: dict, actor: str) -> dict:
@@ -1789,6 +1816,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "institution.suspend": _c_institution_suspend,
     "entitlement.set": _c_entitlement_set,
     "institution.set_bid_disclosure": _c_institution_set_bid_disclosure,
+    "institution.set_answer_days": _c_institution_set_answer_days,
     "institution.set_anonymous_bids": _c_institution_set_anonymous_bids,
     "institution.set_products": _c_institution_set_products,
     "four_eyes.lock": _c_four_eyes_lock,

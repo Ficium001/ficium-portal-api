@@ -30,10 +30,9 @@ def after_acceptance(conn: Session, result: dict[str, Any], request_id: str, bid
     savepoint = conn.begin_nested()
     try:
         _write_notification(
-            conn, str(bank), kind="bid_accepted", title="Your bid was accepted!",
-            body=(f"A borrower accepted your {result.get('product_label', 'loan')} offer. "
-                  "Their identity has been revealed."),
-            link="/bids", metadata={"request_id": request_id, "bid_id": bid_id})
+            conn, str(bank), kind="bid_accepted", title="A client accepted your offer",
+            body="Say whether you will lend. The client sees the date your answer is due.",
+            link=f"/bids/{bid_id}", metadata={"request_id": request_id, "bid_id": bid_id})
         # The stage the deal starts at: what a bank's system needs to work it through /v1.
         stage_id = conn.execute(text(
             "SELECT current_stage_id::text FROM marketplace.loan_pipeline "

@@ -218,6 +218,10 @@ Idempotency-Key: los-2027-000123
 Improve a live bid, for the client's benefit only and before the window closes:
 `POST /v1/bids/{bid_id}/improve` with `{"rate": 0.085}`.
 
+**When a client accepts**, answer by the date the client sees: `POST /v1/bids/{bid_id}/answer` with
+`{"answer": "confirmed"}`, or `{"answer": "declined", "reason": "repayments_too_high"}`. If you run the deal on Ficium,
+your credit decision answers for you. After a no you can no longer read who the client is.
+
 ---
 
 ## Work a deal
@@ -367,6 +371,7 @@ Each has `event_id`, `event_type` and `occurred_at`, then:
 | `request.rejected` | Your bank declined a request | `request_id`, `reason` |
 | `bid.accepted` | A client accepted your bid | `bid_id`, `request_id`, `loan_id`, `stage_id`, `deal_amount`, `deal_rate` (a fraction), `deal_term_months` |
 | `bid.rejected` | Another bank was chosen, the request closed, or your bid lapsed | `bid_id`, `request_id`, `reason` |
+| `bid.answered` | Your bank said yes or no to a client who accepted its bid | `bid_id`, `request_id`, `answer`, `reason` |
 | `identity.revealed` | The client's details can be read, in the portal and with `GET /v1/bids/{bid_id}/client` | `bid_id`, `request_id`, `loan_id` |
 | `pipeline.stage_changed` | A stage was completed or waits for approval, whoever moved it | `loan_id`, `stage_id`, `stage_key`, `new_status`, `pipeline_completed`, `next_stage_id`, `note` |
 | `deal.credit_decided` | A credit decision was recorded | `loan_id`, `outcome`, `conditions`, `reason`, `external_reference`, `decided_at`, `deal_status` |

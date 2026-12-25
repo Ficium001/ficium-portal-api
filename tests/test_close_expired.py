@@ -35,6 +35,8 @@ class _Sess:
         self.sql.append(s)
         if "pg_try_advisory_xact_lock" in s:
             return _Res(scalar=self.lock)
+        if "remind_answers" in s:
+            return _Res(scalar=4)
         if "expire_lapsed_offers" in s:
             return _Res(scalar=3)
         return _Res(rows=self.rows)
@@ -56,7 +58,7 @@ def test_counts_closed_and_expired_from_the_set_returning_function(monkeypatch) 
     sess = _Sess(lock=True, rows=_rows("closed", "expired", "expired"))
     _patch_session(monkeypatch, sess)
     assert marketplace.close_expired_once() == {
-        "closed": 1, "expired": 2, "lapsed": 3, "skipped": 0}
+        "closed": 1, "expired": 2, "lapsed": 3, "reminded": 4, "skipped": 0}
     assert any("FROM marketplace.close_expired_windows()" in s for s in sess.sql)
 
 
@@ -64,7 +66,7 @@ def test_second_runner_backs_off_without_touching_anything(monkeypatch) -> None:
     sess = _Sess(lock=False, rows=_rows("expired"))
     _patch_session(monkeypatch, sess)
     assert marketplace.close_expired_once() == {
-        "closed": 0, "expired": 0, "lapsed": 0, "skipped": 1}
+        "closed": 0, "expired": 0, "lapsed": 0, "reminded": 0, "skipped": 1}
     assert not any("close_expired_windows" in s for s in sess.sql)
 
 

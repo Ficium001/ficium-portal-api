@@ -6,6 +6,7 @@ here: people use the portal's own routes, where their group's permissions apply.
   GET  /v1/requests                             marketplace:read
   GET  /v1/bids                                 bids:read
   POST /v1/bids, /v1/bids/{id}/improve          bids:write
+  POST /v1/bids/{id}/answer                     bids:write
   PUT  /v1/pipeline/{id}/stages/{id}/advance    pipeline:write
   *    /v1/pipeline/{id}/booking...             pipeline:write
   POST /v1/pipeline/{id}/credit-decision        pipeline:write
@@ -31,6 +32,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from ...core import repeats
+from ...core.answers import AnswerBody, record_answer
 from ...core.autobid_facts import REQUEST_SQL, request_object
 from ...core.bidding import refusal
 from ...core.booking import (
@@ -283,6 +285,26 @@ def improve_bid(
     allow it once for each bid.
     """
     return _send(claims, "bid.improve", {**body.payload(), "bid_id": str(bid_id)}, idempotency_key)
+
+
+@router.post("/bids/{bid_id}/answer", response_model=schemas.BidAnswer, **call(
+    "Answer a client who accepted", "bids:write", BIDS, live=True, refused={
+        "conflict": "This client already has an answer.",
+        "invalid_input": "`declined` needs a reason, and `confirmed` takes none."}))
+@limiter.limit("60/minute")
+def answer_bid(
+    request: Request,
+    bid_id: Annotated[uuid.UUID, BID_ID],
+    body: Annotated[AnswerBody, Body()],
+    claims: dict[str, Any] = Depends(api_key_claims),
+) -> dict[str, Any]:
+    """
+    Will you lend? The client sees the date your answer is due, `due_at`. If you run the deal on
+    Ficium, your credit decision answers for you. After `declined` you can no longer read who the
+    client is. The same answer sent twice is harmless.
+    """
+    with _svc() as conn:
+        return record_answer(conn, str(claims["institution_id"]), str(bid_id), body, actor=None, email=None, role="api_key")
 
 
 # ---------------------------------------------------------------------------
