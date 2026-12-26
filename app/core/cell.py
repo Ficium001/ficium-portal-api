@@ -10,6 +10,10 @@ a request then says, it reaches nothing of another bank:
   Ficium     no other bank can be set up here (api/internal_admin.py), and applications from banks
              are not taken: they are not this bank's to hold.
 
+The borrower side delivers to each copy with that copy's own keys, and tells it what happens at
+other banks when it must know (a request is settled, db/137). How: ficium-infra ADR 0012. Tried with
+every process real: tests/test_two_banks.py.
+
 Empty, as until now: the banks share this copy, kept apart by row level security.
 """
 

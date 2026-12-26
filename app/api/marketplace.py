@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from ..core.config import settings
 from ..core.db import service_session
 from ..core.live import require_live
 from ..core.webhooks import queue_event
@@ -35,9 +36,10 @@ def list_requests(
                r.ficium_risk_tier, r.ficium_score, r.named_bidder_consent,
                -- The list carries the name only; the rest is read when a request is opened (/identity).
                rc.full_name AS client_name, rc.request_id IS NOT NULL AS client_details_shared,
-               (SELECT COUNT(*) FROM marketplace.bid b
+               -- A bank's own copy holds its own offers only: no count is better than a wrong one.
+               CASE WHEN :shared THEN (SELECT COUNT(*) FROM marketplace.bid b
                 WHERE b.request_id = r.id
-                  AND b.status NOT IN ('withdrawn','rejected')) AS bid_count,
+                  AND b.status NOT IN ('withdrawn','rejected')) END AS bid_count,
                (
                  SELECT json_agg(json_build_object(
                    'product_type',   cp.code,
@@ -60,7 +62,7 @@ def list_requests(
                            WHERE d.request_id = r.id
                              AND d.institution_id = (SELECT institution_id FROM institution.current_member_ctx_v2()))
     """
-    params: dict = {}
+    params: dict = {"shared": not settings.cell_bank}
     if product_type:
         sql += " AND p.code = :pt"
         params["pt"] = product_type
@@ -98,7 +100,7 @@ def _load_intelligence() -> dict:
     with service_session() as svc:
         built = svc.execute(text("SELECT integration.build_market_intelligence()")).scalar() or {}
         demand = [_row(r) for r in svc.execute(text(_DEMAND_SQL)).fetchall()]
-    return shape(built, demand)
+    return shape(built, demand, alone=bool(settings.cell_bank))
 
 
 @router.get("/intelligence", dependencies=[Depends(require_live)])
