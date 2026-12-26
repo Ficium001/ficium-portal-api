@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -190,6 +191,20 @@ def deal_document_upload_url(
     return run_async(storage_signed_upload_url, f"{_prefix(iid, pipeline_id, doc_id)}{uuid.uuid4()}.{ext}")
 
 
+def _same_file(conn: Any, doc_id: str, seen: str) -> None:
+    """The client may replace a file nobody has verified yet (contract 1.16). A decision counts only for
+    the file on the reviewer's screen. The row stays locked until the decision is written."""
+    now_there = conn.execute(text("""
+        SELECT uploaded_at FROM marketplace.deal_document WHERE id = CAST(:d AS uuid) FOR UPDATE
+    """), {"d": doc_id}).scalar_one()
+    try:
+        same = datetime.fromisoformat(seen) == now_there
+    except ValueError:
+        raise HTTPException(status_code=422, detail="That isn't a valid time.") from None
+    if not same:
+        raise HTTPException(status_code=409, detail="A new file arrived since you opened this. Look at it first.")
+
+
 def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -> dict:
     iid, uid = _ctx(claims)
     with service_session() as conn:
@@ -202,6 +217,8 @@ def _act(pipeline_id: str, doc_id: str, claims: dict, action: str, body: dict) -
             path = str(body.get("storage_path") or "")
             if not _is_own_file(path, iid, pipeline_id, doc_id):
                 raise HTTPException(status_code=422, detail="That file doesn't belong to this document.")
+        if action in ("verify", "reject") and body.get("seen_uploaded_at"):
+            _same_file(conn, doc_id, str(body["seen_uploaded_at"]))
         try:
             result = conn.execute(text("""
                 SELECT marketplace.deal_document_act(

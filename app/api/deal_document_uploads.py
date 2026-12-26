@@ -13,7 +13,10 @@ OFF unless INTEGRATION_DOCUMENTS_ENABLED=true.
 
 Only for a Phase 2 deal (accepted through the integration) whose request belongs to
 the calling anon_borrower_id, and only for an active deal's borrower-provided item
-that is still required or was rejected. A vault copy older than the item's
+that is still required or was rejected. A received one is replaced only when the
+borrower side says `correction` (contract 1.16: Ficium unlocked the document after a
+genuine mistake); a verified one never is. The replaced file stays in the document's
+history. A vault copy older than the item's
 max_age_days is refused here too, not only by the borrower app.
 
 The content endpoint checks the bytes (exact declared size, first bytes match the
@@ -46,6 +49,7 @@ log = structlog.get_logger()
 router = APIRouter(prefix="/integration/v1/deal-documents", tags=["integration"])
 
 SLOT_MINUTES = 15
+REPLACED = "The client replaced the file they sent before."
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # contract: document_upload.request size_bytes maximum
 _EXT = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png"}
 _MAGIC = {"application/pdf": (b"%PDF-",), "image/jpeg": (b"\xff\xd8\xff",), "image/png": (b"\x89PNG\r\n\x1a\n",)}
@@ -107,7 +111,8 @@ def _open_slot(body: dict[str, Any]) -> tuple[JSONResponse | None, dict[str, Any
             return _e(404, "document_not_requested"), None
         if doc.provided_by != "borrower":
             return _e(409, "not_provided_by_borrower"), None
-        if doc.status not in ("required", "rejected"):
+        replacing = doc.status == "received" and body.get("correction") is True
+        if doc.status not in ("required", "rejected") and not replacing:
             return _e(409, f"document_{doc.status}"), None
         doc_date = body.get("document_date")
         if body["source"] == "vault" and doc.max_age_days is not None and doc_date:
@@ -258,6 +263,9 @@ async def complete_upload(upload_id: str, request: Request) -> JSONResponse:
                 SELECT status, expires_at < now() AS expired FROM integration.document_upload
                  WHERE upload_id = CAST(:u AS uuid) FOR UPDATE
             """), {"u": upload_id}).one()
+            before = conn.execute(text("""
+                SELECT status FROM marketplace.deal_document WHERE id = CAST(:d AS uuid) FOR UPDATE
+            """), {"d": str(up.deal_document_id)}).scalar_one_or_none()
             if locked.status != "open":
                 return _e(409, "upload_already_completed"), None
             if locked.expired:
@@ -265,10 +273,10 @@ async def complete_upload(upload_id: str, request: Request) -> JSONResponse:
             try:
                 conn.execute(text("""
                     SELECT marketplace.deal_document_act(
-                        CAST(:d AS uuid), CAST(:i AS uuid), 'receive', NULL, NULL,
+                        CAST(:d AS uuid), CAST(:i AS uuid), 'receive', NULL, :note,
                         :path, :fname, :mime, :size)
                 """), {"d": str(up.deal_document_id), "i": str(up.institution_id), "path": up.storage_path,
-                       "fname": up.file_name[:200], "mime": up.mime_type, "size": up.size_bytes})
+                       "note": REPLACED if before == "received" else None, "fname": up.file_name[:200], "mime": up.mime_type, "size": up.size_bytes})
             except Exception as exc:  # noqa: BLE001 - mapped to the contract's error shape
                 conn.rollback()
                 msg = str(exc)
@@ -295,7 +303,7 @@ async def complete_upload(upload_id: str, request: Request) -> JSONResponse:
                         CAST(:meta AS jsonb))
             """), {"i": str(up.institution_id), "d": str(up.deal_document_id),
                    "meta": json.dumps({"pipeline_id": str(up.pipeline_id), "via": "borrower",
-                                       "source": up.source, "sha256": body["sha256"],
+                                       "source": up.source, "sha256": body["sha256"], "replaced": before == "received",
                                        "document_date": str(up.document_date) if up.document_date else None})})
             item = _item(conn, str(up.pipeline_id), str(up.requirement_id))
             conn.commit()
