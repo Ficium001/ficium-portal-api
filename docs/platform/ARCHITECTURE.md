@@ -197,7 +197,7 @@ Three independent layers, all of which must pass.
 
 | Layer | Mechanism | Stored in |
 |---|---|---|
-| **Entitlement** — is this module licensed to the tenant? | `require_module(...)` dependency on the route | `entitlements.institution_entitlement`, set in the admin site, plus the older `institution.institution.modules`. Ask `institution.licensed_modules()`, never one of the two |
+| **Entitlement** — is this module licensed to the tenant? | `require_module(...)` dependency on the route | `entitlements.institution_entitlement`, set in the admin site, plus the modules in every package (`entitlements.module.in_every_package`: Deals) and the older `institution.institution.modules`. Ask `institution.licensed_modules()`, never one of the three |
 | **Permission** — is this module granted to the user's group? | `module_permissions[]` checked in `PortalShell` and on the API | `institution.group` / `portal_admin.user_groups` |
 | **Row scope** — may this row be read? | RLS via `institution.get_my_institution_id()` | Policy per table |
 

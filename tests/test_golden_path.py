@@ -289,8 +289,8 @@ def _replace_everywhere(mp: pytest.MonkeyPatch, swaps: dict[Any, Any]) -> None:
 
 
 def _new_bank(j: Journey) -> tuple[str, str]:
-    """A bank as it is on its first day: approved, licensed for deals and personal
-    loans, nothing set up by hand. A licensed product brings its standard workflow (db/115)."""
+    """A bank as it is on its first day: approved and licensed for personal loans, nothing set up
+    by hand. The product brings its workflow (db/115) and every package has Deals (db/136)."""
     bank, name = str(uuid.uuid4()), "Golden Path Bank"
     j.sql(
         """INSERT INTO institution.institution
@@ -298,11 +298,6 @@ def _new_bank(j: Journey) -> tuple[str, str]:
               primary_contact_email)
            VALUES (CAST(:i AS uuid), :n, :n, 'bank', 'MU', true, 'approved', 'golden@zz.mu')""",
         {"i": bank, "n": name},
-    )
-    j.sql(
-        """INSERT INTO entitlements.institution_entitlement (institution_id, module_code)
-           VALUES (CAST(:i AS uuid), 'DEALS')""",
-        {"i": bank},
     )
     j.sql(
         """INSERT INTO institution.product_config (institution_id, product_id, enabled)
@@ -566,6 +561,14 @@ def test_golden_path(journey: Journey, credit: str) -> None:
         "booking",
     )
     assert booked, "8: booking returned nothing"
+    # Nothing was switched on for this bank by hand, and Ficium's fee is still on record.
+    fee = j.sql(
+        """SELECT commission_rate, commission_amt, status FROM billing.commission_event
+            WHERE pipeline_id = CAST(:p AS uuid)""",
+        {"p": pipeline_id},
+    )
+    j.say(f"   Ficium's fee: {[tuple(map(str, r)) for r in fee]}")
+    assert [(float(r[0]), float(r[1])) for r in fee] == [(0.005, 2000.0)], "8: no fee recorded"
 
     # 9 ── Borrower kept informed ────────────────────────────────────────────
     j.say("9. Borrower side received the deal's progress")

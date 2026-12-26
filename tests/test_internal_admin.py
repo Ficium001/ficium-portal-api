@@ -367,7 +367,9 @@ class InstConn(FakeConn):
             return _Res([])
         if "FROM entitlements.module WHERE module_code" in q:
             self.sql.append((q, p))
-            return _Res([SimpleNamespace()] if p["c"] == "AUTOBID" else [])
+            known = {"AUTOBID": ("Autobid", False), "DEALS": ("Deals", True)}
+            hit = known.get(p["c"])
+            return _Res([SimpleNamespace(name=hit[0], in_every_package=hit[1])] if hit else [])
         if "INSERT INTO entitlements.institution_entitlement" in q:
             self.sql.append((q, p))
             row = {
@@ -509,6 +511,16 @@ def test_entitlement_set_upserts_and_audits_before_after() -> None:
     assert r.json()["data"]["status"] == "trial"
     meta = json.loads(next(p for q, p in conn.sql if "INSERT INTO audit.event" in q)["meta"])
     assert meta["module_code"] == "AUTOBID" and "after" in meta and meta["before"] is None
+
+
+def test_a_module_in_every_package_cannot_be_changed_for_one_bank() -> None:
+    conn = InstConn()
+    args = {"institution_id": INST, "module_code": "DEALS", "status": "suspended"}
+    with inst_channel(conn) as c:
+        r = call(c, "commands", cmd("entitlement.set", args))
+    assert r.status_code == 422 and r.json()["error"] == "in_every_package"
+    assert "Deals is in every package" in r.text
+    assert not any("INSERT INTO entitlements" in q for q, _ in conn.sql)
 
 
 # ── read-only: groups and audit ───────────────────────────────────────────────

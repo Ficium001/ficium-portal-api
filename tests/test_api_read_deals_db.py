@@ -14,7 +14,7 @@ from app.api.v1 import deals
 from app.main import app
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
-from tests.test_deals_db import _license, d  # noqa: F401
+from tests.test_deals_db import d  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
@@ -45,9 +45,7 @@ def _offer(d: Flow) -> str:
                     fee_structure={"fees": [{"label": "Processing", "type": "percent", "value": 1, "when": "upfront"}]}))
 
 
-def _won(d: Flow, licensed: bool = True) -> str:
-    if licensed:
-        _license(d)
+def _won(d: Flow) -> str:
     bid = _offer(d)
     _accept(d, bid)
     return bid
@@ -86,10 +84,7 @@ def test_the_deal_says_everything_but_who(d: Flow, key: Any) -> None:
     assert _reads(d) == []
 
 
-@pytest.mark.parametrize("licensed", [True, False])
-def test_the_client_is_read_once_they_accept_and_every_read_is_recorded(d: Flow, key: Any, licensed: bool) -> None:
-    if licensed:
-        _license(d)
+def test_the_client_is_read_once_they_accept_and_every_read_is_recorded(d: Flow, key: Any) -> None:
     bid = _offer(d)
     assert key("clients:read").get(f"/v1/bids/{bid}/client").status_code == 404
     _accept(d, bid)
@@ -97,7 +92,7 @@ def test_the_client_is_read_once_they_accept_and_every_read_is_recorded(d: Flow,
     assert r.status_code == 200, r.text
     got = r.json()
     assert {k: got[k] for k in CLIENT} == CLIENT and got["facts"]["gross_monthly_income"] == 85000
-    assert (got["loan_id"] is not None) is licensed         # a bank without Deals has clients too
+    assert got["loan_id"] == d.w.q("SELECT id::text FROM marketplace.loan_pipeline WHERE bid_id = %s", bid)
     [(actor, about, meta)] = _reads(d)
     assert (actor, about) == ("api", bid) and meta["api_key_id"]
     assert "Asha" not in str(meta)

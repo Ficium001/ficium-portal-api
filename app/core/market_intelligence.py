@@ -29,8 +29,12 @@ def _num(v: Any) -> float:
     return float(v) if v is not None else 0.0
 
 
-def shape(built: dict[str, Any], demand: list[dict[str, Any]]) -> dict[str, Any]:
-    """build_market_intelligence() output + demand rows -> the portal's FiciumIntelligence."""
+def shape(
+    built: dict[str, Any], demand: list[dict[str, Any]], alone: bool = False
+) -> dict[str, Any]:
+    """build_market_intelligence() output + demand rows -> the portal's FiciumIntelligence.
+
+    alone: a bank's own copy, whose database holds no other bank's offers."""
     comp_rows = built.get("competitiveness") or []
     eligible = {
         c["product_code"] for c in comp_rows
@@ -95,6 +99,7 @@ def shape(built: dict[str, Any], demand: list[dict[str, Any]]) -> dict[str, Any]
         f"Rates across {shown} product{'s' if shown != 1 else ''} with at least "
         f"{MIN_INSTITUTIONS} competing institutions, last 90 days."
         if shown else
+        "Rates of other banks are not shown in your own portal." if alone else
         "Not enough competing institutions yet to show market rates "
         f"(needs {MIN_INSTITUTIONS} per product)."
     )

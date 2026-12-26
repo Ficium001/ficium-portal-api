@@ -9,7 +9,6 @@ import pytest
 
 from app.api import product_limits
 from tests.test_bid_flow_db import Flow, _terms, _ws
-from tests.test_deals_db import _license
 from tests.test_origination_controls_db import _admins, _ok, d, f, o  # noqa: F401
 
 WHY = "This is the most we can lend on your income."
@@ -47,7 +46,6 @@ def test_the_bank_sees_what_the_client_qualifies_for(f: Flow) -> None:
 
 def test_the_second_person_and_the_client_read_the_reason(d: Flow) -> None:
     f, w = d, d.w
-    _license(d)
     sent = f.as_(w.maker).http.post("/marketplace/bids", json=_terms(f, amount_offered=700_000, counter_reason=f"  {WHY} "))
     assert sent.status_code == 200, sent.text
     fields = {c["field"]: c["after"] for c in _ws(f, w.maker)["awaiting"][0]["changes"]}

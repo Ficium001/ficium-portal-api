@@ -58,3 +58,8 @@ def test_empty_market_has_frontend_shape():
               "competitiveness", "summary"):
         assert k in out
 
+
+
+def test_a_banks_own_copy_says_why_there_are_no_rates():
+    summary = shape({}, [], alone=True)["summary"]
+    assert summary == "Rates of other banks are not shown in your own portal."

@@ -32,6 +32,7 @@ class EntitlementOut(BaseModel):
     billing_model: str
     metered_unit: str | None
     entitled: bool
+    in_every_package: bool = False
     status: str | None = None
     plan_tier: str | None = None
     valid_from: datetime | None = None
@@ -50,16 +51,19 @@ def my_entitlements(conn: Session = Depends(tenant_conn)) -> list[EntitlementOut
     """
     Full module catalog joined with the caller's entitlements.
     Unlicensed modules are returned with entitled=false so the portal can
-    render locked module cards (discovery/upsell surface).
+    render locked module cards (discovery/upsell surface). A module in every
+    package (db/136) is the bank's whatever its own entitlement says.
     """
     rows = conn.execute(
         text(
             """
             SELECT m.module_code, m.name AS module_name, m.billing_model, m.metered_unit,
-                   ie.status, ie.plan_tier, ie.valid_from, ie.valid_to, ie.limits
+                   m.in_every_package,
+                   CASE WHEN m.in_every_package THEN 'active' ELSE ie.status END AS status,
+                   ie.plan_tier, ie.valid_from, ie.valid_to, ie.limits
             FROM entitlements.module m
             LEFT JOIN entitlements.institution_entitlement ie
-                   ON ie.module_code = m.module_code
+                   ON ie.module_code = m.module_code AND NOT m.in_every_package
             WHERE m.status = 'active'
             ORDER BY m.module_code
             """
@@ -76,6 +80,7 @@ def my_entitlements(conn: Session = Depends(tenant_conn)) -> list[EntitlementOut
                 billing_model=r["billing_model"],
                 metered_unit=r["metered_unit"],
                 entitled=bool(entitled),
+                in_every_package=r["in_every_package"],
                 status=r["status"],
                 plan_tier=r["plan_tier"],
                 valid_from=r["valid_from"],

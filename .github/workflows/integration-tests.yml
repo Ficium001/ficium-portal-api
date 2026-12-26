@@ -53,13 +53,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Client app branch
+        # A change to both sides is one branch name in both repositories: they are tested together
+        # before either is merged. Otherwise main.
+        id: client
+        env:
+          BRANCH: ${{ github.head_ref }}
+          GH_TOKEN: ${{ secrets.FICIUM_READ_TOKEN || github.token }}
+        run: |
+          ref=main
+          if [ -n "$BRANCH" ] && gh api "repos/Ficium001/ficium/git/ref/heads/$BRANCH" > /dev/null 2>&1; then ref=$BRANCH; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Client app::$ref"
+
       - name: Client app repository (its database is built from there)
         # Public today, so the job's own token is enough. If the repositories are made private,
         # add FICIUM_READ_TOKEN: a fine-grained token, read-only on Contents of Ficium001/ficium.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Ficium001/ficium
-          ref: main
+          ref: ${{ steps.client.outputs.ref }}
           path: .client-app
           token: ${{ secrets.FICIUM_READ_TOKEN || github.token }}
           persist-credentials: false
@@ -67,6 +80,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
 
       - name: Install deps
         # The annotate plugin surfaces each failing test on the PR / check run.
@@ -94,6 +111,25 @@ jobs:
       - name: Golden path, both sides (the client app database's own SQL + this API)
         if: ${{ !cancelled() }}
         run: python scripts/require_ran.py tests/test_golden_path_two_sides.py -v -s --tb=short
+
+      # Last: it writes to the client app database for good. Not before that side knows banks with their own copy.
+      - name: Two banks with their own copy, set up
+        id: two
+        if: ${{ !cancelled() && hashFiles('.client-app/supabase/migrations/20261230090000_banks_own_copies.sql') != '' }}
+        env:
+          BANK_DB: postgresql://postgres:ci-only@localhost:5432/bank
+        run: |
+          psql "$PORTAL_DB_DSN" -qc "CREATE DATABASE bank"
+          PORTAL_DB_DSN=$BANK_DB python scripts/migrate.py --apply --fresh > /dev/null
+          (cd .client-app && npm ci --ignore-scripts --no-audit --no-fund && npm run build:api)
+          docker cp "$(docker create postgrest/postgrest:v14.1)":/bin/postgrest "$RUNNER_TEMP/postgrest"
+          printf '127.0.0.2 harbour.railway.internal\n127.0.0.3 reef.railway.internal\n' | sudo tee -a /etc/hosts
+          { echo "BID_RULES_DSN=$BANK_DB"; echo "TWO_BANKS_APP_DSN=$APP_DB_DSN"
+            echo "TWO_BANKS_SERVER=$PWD/.client-app/dist-server/index.js"; echo "TWO_BANKS_POSTGREST=$RUNNER_TEMP/postgrest"; } >> "$GITHUB_ENV"
+
+      - name: Two banks with their own copy, one on the shared one, one client (every process real)
+        if: ${{ !cancelled() && steps.two.outcome == 'success' }}
+        run: python scripts/require_ran.py tests/test_two_banks.py -v --tb=short
 
   live-checks:
     runs-on: ubuntu-latest

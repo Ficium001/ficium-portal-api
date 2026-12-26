@@ -42,7 +42,7 @@ def _contract_response(body: dict[str, Any], res: dict[str, Any]) -> dict[str, A
     return {
         "bid_id": body["bid_id"],
         "request_id": body["request_id"],
-        # Contract 1.15.0: null for a bank without the Deals module. It answers all the same, by this date.
+        # The contract lets the deal be null (1.15.0). Every bank has Deals, so there is one (db/136).
         "pipeline_id": str(res["pipeline_id"]) if res.get("pipeline_id") else None,
         "answer_due_at": res.get("answer_due_at"),
         "institution": {
