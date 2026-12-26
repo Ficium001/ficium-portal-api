@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -89,6 +90,8 @@ class Fake:
                 and "SELECT id, status" in q):
             return _R({"id": DOC, "status": self.doc_status, "storage_path": PREFIX + "a.pdf",
                        "file_name": "a.pdf"})
+        if "SELECT uploaded_at" in q:
+            return _R(scalar=datetime(2026, 12, 26, 9, 30, 0, 123456, tzinfo=UTC))
         if "deal_document_act" in q:
             if self.act_error:
                 raise Exception(f"ERROR: {self.act_error}")
@@ -134,6 +137,19 @@ def client(fake: Fake):
             yield TestClient(app, raise_server_exceptions=False)
     finally:
         app.dependency_overrides.clear()
+
+
+def test_a_decision_counts_only_for_the_file_on_screen() -> None:
+    url = f"/pipelines/{DEAL}/documents/{DOC}"
+    cases = (("2026-12-26T09:30:00.123456+00:00", 200), ("2026-12-26T09:30:00.123456Z", 200),
+             ("2026-12-25T09:30:00+00:00", 409), ("yesterday", 422), (None, 200))
+    for seen, want in cases:
+        for action in ("verify", "reject"):
+            fake = Fake()
+            with client(fake) as c:
+                r = c.post(f"{url}/{action}", json={"note": "Blurred", "seen_uploaded_at": seen})
+            assert r.status_code == want, (seen, action, r.text)
+            assert any("deal_document_act" in q for q in fake.sql) is (want == 200)
 
 
 def test_upload_url_rejects_unsupported_type_and_size() -> None:

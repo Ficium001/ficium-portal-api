@@ -85,6 +85,8 @@ class Conn:
             and "INSERT" not in q
         ):
             return _R(st.get("upload"))
+        if "SELECT status FROM marketplace.deal_document" in q:
+            return _R(scalar=st["doc"].status)
         if "FOR UPDATE" in q:
             return _R(NS(status=st["upload"].status, expired=st.get("expired", False)))
         if "build_deal_documents_payload" in q:
@@ -197,6 +199,32 @@ def test_refusals(env, doc, deal_status, code):
     st["deal"] = NS(**{**vars(st["deal"]), "status": deal_status})
     r = post(client, URL, SLOT)
     assert r.status_code in (409,) and r.json()["error"] == code
+
+
+def test_a_received_file_is_replaced_only_as_a_correction(env):
+    client, st = env
+    for status, body, want in (
+        ("received", SLOT, 409),
+        ("received", {**SLOT, "correction": False}, 409),
+        ("received", {**SLOT, "correction": True}, 201),
+        ("verified", {**SLOT, "correction": True}, 409),
+        ("waived", {**SLOT, "correction": True}, 409),
+        ("required", {**SLOT, "correction": True}, 201),
+    ):
+        st["doc"] = NS(**{**vars(st["doc"]), "status": status})
+        assert post(client, URL, body).status_code == want, (status, body)
+
+
+def test_the_bank_sees_that_a_file_was_replaced(env):
+    client, st = env
+    for status, note in (("required", None), ("received", m.REPLACED)):
+        st["doc"] = NS(**{**vars(st["doc"]), "status": status})
+        st["conns"].clear()
+        assert post(client, f"{URL}/{U}/complete", CPL).status_code == 200
+        calls = [(q, p) for c in st["conns"] for q, p in c.sql]
+        assert next(p for q, p in calls if "deal_document_act" in q)["note"] == note
+        meta = json.loads(next(p for q, p in calls if "INTO audit.event" in q)["meta"])
+        assert meta["replaced"] is (note is not None)
 
 
 def test_vault_copy_older_than_max_age_is_refused_here_too(env):
