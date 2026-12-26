@@ -1,14 +1,14 @@
 # ficium-portal-api
 
-Portable data API for the Ficium Portal and the Ficium App marketplace. Verifies the sign-ins of bank users **and the API keys of bank systems**, enforces RLS, handles the full marketplace lifecycle (bids, pipeline, webhooks), and serves as the server-to-server bridge between the App and Portal.
+The banks' side of Ficium. It checks the sign-ins of bank users **and the API keys of bank systems**, enforces RLS, runs the marketplace from offer to booked deal, and exchanges signed messages with the borrower's side.
 
-Built with FastAPI. Deployed on Railway (`ficium-portal-api-production.up.railway.app`).
+FastAPI, Python 3.15, Postgres 17. Runs on Railway behind Cloudflare: `portal-api-uat.ficium.net`.
 
 ---
 
 ## Why this service exists
 
-The Portal's security model lives in the database: RLS policies and `SECURITY DEFINER` functions that resolve the caller through `auth.uid()`. On Supabase, PostgREST injects the verified JWT into `request.jwt.claims` so those work. This service does the **same thing without PostgREST** — it verifies the ficium-auth token itself, sets `request.jwt.claims`, and runs the existing queries unchanged.
+The Portal's security model lives in the database: RLS policies and `SECURITY DEFINER` functions that resolve the caller through `auth.uid()`. On Supabase, PostgREST injects the verified JWT into `request.jwt.claims` so those work. This service does the **same thing without PostgREST** — it verifies the person's Keycloak token itself, sets `request.jwt.claims`, and runs the existing queries unchanged.
 
 That portability is the point: the same API runs against Supabase (SaaS), a client's managed Postgres, or on-prem Postgres, with no change to the database security layer. See `docs/ADR-001-portable-portal-data-layer.md`.
 
@@ -22,14 +22,16 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 
 | Auth type | Token format | Who uses it | Resolved by |
 |-----------|-------------|-------------|-------------|
-| RS256 JWT | `eyJ...` | Portal browser users | ficium-auth JWKS (5 min cache) |
+| RS256 JWT | `eyJ...` | Portal browser users | The bank's Keycloak realm (its published keys) |
 | Institution API key | `fic_live_<64 hex chars>` | Bank LOS, middleware, scripts | `institution.api_key` (SHA-256 lookup) |
 
-**Portal users** (JWT): see `app/core/security.py` — JWKS fetched from ficium-auth, `kid` matched, RS256 + `iss`/`aud`/`exp` verified. Claims injected into DB session via `tenant_session()`.
+**Portal users** (JWT): see `app/core/security.py`: signature, issuer, audience and expiry, and proof of a second factor. Claims injected into DB session via `tenant_session()`.
 
 **API keys** (bank systems, `/v1` only): see `app/core/api_keys.py`. Looked up by SHA-256 hash; approved, not expired, not revoked, bank not suspended. One scope per route (`app/core/scopes.py`). Every refusal is logged with its reason.
 
-**Service-to-service** (`/public/*`): `X-Service-Secret` header (constant-time `hmac.compare_digest`). Used by the Ficium App Vercel backend only.
+**The borrower's side** (`/integration/v1/*`): every message signed, one key for each direction and use. The messages are defined in `ficium-integration`. No database, login or shared secret links the two sides (`tests/test_no_direct_link.py`).
+
+**The admin site** (`/internal/admin/v1/*`): signed calls that also carry a staff member's passkey sign-in.
 
 ---
 
@@ -37,32 +39,23 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 
 ### Institution — Portal users (Bearer: RS256 JWT)
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| `GET`  | `/health` | Liveness |
-| `GET`  | `/health/database`, `/health/sign-in` | 200, or 503 when it does not work |
-| `GET`  | `/institutions/me` | Institution profile + onboarding state |
-| `GET`  | `/members/me` | Current member profile |
-| `GET`  | `/members/my-group` | My group + module access |
-| `GET`  | `/members` | All institution members |
-| `GET`  | `/approvals/pending` | Pending maker-checker actions |
-| `POST` | `/approvals/submit` | Submit action for approval |
-| `POST` | `/approvals/{id}/approve` | Approve (checker) |
-| `POST` | `/approvals/{id}/reject` | Reject (checker) |
-| `GET`  | `/marketplace/requests` | Open requests (institution view) |
-| `GET`  | `/marketplace/my-bids` | Institution's own bids |
-| `POST` | `/marketplace/bids` | Submit bid (via maker-checker) |
-| `GET`  | `/marketplace/bids/{bid_id}` | Single bid detail |
-| `GET`  | `/catalog/products` | Product catalogue |
-| `GET`  | `/groups` | Institution groups |
-| `GET`  | `/pipeline-templates` | Pipeline template management |
-| `GET`  | `/pipeline/{loan_id}` | Active loan pipeline |
-| `GET`  | `/notifications` | Institution notifications |
-| `GET`  | `/audit` | Audit events |
+231 routes in all; on your machine `/docs` lists every one. Where to look:
+
+| Path | What |
+|------|------|
+| `/health`, `/health/database`, `/health/sign-in` | Alive; and 200, or 503 when the database or the sign-in does not work |
+| `/session`, `/institutions/me`, `/members`, `/groups` | Who is signed in, their bank, colleagues and permissions |
+| `/marketplace/requests`, `/marketplace/bids`, `/marketplace/my-bids` | Open requests, and the bank's own offers |
+| `/v1/autobid` | Rules that make offers by themselves (people only, whatever the prefix says) |
+| `/approvals`, `/approval-engine` | What waits for a second person, and the rules for it |
+| `/pipelines`, `/pipelines/templates`, `/tasks` | Deals after a client accepts: stages, documents, booking, tasks |
+| `/esign`, `/documents`, `/institution/doc-templates` | Signing, the bank's documents, letter templates |
+| `/institution/*`, `/products`, `/benefits`, `/controls` | Setup |
+| `/notifications`, `/audit` | What happened |
 
 ### API keys and webhooks — administrators of a bank
 
-`/api-keys` and `/webhooks` (Setup > Developers in the portal). A second administrator approves each new key, each new endpoint and each change to one, in the Inbox. Every call is logged (`core/call_log.py`), added up by the database (`institution.api_usage`), and the administrators are told when calls start failing (`core/failure_alert.py`). Routes: `docs/platform/API_REFERENCE.md`.
+`/api-keys` and `/webhooks` (Setup > Developers in the portal). A second administrator approves each new key, each new endpoint and each change to one, in the Inbox. Every call is logged (`core/call_log.py`), added up by the database (`institution.api_usage`), and the administrators are told when calls start failing (`core/failure_alert.py`). Routes: `/docs`, in development.
 
 ### `/v1` — bank systems, with an API key
 
@@ -80,15 +73,16 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 
 Reference for banks: `/v1/docs` and `/v1/openapi.json` on any environment (open). It is made from the code: a route declares its permission and refusals (`v1/spec.py`) and its answer (`v1/schemas.py`), and `tests/test_reference.py` fails when a field has no description or example. The full reference of every route, `/docs`, is served in development only.
 
-### Public / Service-to-service (X-Service-Secret header)
+### Other callers
 
-| Method | Path | Caller | Purpose |
-|--------|------|--------|---------|
-| `GET`  | `/public/requests/{id}/bids` | Ficium App | Consumer bid list (double-blind) |
-| `POST` | `/public/requests/bids/bulk` | Ficium App | Consumer bid list (bulk) |
-| `POST` | `/public/requests/{id}/accept-bid` | Vercel `accept-bid.ts` | Phase 2 PII reveal + atomic acceptance |
-| `POST` | `/marketplace/sync-requests` | pg_net (App DB) | Ingest new consumer requests |
-| `GET`  | `/public/requests/{id}/pipeline` | Ficium App | Borrower-visible pipeline stages |
+| Path | Caller | Purpose |
+|------|--------|---------|
+| `POST /integration/v1/events` | The borrower's side | Requests, their changes, messages, answers |
+| `POST /integration/v1/acceptances` | The borrower's side | A client accepts an offer. Answered at once |
+| `/integration/v1/deal-documents/uploads` | The borrower's side | A document the bank asked for |
+| `/internal/admin/v1/*` | The admin site | Banks, licences, settings |
+| `POST /access-requests` | The public site, through its API | An institution asks to join |
+| `/esign/public/{token}` | A signer, from an email link | The signing page |
 
 ---
 
@@ -120,11 +114,8 @@ To send a new event: add it to the catalogue, call `queue_event(conn, institutio
 ## Marketplace lifecycle
 
 ```
-POST /marketplace/sync-requests
-  ← called by pg_net (App DB trigger) or pg_cron (5min sweep)
-  → pull open requests from App DB
-  → enrich with consumer financial snapshot
-  → marketplace.ingest_app_request() on Portal DB
+POST /integration/v1/events   (the borrower's side, signed)
+  → request.published: stored here without the client's name, banks told, autobid scheduled
 
 POST /v1/bids  (API key path — institution LOS)
   → validate request open + bid window active
@@ -141,16 +132,13 @@ POST /approvals/{id}/approve  (checker)
   → _execute_action('bid.submit') → INSERT marketplace.bid
   → trg_bid_notify fires (pg_net → bid-notify handler)
 
-POST /public/requests/{id}/accept-bid  (s2s from Vercel)
-  → ownership check (anon UUID)
-  → fetch Phase 2 PII from App DB
+POST /integration/v1/acceptances   (the borrower's side, signed with its own key; answered at once)
   → marketplace.accept_bid() atomic:
       bid → accepted, others → rejected
       request → accepted + winning_bid_id
-      bid_acceptance (PII stored on Portal DB)
+      bid_acceptance (who the client is, for the winner only)
       pipeline auto-created from institution template
   → queue webhook: bid.accepted, identity.revealed (winning institution)
-  → returns institution contact + bid financials
 
 PUT /v1/pipeline/{loan_id}/stages/{stage_id}/advance  (API key — LOS)
   → verify pipeline + stage ownership
@@ -172,7 +160,7 @@ Maintenance loop (in-process, app/maintenance.py; needs MAINTENANCE_CLOSE_EXPIRE
 pip install -r requirements.txt
 pip install -r requirements-dev.txt
 
-cp .env.example .env   # fill in DATABASE_URL, AUTH_*, INTEGRATION_*, etc.
+cp .env.example .env   # fill in DATABASE_URL, KEYCLOAK_ISSUER, INTEGRATION_*, etc.
 
 uvicorn app.main:app --reload --port 8000
 ```
@@ -195,11 +183,10 @@ CI runs ruff + mypy + pytest on every push.
 | Variable | Required | Notes |
 |---|---|---|
 | `DATABASE_URL` | Yes | Institution Supabase transaction pooler (`postgres.<ref>:6543`) |
-| `AUTH_JWKS_URL` | Yes | `https://ficium-auth-production.up.railway.app/.well-known/jwks.json` |
-| `AUTH_ISSUER` | Yes | `ficium-auth` |
-| `AUTH_AUDIENCE` | Yes | `authenticated` |
-| `ALLOWED_ORIGINS` | Yes | Comma-separated CORS origins |
-| `ALLOWED_ORIGIN_REGEX` | No | Regex for preview deployments |
+| `KEYCLOAK_ISSUER` | Yes | The bank realm, e.g. `https://identity-uat.ficium.net/realms/ficium`. Empty: every bank request is refused |
+| `KEYCLOAK_STAFF_ISSUER` | For the admin site | The staff realm. Empty: the admin channel is off |
+| `INTEGRATION_*` | Yes | The signed messages with the borrower's side (`.env.example`) |
+| `ALLOWED_ORIGINS` | On your machine | Sites that may call from a browser besides the portal's own addresses, which are in the code. Leave `ALLOWED_ORIGIN_REGEX` unset |
 | `DEPLOYMENT_MODEL` | No | `saas` / `client_cloud` / `on_prem` (default: `saas`) |
 | `DB_POOL_MAX` | No | Connections for the whole process (default 10). Half are held by requests, half are for short work inside them |
 | `TRUST_CF_CONNECTING_IP` | In production | `true` only where Cloudflare is the one way in. Without it signing evidence and per-address limits see the tunnel, not the caller |
@@ -239,12 +226,11 @@ app/
     pipeline.py         Loan pipeline (portal view)
     pipeline_templates.py  Pipeline template settings
     notifications.py    In-portal notifications
-    admin.py            Ficium admin endpoints
-    auth_provision.py   User provisioning
-    public.py           Server-to-server (X-Service-Secret)
+    integration.py      Signed messages from the borrower's side (acceptance.py: a client accepts an offer)
+    internal_admin.py   Signed calls from the admin site
   core/
     config.py           Pydantic settings (env vars)
-    db.py               tenant_session / service_session / app_service_session
+    db.py               tenant_session (RLS as the person) / service_session
     security.py         RS256 JWT verification (JWKS cache)
     api_keys.py         Verifying and making API keys (scopes.py: what they can do)
     webhooks.py         The webhook queue and its sender (webhook_events.py: the events)
@@ -253,19 +239,12 @@ app/
   deps.py               Who is calling: current_claims (people), api_key_claims (systems)
   main.py               App + router wiring
 db/
-  000_auth_shim.sql     auth.uid()/jwt()/role() (non-Supabase only)
-  001_workflow.sql      Workflow helpers
-  003_expiry_notify.sql close_expired_windows() + pg_net
-  004_accept_bid_reveal.sql  accept_bid() with bid financials
+  NNN_*.sql             Every change to the Portal DB, in order. Never edited once applied (db/README.md)
 docs/
   ADR-001-portable-portal-data-layer.md
   ADR-002-identity-migration.md
   API-INTEGRATION-GUIDE.md   ← Bank / LOS integration guide
-tests/
-  test_health.py
-  test_api.py           108 HTTP-layer tests
-  test_integration.py   DB-level integration tests
-  INTEGRATION_SETUP.md
+tests/                  *_db.py need a Postgres. INTEGRATION_SETUP.md: the ones on two databases
 ```
 
 ---
@@ -274,11 +253,12 @@ tests/
 
 | Doc | Scope |
 |---|---|
-| `ARCHITECTURE.md` | This service's architecture — thin shell over the Portal DB's RLS |
-| `DESIGN.md` | Why this service exists (ADR-001), endpoint design philosophy |
-| `SECURITY.md` | Auth paths, tenant isolation mechanics, incident notes |
-| `DATABASE.md` | This service owns no schema — points at `ficium-portal/supabase/migrations/` |
-| `docs/platform/` | **Cross-repo platform docs** — full data dictionary (both DBs), full API reference, functional spec, security model. Kept identical across all three repos. |
+| `ARCHITECTURE.md` | How this service works: a thin shell over the database's own rules |
+| `SECURITY.md` | Who may do what, how banks are kept apart, incident notes |
+| `DATABASE.md`, `db/README.md` | The Portal DB: building it, changing it |
+| `docs/API-INTEGRATION-GUIDE.md`, `docs/AUTOBID_DECISION_API.md` | For banks |
+| `docs/ADR-*.md` | Early decisions. The later ones are in `ficium-infra`, `docs/adr` |
+| `ficium-docs` | The Knowledge Centre: every table and column, and process flowcharts |
 
 ---
 

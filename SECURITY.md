@@ -14,7 +14,7 @@ Two doors, one per kind of caller (`deps.py`). A person's sign-in does not open 
 | **Portal JWT** | `Authorization: Bearer <RS256 JWT>` | `core/security.verify_token()` — JWKS lookup, `algorithms=["RS256"]` pinned, `aud` + `iss` + `kid` validated | Human operators in the browser |
 | **API key** | `Authorization: Bearer fic_live_<hex>` | `core/api_keys.verify_api_key()` — SHA-256 hash lookup; approved, not expired, not revoked, bank not suspended | Machine-to-machine (institution LOS, scripts) |
 
-- JWTs are **only ever verified**, never issued, here — `ficium-auth` is the sole issuer.
+- JWTs are **only ever verified**, never issued, here — Keycloak is the sole issuer.
 - Algorithm is pinned to RS256; there is no HS256 acceptance path, so algorithm-confusion attacks do not apply.
 - API keys: the raw key is never stored, only its SHA-256 hash and its first 17 characters. An administrator asks, a second administrator approves, and one can revoke; it stops at the next call. A key ends after a year at most and is never deleted. Bank sessions cannot write the table: only the functions of db/116 can.
 
@@ -120,8 +120,7 @@ required vars. Service-role keys and signing material live in Railway/Supabase
 config, never committed.
 
 Webhook and decision-engine signing secrets are in the database because Ficium signs
-with them. They are encrypted with `SECRETS_KEY`, which is not (`core/sealed.py`,
-`docs/platform/SECURITY_MODEL.md` §8).
+with them. They are encrypted with `SECRETS_KEY`, which is not (`core/sealed.py`).
 The log never holds a secret: `core/observability.py` cuts them out, SQL is logged
 without its values, and database errors without their row.
 

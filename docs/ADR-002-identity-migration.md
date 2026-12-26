@@ -3,7 +3,8 @@
 **Status:** Accepted — completed. The backfill script and its log table
 (`public._identity_migration_log`) were removed in db/095 (2026-12-04); see git
 history for `scripts/identity_backfill.py`.  
-**Date:** 2026-06-21
+**Date:** 2026-06-21  
+**Since then:** ficium-auth was replaced by Keycloak on 11 December 2026 (ficium-infra ADR 0008).
 
 ## Context
 
