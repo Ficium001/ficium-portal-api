@@ -127,7 +127,8 @@ def test_only_the_order_of_grants_is_ignored() -> None:
     revoke = "REVOKE ALL ON TABLE public.a FROM PUBLIC;\n"
     live = sb.normalise(head + revoke + x + y)
     assert live == sb.normalise(head + revoke + y + x)
-    for other in (x, y, x + y + y.replace("portal_service", "anon"), x + y.replace("SELECT", "ALL")):
+    extra, changed = y.replace("portal_service", "anon"), y.replace("SELECT", "ALL")
+    for other in (x, y, x + y + extra, x + changed):
         assert live != sb.normalise(head + revoke + other)
     assert live != sb.normalise(head + x + y)  # a missing REVOKE still counts
-    assert live != sb.normalise(head + x + y + revoke)  # and so does one that comes after the grants
+    assert live != sb.normalise(head + x + y + revoke)  # and so does a late one

@@ -164,8 +164,8 @@ def normalise(dump: str) -> str:
         if line == "CREATE SCHEMA public;":
             line = "CREATE SCHEMA IF NOT EXISTS public;"
         kept.append(line)
-    # An object's grants are listed in the order they were given, which says nothing about who may do
-    # what. Neighbouring GRANT lines are sorted, so only a missing, extra or changed right is a difference.
+    # An object's grants are listed in the order they were given, which says nothing about who may
+    # do what. Neighbouring GRANT lines are sorted: only a missing, extra or changed right differs.
     kept = [ln for grants, run in groupby(kept, key=lambda ln: ln.startswith("GRANT "))
             for ln in (sorted(run) if grants else run)]
     out: list[str] = []
