@@ -87,6 +87,10 @@ def _handle_request_status_changed(session: Session, envelope: dict[str, Any]) -
         {"e": json.dumps(envelope)},
     )
     _live(session, envelope)
+    d = envelope["data"]
+    if d.get("status") == "accepted" and d.get("reason") == "settled":
+        # Another bank's yes, from a database we cannot see (db/137).
+        session.execute(text("SELECT marketplace.another_offer_won(CAST(:r AS uuid))"), {"r": d["request_id"]})
     return False
 
 
