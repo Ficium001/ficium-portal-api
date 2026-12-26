@@ -36,7 +36,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import deal_tasks
+from . import bank_emails, deal_tasks
 from .config import settings
 from .db import service_session
 from .identity_sync import reconcile_once
@@ -231,6 +231,7 @@ async def run_forever(stop: asyncio.Event) -> None:
     while not stop.is_set():
         await tick()
         await tell_late_tasks()
+        await bank_emails.run_once()
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.approval_outbox_interval_s)
         except TimeoutError:

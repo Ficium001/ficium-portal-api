@@ -118,3 +118,17 @@ def test_write_refuses_a_dump_with_secrets(tmp_path: Path) -> None:
     else:
         raise AssertionError("write accepted a dump containing a token")
     assert not (tmp_path / "b").exists()
+
+
+def test_only_the_order_of_grants_is_ignored() -> None:
+    head = "--\n-- Name: TABLE a; Type: ACL; Schema: public; Owner: -\n--\n\n"
+    x = "GRANT SELECT ON TABLE public.a TO service_role;\n"
+    y = "GRANT SELECT ON TABLE public.a TO portal_service;\n"
+    revoke = "REVOKE ALL ON TABLE public.a FROM PUBLIC;\n"
+    live = sb.normalise(head + revoke + x + y)
+    assert live == sb.normalise(head + revoke + y + x)
+    extra, changed = y.replace("portal_service", "anon"), y.replace("SELECT", "ALL")
+    for other in (x, y, x + y + extra, x + changed):
+        assert live != sb.normalise(head + revoke + other)
+    assert live != sb.normalise(head + x + y)  # a missing REVOKE still counts
+    assert live != sb.normalise(head + x + y + revoke)  # and so does a late one

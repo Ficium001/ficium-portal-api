@@ -21,7 +21,10 @@
 # =============================================================================
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 
 from ..core.db import service_session
@@ -149,3 +152,41 @@ def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
         """), {"iid": institution_id, "me": claims.get("member_id")}).fetchall()
         conn.commit()
         return {"ok": True, "marked": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# GET, PUT /notifications/emails: my own choice about emails on new requests (db/135)
+# ---------------------------------------------------------------------------
+class EmailChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    new_requests: Literal["at_once", "daily", "off"]
+
+
+def _me(claims: dict) -> str:
+    member = claims.get("member_id")
+    if not member:
+        raise HTTPException(status_code=403, detail="Not associated with an institution.")
+    return str(member)
+
+
+@router.get("/emails")
+def my_emails(claims: dict = Depends(current_claims)) -> dict:
+    with service_session() as conn:
+        row = conn.execute(text("""
+            SELECT m.email, coalesce(m.new_request_emails,
+                     CASE WHEN m.is_primary_admin THEN 'daily' ELSE 'off' END) AS new_requests
+              FROM institution.member m WHERE m.id = CAST(:me AS uuid)
+        """), {"me": _me(claims)}).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="We couldn't find your account.")
+    return dict(row)
+
+
+@router.put("/emails")
+def choose_emails(body: EmailChoice, claims: dict = Depends(current_claims)) -> dict:
+    with service_session() as conn:
+        conn.execute(text("UPDATE institution.member SET new_request_emails = :c "
+                          "WHERE id = CAST(:me AS uuid)"),
+                     {"c": body.new_requests, "me": _me(claims)})
+        conn.commit()
+    return my_emails(claims)
