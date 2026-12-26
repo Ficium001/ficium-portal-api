@@ -39,6 +39,7 @@ import re
 import secrets
 import subprocess
 import sys
+from itertools import groupby
 from pathlib import Path
 
 import psycopg2
@@ -163,6 +164,10 @@ def normalise(dump: str) -> str:
         if line == "CREATE SCHEMA public;":
             line = "CREATE SCHEMA IF NOT EXISTS public;"
         kept.append(line)
+    # An object's grants are listed in the order they were given, which says nothing about who may do
+    # what. Neighbouring GRANT lines are sorted, so only a missing, extra or changed right is a difference.
+    kept = [ln for grants, run in groupby(kept, key=lambda ln: ln.startswith("GRANT "))
+            for ln in (sorted(run) if grants else run)]
     out: list[str] = []
     for sec in _sections(kept):
         is_object = len(sec) >= 3 and sec[1].startswith("-- Name: ")
