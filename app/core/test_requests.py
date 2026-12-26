@@ -26,11 +26,11 @@ Answer = Literal["accept", "reject", "cancel"]
 # What each profile is made of. Debt is a share of income: today, and the most this request adds.
 _PROFILES: dict[str, dict[str, Any]] = {
     "strong": {"risk_tier": "A", "affordability_score": 88, "age": 41, "years_employed": 12, "today": 5, "after": 25,
-               "employment_type": "permanent", "income_verified": True},
+               "employment_type": "permanent", "income_basis": "payslip_provided"},
     "average": {"risk_tier": "B", "affordability_score": 71, "age": 34, "years_employed": 5, "today": 15, "after": 38,
-                "employment_type": "permanent", "income_verified": True},
+                "employment_type": "permanent", "income_basis": "payslip_provided"},
     "weak": {"risk_tier": "D", "affordability_score": 39, "age": 23, "years_employed": 1, "today": 30, "after": 62,
-             "employment_type": "contract", "income_verified": False},
+             "employment_type": "contract", "income_basis": "told"},
 }
 # (amount, months) when the caller names none.
 _USUAL = {"mortgage": (3_000_000, 240), "leasing": (900_000, 84), "business_loan": (1_500_000, 60),
@@ -63,7 +63,8 @@ def facts_for(profile: str, amount: float, term_months: int, borrows: bool) -> d
     p = _PROFILES[profile]
     out: dict[str, Any] = {
         "ficium_attested": True, "kyc_verified": True, "employment_status": "employed",
-        **{k: p[k] for k in ("risk_tier", "age", "years_employed", "employment_type", "income_verified")}}
+        **{k: p[k] for k in ("risk_tier", "age", "years_employed", "employment_type", "income_basis")},
+        "income_verified": False}
     if not borrows:
         return {**out, "gross_monthly_income": 85000, "risk_appetite": "moderate", "investment_horizon": "3_5_years"}
     r = _YEARLY_RATE / 12

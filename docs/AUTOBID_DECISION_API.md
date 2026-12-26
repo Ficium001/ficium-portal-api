@@ -47,8 +47,8 @@ Ficium-Signature: t=1764150000,v1=5d2a…
     "test": false,
     "facts": {
       "product": "personal_loan", "amount": 500000, "term_months": 60, "currency": "MUR",
-      "risk_tier": "B", "ficium_score": 71, "kyc_verified": true, "income_verified": true,
-      "employment_status": "employed", "gross_monthly_income": 85000, "dsr_post_pct": 32, "age": 38
+      "risk_tier": "B", "ficium_score": 71, "kyc_verified": true, "income_verified": false,
+      "income_basis": "told", "employment_status": "employed", "gross_monthly_income": 85000, "dsr_post_pct": 32, "age": 38
     }
   },
   "rule": null
@@ -58,7 +58,7 @@ Ficium-Signature: t=1764150000,v1=5d2a…
 `facts` holds only what the borrower released and what is present; a missing key
 means Ficium does not know it. Possible keys: `product`, `amount`, `term_months`,
 `currency`, `risk_tier` (A best … D), `ficium_score`, `kyc_verified`,
-`income_verified`, `employment_status`, `employment_type`, `years_employed`,
+`income_verified` (somebody checked it), `income_basis` (`told`, `payslip_provided` or `checked`), `employment_status`, `employment_type`, `years_employed`,
 `gross_monthly_income`, `dsr_current_pct`, `dsr_post_pct`, `has_existing_loans`,
 `existing_monthly_repayment`, `net_worth_band`, `affordability_score`, `age`,
 `collateral_type`, `ltv_pct`, `risk_appetite`, `investment_horizon`,

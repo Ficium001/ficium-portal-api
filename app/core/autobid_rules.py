@@ -76,6 +76,7 @@ FIELDS: dict[str, str] = {
     # verification
     "kyc_verified": "bool",
     "income_verified": "bool",
+    "income_basis": "str",
     # employment and income
     "employment_status": "str",
     "employment_type": "str",
