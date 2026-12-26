@@ -105,13 +105,6 @@ CI: ruff + mypy + pytest run on every push to any branch via `.github/workflows/
 
 ## Railway deployment
 
-1. Connect GitHub repo `Ficium001/ficium-portal-api` to Railway
-2. Railway auto-detects `Dockerfile` and builds
-3. Set all environment variables in Railway project settings
-4. Set target port to **8000** under Settings → Networking
-5. Generate a public domain
-6. Confirm: `GET /health` → `200`, `GET /members/my-group` without token → `401`
-
-**Auto-deploy:** Railway deploys on every push to `main`.
+See README, Deployment. Confirm: `GET /health` → `200`, `GET /members/my-group` without token → `401`.
 
 **No App DB secrets.** Nothing on the borrower side calls this service directly any more: the App DB reaches it only through the integration contract (its own outbox and dispatcher, see `ficium-integration`), so no Vault secret on the App project points here.

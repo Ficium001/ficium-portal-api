@@ -1,0 +1,19 @@
+{
+  "component": "ficium-portal-api",
+  "checks": ["Secret scan", "quality", "Semgrep SAST", "integration"],
+  "build": [],
+  "server": "Dockerfile",
+  "services": ["ficium-portal-api"],
+  "files": ["db", "scripts/migrate.py", "requirements.txt"],
+  "databases": [
+    {
+      "name": "Portal DB",
+      "key": "PORTAL_DB_OPERATOR_URL",
+      "env": "PORTAL_DB_DSN",
+      "run": [
+        "python3 -m venv .venv && .venv/bin/pip install -q \"$(grep ^psycopg2-binary== requirements.txt)\"",
+        ".venv/bin/python scripts/migrate.py --apply"
+      ]
+    }
+  ]
+}

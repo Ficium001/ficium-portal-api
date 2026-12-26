@@ -1,0 +1,25 @@
+name: Deliver
+
+# Every commit on main, once its checks pass: built once, signed, and put on UAT (database, API)
+# by ficium-infra's pipeline, docs/PIPELINE.md there. What it builds and deploys: deploy/pipeline.json.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: deliver # one commit at a time, in order; of those waiting, only the newest
+  cancel-in-progress: false
+
+jobs:
+  deploy-uat: # the name the admin site's Services page looks for
+    uses: Ficium001/ficium-infra/.github/workflows/build.yml@main
+    permissions:
+      contents: read
+      checks: read
+      packages: write
+      id-token: write
+    secrets:
+      PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}

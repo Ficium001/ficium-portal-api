@@ -21,8 +21,9 @@ every recently-added `db/*.sql` file against what's actually live. All three
 are now applied, along with the `GRANT` statements each one omitted (RLS
 policies alone don't grant access — see the doc-templates incident below).
 
-**Before adding a new file here, apply it immediately and add a row to the
-table below in the same change.** Don't let code and schema drift again.
+**A new file is applied by merging it.** The delivery pipeline runs it on UAT just
+before the code that needs it. Do not apply it by hand first: the runner stops when a
+database holds a migration that `main` does not have.
 
 ## How migrations run now (Oct 19 2026)
 
