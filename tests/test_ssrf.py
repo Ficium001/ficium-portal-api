@@ -49,13 +49,16 @@ class TestSchemeEnforcement:
 
 
 class TestAllowedTargets:
+    @pytest.fixture(autouse=True)
+    def _a_public_address(self, monkeypatch):
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_: [(0, 0, 0, "", ("1.1.1.1", 0))])
+
     @pytest.mark.parametrize("url", [
         "https://example.com/webhooks/ficium",
         "https://example.org/callbacks",
         "https://example.net:8443/ingest",
     ])
     def test_public_https_allowed(self, url):
-        # example.com/org/net are IANA-reserved and always resolve to public IPs.
         validate_webhook_url(url)
 
     def test_public_http_allowed_when_https_not_required(self):

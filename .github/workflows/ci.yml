@@ -5,6 +5,13 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   secrets:
     name: Secret scan
@@ -19,10 +26,12 @@ jobs:
       - name: TruffleHog secret scan
         uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
         with:
+          version: 3.101.0 # the scanner itself: without this the action runs whatever is newest
           extra_args: --only-verified
 
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: secrets
     # Scratch Postgres for tests/test_migrate.py (the migration runner is tested
     # against real databases, never mocks). 17 = the production major version;
