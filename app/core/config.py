@@ -153,15 +153,6 @@ class Settings(BaseSettings):
     #    An institution APPLIES (/access-requests); after the contract two Ficium admins
     #    provision it (institution.provision, four-eyes). There is no self-registration:
     #    /auth/register and /auth/provision-member were removed on 2026-11-14.
-    # Where the PUBLIC application form and its confirmation page live: the borrower site, not
-    # the portal (the portal is restrictive: sign-in for provisioned users only). Environment,
-    # never code: this service never hard-codes the borrower app's address
-    # (tests/test_no_direct_link.py). Unset = link to the portal (previous behaviour).
-    # The public site reaches /access-requests through its own same-origin proxy, so the browser
-    # never calls this API cross-origin and allowed_origins stays portal-only.
-    portal_public_url:          str = "https://ficium-portal.vercel.app"
-    public_site_url:            str = ""   # PUBLIC_SITE_URL
-    access_request_verify_ttl:  int = 86400        # confirmation link, 24 h
     # Optional: Ficium ops mailbox told when a confirmed application arrives. Empty = off.
     access_request_notify_email: str = ""
 
@@ -198,14 +189,12 @@ class Settings(BaseSettings):
         return bool(self.integration_i2b_signing_key and self.integration_peer_url)
 
     # ── CORS ──────────────────────────────────────────────────
-    # Portal front ends only. The borrower app is not an allowed browser origin: it reaches
-    # this side only through the integration contract, server to server.
-    allowed_origins:      str = "https://ficium-portal.vercel.app,https://portal.ficium.net"
-    # Portal deployments (incl. previews) and ficium.net. The old pattern also matched
-    # ficium*.vercel.app, i.e. the borrower app and its previews.
-    allowed_origin_regex: str = (
-        r"^https://(ficium-portal[a-z0-9.\-]*\.vercel\.app|[a-z0-9.\-]*\.ficium\.net)$"
-    )
+    # The portal's own addresses, and one per bank: portal[-uat].ficium.net and
+    # <bank>.portal[-uat].ficium.net. No other site has a reason to call from a browser: the
+    # borrower app and the admin sites reach this side server to server, signed.
+    allowed_origin_regex: str = r"^https://([a-z0-9-]+\.)?portal(-uat)?\.ficium\.net$"
+    # More addresses, comma-separated. Only for a developer's machine: http://localhost:5173
+    allowed_origins:      str = ""
 
     # ── The edge ──────────────────────────────────────────────
     # Believe Cloudflare's CF-Connecting-IP. True only while the Cloudflare Tunnel is the sole

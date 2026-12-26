@@ -9,7 +9,10 @@ import pytest
 
 from app.api import product_limits
 from tests.test_bid_flow_db import Flow, _terms, _ws
+from tests.test_bid_rules_db import DSN
 from tests.test_origination_controls_db import _admins, _ok, d, f, o  # noqa: F401
+
+pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
 WHY = "This is the most we can lend on your income."
 

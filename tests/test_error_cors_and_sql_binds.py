@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
@@ -34,9 +35,7 @@ def _get(origin: str | None):
 
 
 def test_500_from_allowed_origin_is_readable_by_the_browser() -> None:
-    allowed = main._origins[0] if main._origins else None
-    if allowed is None:  # regex-only config
-        return
+    allowed = "https://portal.ficium.net"
     r = _get(allowed)
     assert r.status_code == 500
     assert r.headers.get("access-control-allow-origin") == allowed
@@ -48,6 +47,36 @@ def test_500_to_unknown_origin_gets_no_cors() -> None:
     r = _get("https://evil.example")
     assert r.status_code == 500
     assert "access-control-allow-origin" not in r.headers
+
+
+def _may_call(origin: str) -> bool:
+    """Asked the way a browser asks, before it sends the real call."""
+    r = TestClient(main.app).options("/health", headers={
+        "Origin": origin, "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization"})
+    allowed = r.headers.get("access-control-allow-origin") == origin
+    assert allowed == bool(main._cors_headers(_Asks(origin)))  # type: ignore[arg-type]  # a 500 says the same
+    return allowed
+
+
+class _Asks:
+    def __init__(self, origin: str) -> None:
+        self.headers = {"origin": origin}
+
+
+@pytest.mark.parametrize("origin", [
+    "https://portal.ficium.net", "https://portal-uat.ficium.net",
+    "https://mcb.portal.ficium.net", "https://mcb.portal-uat.ficium.net"])
+def test_the_portal_may_call_from_a_browser(origin: str) -> None:
+    assert _may_call(origin)
+
+
+@pytest.mark.parametrize("origin", [
+    "https://app.ficium.net", "https://app-uat.ficium.net", "http://portal.ficium.net", "https://ficium.net",
+    "https://notportal.ficium.net", "https://a.b.portal.ficium.net", "https://portal.ficium.net.example.com",
+    "https://portal.example.com", "null"])
+def test_no_other_site_may(origin: str) -> None:
+    assert not _may_call(origin)
 
 
 def test_no_param_cast_shorthand_in_sql() -> None:

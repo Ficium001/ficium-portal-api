@@ -1,8 +1,6 @@
 # ficium-portal-api — Architecture
 
-_Last updated: 23 December 2026 (API keys, sessions, webhooks; the rest 1 July 2026)_
-
-The portable data API for the Ficium Portal and the primary integration point for institution bank systems. It verifies ficium-auth RS256 tokens (portal users) and institution API keys (machine-to-machine), enforces RLS, and manages the full marketplace + pipeline lifecycle. For the full platform picture, see `ficium-portal/ARCHITECTURE.md`.
+The portable data API for the Ficium Portal and the primary integration point for institution bank systems. It verifies Keycloak's RS256 tokens (portal users) and institution API keys (machine-to-machine), enforces RLS, and manages the full marketplace + pipeline lifecycle. For the whole platform, see `docs/architecture` and `docs/adr` in `ficium-infra`.
 
 ---
 
@@ -22,19 +20,12 @@ No business logic is duplicated from the database; the API is a thin, portable s
 
 ```
 app/
-  api/        institutions, members, groups, approvals, marketplace, catalog,
-              documents, benefits, pipeline, pipeline_templates, notifications,
-              admin, auth_provision, public,
-              api_keys, webhooks,          ← key management
-              v1/marketplace, v1/docs      ← /v1, the bank API
-  core/       config.py, db.py, security.py (JWT),
-              api_keys.py (key verification), webhooks.py (queue + sender)
-  deps.py     current_claims (people) / api_key_claims (bank systems) / require_scope
-  main.py     app + router wiring
-db/
-  000_auth_shim.sql, 001_workflow.sql, 003_expiry_notify.sql, 004_accept_bid_reveal.sql
-docs/
-  ADR-001 … ADR-002 … API-INTEGRATION-GUIDE.md
+  api/          one file for each part of the portal; v1/ is the bank API
+  core/         what they share: settings, sessions, sign-in, keys, webhooks, limits
+  integration/  messages to the borrower's side
+  deps.py       current_claims (people) / api_key_claims (bank systems) / require_scope
+  main.py       app + router wiring
+db/             every change to the Portal DB, in order (db/README.md)
 ```
 
 ---
@@ -48,7 +39,7 @@ docs/
 └─────────────────────────┬───────────────────────────────────────────────────┘
                           │                Bearer: RS256 JWT
                           │        ┌───────────────────────────────────────┐
-                          │        │   ficium-portal (Vercel SPA)          │
+                          │        │   ficium-portal (Cloudflare)          │
                           │        │   Browser — human operators           │
                           │        └───────────────┬───────────────────────┘
                           │                        │
@@ -82,10 +73,8 @@ docs/
           │  governance.*            │
           │  catalog.*               │
           │  audit.*                 │        ┌────────────────────┐
-          └───────────────────────────┘        │   ficium-auth      │
-                                               │  (Railway)         │
-                          JWKS (5 min cache)◄──┤  /.well-known/     │
-                                               │  jwks.json         │
+          └───────────────────────────┘        │  Keycloak (Railway)│
+                  published keys, 1 h cache ◄──┤  one realm a bank  │
                                                └────────────────────┘
 ```
 
@@ -102,8 +91,8 @@ borrower app goes through the signed integration contract (`ficium-integration`)
 
 `app/core/security.py` — `verify_token()`:
 1. Decode token header → extract `kid`.
-2. Fetch JWKS from ficium-auth (cached 5 min; force-refresh on unknown kid).
-3. Verify RS256 signature, `iss=ficium-auth`, `aud=authenticated`, `exp`.
+2. Fetch the published keys of the bank's Keycloak realm (cached for an hour; fetched again on an unknown kid).
+3. Verify RS256 signature, `iss`, `aud`, `exp`, and that a second factor was used.
 4. Return claims dict. `deps.current_claims()` wraps this as a FastAPI dependency.
 5. `tenant_session(claims)` opens DB transaction, runs `SET request.jwt.claims` + `SET LOCAL ROLE authenticated`.
 

@@ -1,15 +1,12 @@
 # ficium-portal-api — Installation
 
-_Last updated: 27 June 2026_
-
 ---
 
 ## Prerequisites
 
-- Python 3.12
-- Access to the Institution Supabase project (`egwobcajdlragubtkpqp`) with Portal schema applied
-- Access to the App Supabase project (`wixfhjlsjkiwfvqewvmt`) for sync + Phase 2 PII
-- ficium-auth running (for JWKS verification)
+- Python 3.15
+- A Postgres 17 database: any empty one (below), or UAT's through Doppler
+- A Keycloak realm to sign in with: UAT's, or your own from `ficium-identity`
 
 ---
 
@@ -31,15 +28,8 @@ Fill in `.env`:
 ```
 DATABASE_URL=postgresql://postgres.<institution-ref>:<pw>@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres
 DB_SSL_ROOT_CERT=<Supabase CA: PEM text or a path>   # production: TLS verify-full
-AUTH_JWKS_URL=https://ficium-auth-production.up.railway.app/.well-known/jwks.json
-AUTH_ISSUER=ficium-auth
-AUTH_AUDIENCE=authenticated
-ALLOWED_ORIGINS=https://ficium-portal.vercel.app,https://portal.ficium.net
-# Regex covering all Vercel preview deployments automatically.
-# IMPORTANT: if you set this in Railway, do not set it to an empty
-# string — that disables regex matching entirely. Leave it UNSET to
-# use the safe code default, or copy the value below explicitly.
-ALLOWED_ORIGIN_REGEX=^https://ficium-portal[a-z0-9.\-]*\.vercel\.app$
+KEYCLOAK_ISSUER=https://identity-uat.ficium.net/realms/ficium
+ALLOWED_ORIGINS=http://localhost:5173   # the portal you run beside this; its real addresses are in the code
 DEPLOYMENT_MODEL=saas
 ```
 
@@ -60,22 +50,11 @@ On Supabase SaaS, skip `000_auth_shim.sql` — Supabase provides `auth.*` native
 
 For on-prem or client-cloud Postgres:
 
-```sql
--- 1. Auth shim (must be first)
-\i db/000_auth_shim.sql
-
--- 2. Portal migrations (from ficium-portal repo, in order)
--- Apply all supabase/migrations/*.sql files
-
--- 3. Workflow helpers
-\i db/001_workflow.sql
-
--- 4. Expiry notification dispatch
-\i db/003_expiry_notify.sql
-
--- 5. accept_bid() with financials
-\i db/004_accept_bid_reveal.sql
+```bash
+PORTAL_DB_DSN=postgresql://... python scripts/migrate.py --apply --fresh
 ```
+
+It applies everything in `db/` in order, the `auth.*` helpers included, and records each file. More in `db/README.md`.
 
 ---
 
@@ -99,7 +78,7 @@ CI: ruff + mypy + pytest run on every push to any branch via `.github/workflows/
 | `password authentication failed` | Wrong username | Must be `postgres.<project-ref>`, not `postgres` |
 | `SSL connection required` | Missing SSL param | Add `?sslmode=require` to DSN |
 | `too many connections` | Using direct port | Use pooler port 6543, not 5432 |
-| JWKS fetch failing | ficium-auth not running | Check Railway logs; confirm `/health` on ficium-auth |
+| Every request answers 401 | `KEYCLOAK_ISSUER` empty or wrong, or Keycloak down | `GET /health/sign-in` answers 503 when it is Keycloak |
 
 ---
 
