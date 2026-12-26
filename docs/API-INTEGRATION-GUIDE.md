@@ -244,8 +244,7 @@ A won bid opens a deal. You learn of it from the `bid.accepted` webhook, which n
  "facts": {"product": "personal_loan", "amount": 250000, "gross_monthly_income": 85000}}
 ```
 
-The client's call answers `404` until they accept, works with or without the Deals module, and takes
-60 reads a minute for each key. Give `clients:read` only to the system that opens the account, keep the answer out of your
+The client's call answers `404` until they accept, and takes 60 reads a minute for each key. Give `clients:read` only to the system that opens the account, keep the answer out of your
 logs, and expect every read in your audit log. Files the client uploaded are read in the portal.
 
 Then move the deal forward:

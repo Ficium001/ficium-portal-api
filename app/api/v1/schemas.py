@@ -161,7 +161,7 @@ class BidAnswer(Answer):
 class Client(Answer):
     bid_id: uuid.UUID = f("Your accepted bid.", BID, ...)
     request_id: uuid.UUID = f("The client's request.", REQUEST, ...)
-    loan_id: uuid.UUID | None = f("The deal. Null if your bank does not use the Deals module.", DEAL)
+    loan_id: uuid.UUID | None = f("The deal that opened when the client accepted.", DEAL)
     revealed_at: Time | None = f("When the client accepted.", "2027-01-06T09:30:00Z")
     full_name: str | None = f("Name.", "Asha Ramdin")
     email: str | None = f("Email.", "asha@example.com")
@@ -339,4 +339,4 @@ class TestAnswered(Answer):
     request_id: uuid.UUID = f("The test request.", REQUEST, ...)
     answer: str = f("What its client did.", "accept", ..., values="accept reject cancel")
     bid_id: uuid.UUID | None = f("Your bid on it.", BID)
-    loan_id: uuid.UUID | None = f("The deal that started. Null without one, or if your bank does not use the Deals module.", DEAL)
+    loan_id: uuid.UUID | None = f("The deal that started. Null without one.", DEAL)

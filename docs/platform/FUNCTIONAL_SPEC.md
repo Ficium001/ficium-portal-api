@@ -162,6 +162,11 @@ Sixteen institution modules. Each is separately licensed
 (`institution.licensed_modules()`) and separately permissioned per group
 (`module_permissions[]`).
 
+**Deals is in every package.** Every bank has it from its first day, and the
+admin site can't take it away from one bank. Ficium's fee is recorded when a
+bank books a deal, so a bank without Deals would win clients with no fee on
+record. `entitlements.module.in_every_package` marks such a module (db/136).
+
 | Key | Label | Function |
 |---|---|---|
 | `inst:dashboard` | Dashboard | Tenant KPIs |

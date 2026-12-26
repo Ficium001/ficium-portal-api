@@ -19,7 +19,7 @@ from app.main import app
 from tests.test_api_read_deals_db import CLIENT, _accept
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN, _key
-from tests.test_deals_db import _license, d  # noqa: F401
+from tests.test_deals_db import d  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 TODAY = date.today().isoformat()
@@ -31,7 +31,6 @@ def bank(d: Flow, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     w = d.w
     monkeypatch.setattr(deals, "_svc", bids.service_session)
-    _license(d)
     w.q("INSERT INTO billing.commission_rule (institution_id, rate, effective_from, reason, command_id, set_by, approved_by) "
         "VALUES (%s, 0.005, current_date - 1, 'Story test rate', gen_random_uuid(), gen_random_uuid(), gen_random_uuid())", w.bank)
     w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "

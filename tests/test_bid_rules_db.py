@@ -105,6 +105,8 @@ class World:
              SELECT %s, dt.id, 'zz/x.pdf', 'x.pdf', 'application/pdf', 'approved', now() FROM institution.doc_type dt""", self.bank)
         self.new_request(self.request)
         q("SET LOCAL session_replication_role = origin")
+        # With triggers off the product came on without its workflow (db/115). No bank is like that.
+        q("SELECT institution.ensure_workflow(%s,%s)", self.bank, self.product)
 
     def new_request(self, rid: str, country: str = "MU", currency: str = "MUR") -> None:
         self.q(

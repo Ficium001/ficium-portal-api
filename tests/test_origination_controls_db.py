@@ -28,7 +28,7 @@ from app.core import member_context
 from app.main import app
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
-from tests.test_deals_db import _license, _win, d  # noqa: F401
+from tests.test_deals_db import _win, d  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
@@ -42,7 +42,6 @@ def o(d: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:
     for m in (member_context, booking, esign, offer_setup):
         monkeypatch.setattr(m, "service_session", bids.service_session)
     monkeypatch.setattr(d, "claims", lambda who: member_context.member_claims({"sub": d.w.uid[who]}))
-    _license(d)
     d.w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from) "
           "VALUES (%s, 'DOC_TEMPLATES', now() - interval '1 day')", d.w.bank)
     _access(d, maker=[DEALS, CREDIT, "inst:marketplace", "inst:bids"], checker=[DEALS, "inst:bid_approval"])
