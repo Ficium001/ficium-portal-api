@@ -6,8 +6,8 @@
 
 The client has a scope of their own: a system that moves deals forward has no need to know who
 somebody is. The approver of a key sees which it asks for, and every read is written to the bank's
-audit log before the answer leaves. It goes by the bid, not the deal, because a bank without the
-Deals module has clients too.
+audit log before the answer leaves. It goes by the bid, the id a bank's system has had since it made
+the offer.
 
 Included in the bank API's router (marketplace.py), so /v1/docs lists these with the rest.
 """

@@ -4,7 +4,9 @@ offer runs from documents to payout. Same harness as test_bid_flow_db (nothing i
 
 from __future__ import annotations
 
+import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,11 +32,6 @@ def d(f: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:  # noqa: F811
     return f
 
 
-def _license(f: Flow, until: str = "NULL") -> None:  # noqa: F811
-    f.w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from, valid_to) "
-          f"VALUES (%s, 'DEALS', now() - interval '2 days', {until})", f.w.bank)
-
-
 def _win(f: Flow) -> str:  # noqa: F811
     bid = f.w.place()
     f.w.accept(bid)
@@ -50,8 +47,7 @@ def test_switching_a_product_on_gives_a_standard_workflow_once(d: Flow) -> None:
     w.q("UPDATE institution.pipeline_template SET is_active = false WHERE institution_id = %s", w.bank)
     w.q("UPDATE institution.product_config SET enabled = true")
     assert w.q(count, w.bank) == 1
-    # Licensed for deals with no workflow in use: told while pricing, not at approval.
-    _license(d)
+    # No workflow in use: told while pricing, not at approval.
     d.w.refused(lambda: w.submit(w.payload()), "no deal workflow for Home Loan")
 
 
@@ -71,22 +67,64 @@ def test_a_bank_user_gets_into_the_portal(d: Flow, monkeypatch: pytest.MonkeyPat
     from app.core import db
 
     monkeypatch.setattr(db, "tenant_session", lambda claims: d.role("authenticated", claims))
-    _license(d)
     r = d.as_(d.w.maker).http.get("/institutions/me")
     assert r.status_code == 200, r.text
     assert "pipeline" in r.json()["modules"]
 
 
+def test_every_bank_has_deals_from_its_first_day(d: Flow) -> None:
+    """Ficium's fee is recorded when a deal is booked, so an offer is never won without a deal (db/136)."""
+    w = d.w
+    assert w.q("SELECT count(*) FROM entitlements.institution_entitlement WHERE institution_id = %s", w.bank) == 0
+    assert w.q("SELECT institution.licensed_modules(%s)", w.bank) == ["pipeline"]
+    w.as_member(w.maker)
+    assert w.q("SELECT institution.has_module('pipeline')") is True
+    w.q("RESET ROLE")
+    # Nobody can take it away from one bank.
+    w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, status, valid_from, valid_to) "
+        "VALUES (%s, 'DEALS', 'suspended', now() - interval '2 days', now() - interval '1 day')", w.bank)
+    assert "pipeline" in w.q("SELECT institution.licensed_modules(%s)", w.bank)
+    assert w.q("SELECT institution.licensed_modules(%s)", str(uuid.uuid4())) == [], "not a bank"
+    assert _win(d) != "None"
+
+
+def test_the_banks_plan_says_deals_is_in_every_package(api: Any) -> None:
+    plan = {m["module_code"]: m for m in api("ann").get("/v1/entitlements/me").json()}
+    deals, letters = plan["DEALS"], plan["DOC_TEMPLATES"]
+    assert (deals["entitled"], deals["in_every_package"], deals["status"], deals["valid_to"]) == (True, True, "active", None)
+    assert (letters["entitled"], letters["in_every_package"], letters["status"]) == (False, False, None)
+
+
+def test_a_new_banks_database_gets_the_same_list() -> None:
+    """It takes its modules from the standard lists, not from the migrations."""
+    rows = (Path(__file__).parents[1] / "db/reference/reference.sql").read_text().splitlines()
+    [deals] = [json.loads(r.rstrip(",")) for r in rows if '"module_code": "DEALS"' in r]
+    assert deals["in_every_package"] is True and deals["portal_module"] == "pipeline"
+
+
 def test_licence_dates_are_respected(d: Flow) -> None:
     w = d.w
-    assert _win(d) == "None", "not licensed: the offer is won, no deal is opened"
-    _license(d, "now() - interval '1 day'")
-    assert "pipeline" not in w.q("SELECT institution.licensed_modules(%s)", w.bank)
-    w.as_member(w.maker)
-    assert w.q("SELECT institution.has_module('pipeline')") is False
+
+    def has_it() -> bool:
+        return "inst:doctemplates" in w.q("SELECT institution.licensed_modules(%s)", w.bank)
+
+    assert not has_it(), "not in every package"
+    w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from, valid_to) "
+        "VALUES (%s, 'DOC_TEMPLATES', now() - interval '2 days', now() - interval '1 day')", w.bank)
+    assert not has_it(), "it ran out"
     w.q("UPDATE entitlements.institution_entitlement SET valid_to = NULL")
-    assert "pipeline" in w.q("SELECT institution.licensed_modules(%s)", w.bank)
-    assert w.q("SELECT institution.has_module('pipeline')") is True
+    assert has_it()
+    w.q("UPDATE entitlements.institution_entitlement SET status = 'suspended'")
+    assert not has_it()
+
+
+def test_an_offer_can_still_be_accepted_after_its_workflow_is_switched_off(d: Flow) -> None:
+    w = d.w
+    bid = w.place()
+    w.q("UPDATE institution.pipeline_template SET is_active = false WHERE institution_id = %s", w.bank)
+    w.refused(lambda: w.submit(w.payload()), "no deal workflow for Home Loan")      # nothing new
+    deal = w.accept(bid)["pipeline_id"]
+    assert w.q("SELECT count(*) FROM marketplace.pipeline_stage_instance WHERE pipeline_id = %s", deal) == 6
 
 
 def _credit_approval_in_the_portal(w: Any) -> None:
@@ -104,7 +142,6 @@ def _credit_approval_in_the_portal(w: Any) -> None:
 @pytest.mark.parametrize("credit", ["in the bank's system", "in the portal"])
 def test_a_won_home_loan_runs_to_payout(d: Flow, credit: str) -> None:
     w = d.w
-    _license(d)
     if credit == "in the portal":
         _credit_approval_in_the_portal(w)
     for m, mods in ((w.maker, ["inst:pipeline", "inst:marketplace", "inst:bids", "inst:approvals"]),
@@ -172,7 +209,6 @@ def test_the_first_event_lets_a_banks_system_work_the_deal(d: Flow) -> None:
     from app.core.acceptance_effects import after_acceptance
 
     w = d.w
-    _license(d)
     w.q("INSERT INTO institution.webhook (institution_id, label, endpoint_url, event_types, signing_secret, mc_status, active) "
         "VALUES (%s, 'LOS', 'https://los.test/x', '[\"bid.accepted\"]', 'enc:v1:test', 'approved', true)", w.bank)
     w.q("DELETE FROM institution.doc_requirement")

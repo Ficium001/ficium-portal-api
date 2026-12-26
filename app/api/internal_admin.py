@@ -340,7 +340,7 @@ def _q_institutions_list(conn: Session, args: dict, actor: str) -> list[dict]:
 
 def _q_entitlements_catalog(conn: Session, args: dict, actor: str) -> list[dict]:
     rows = conn.execute(text("""
-        SELECT module_code, name, description, billing_model
+        SELECT module_code, name, description, billing_model, in_every_package
           FROM entitlements.module WHERE status = 'active' ORDER BY module_code
     """)).fetchall()
     return [dict(r._mapping) for r in rows]
@@ -1207,9 +1207,14 @@ def _c_entitlement_set(conn: Session, args: dict, ctx: dict) -> dict:
         if valid_to <= datetime.now(UTC):
             raise ChannelError(422, "invalid_field", "valid_to must be in the future")
     _institution_row(conn, iid)
-    if conn.execute(text("SELECT 1 FROM entitlements.module WHERE module_code = :c AND status = 'active'"),
-                    {"c": code}).fetchone() is None:
+    module = conn.execute(text("""
+        SELECT name, in_every_package FROM entitlements.module WHERE module_code = :c AND status = 'active'
+    """), {"c": code}).fetchone()
+    if module is None:
         raise ChannelError(422, "invalid_field", "Unknown or retired module.")
+    if module.in_every_package:
+        raise ChannelError(422, "in_every_package",
+                           f"{module.name} is in every package. It can't be changed for one bank.")
     before = conn.execute(text("""
         SELECT status, plan_tier, valid_to FROM entitlements.institution_entitlement
          WHERE institution_id = CAST(:iid AS uuid) AND module_code = :c

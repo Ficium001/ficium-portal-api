@@ -18,19 +18,18 @@ pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
 
 class Accepted:
-    """The bank's offer accepted, a rival's still live. The bank has no Deals module unless said."""
+    """The bank's offer accepted, a rival's still live."""
 
-    def __init__(self, f: Flow, deals: bool = False) -> None:
+    def __init__(self, f: Flow) -> None:
         self.f, self.w = f, f.w
         w = f.w
         self.bid = str(w.place())
         w.q("RESET ROLE")
         self.rival_bank, self.rival = str(uuid.uuid4()), str(uuid.uuid4())
         w.raw("INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved) VALUES (%s,'Rival','Rival','commercial_bank','MUS',true)", self.rival_bank)
+        w.q("SELECT institution.ensure_workflow(%s,%s)", self.rival_bank, w.product)
         w.raw("""INSERT INTO marketplace.bid (id, request_id, institution_id, rate, rate_type, amount_offered, term_months, status, submitted_via)
                  VALUES (%s,%s,%s,0.09,'fixed',1000000,240,'submitted','portal')""", self.rival, w.request, self.rival_bank)
-        if not deals:
-            w.raw("UPDATE institution.institution SET modules = coalesce(modules, '[]'::jsonb) - 'pipeline' WHERE id = %s", w.bank)
         self.result = w.accept(self.bid)
 
     def row(self) -> dict[str, Any]:
@@ -41,6 +40,9 @@ class Accepted:
 
     def request(self) -> str:
         return self.w.q("SELECT status FROM marketplace.request WHERE id = %s", self.w.request)
+
+    def deal(self, what: str = "status") -> str:
+        return self.w.q(f"SELECT {what} FROM marketplace.loan_pipeline WHERE bid_id = %s", self.bid)
 
     def events(self) -> list[dict[str, Any]]:
         got = self.w.q("SELECT coalesce(jsonb_agg(envelope ORDER BY sequence), '[]') FROM integration.outbox WHERE type = 'acceptance.answered' AND aggregate_id = %s", self.bid)
@@ -63,12 +65,10 @@ def a(f: Flow) -> Accepted:
     return Accepted(f)
 
 
-def test_a_bank_without_deals_can_be_accepted(a: Accepted) -> None:
-    """It could not: the answer to the app said pipeline_id "None", which the contract refuses."""
-    assert a.result["pipeline_id"] is None
+def test_the_app_is_told_the_deal_and_when_the_bank_must_answer(a: Accepted) -> None:
     out = _contract_response({"bid_id": a.bid, "request_id": a.w.request}, a.result)
     fc.validate_acceptance_response(json.loads(json.dumps(out, default=str)))
-    assert out["pipeline_id"] is None and out["answer_due_at"]
+    assert out["pipeline_id"] == a.deal("id::text") and out["answer_due_at"]
 
 
 def test_the_other_offer_waits_until_the_bank_says_yes(a: Accepted) -> None:
@@ -76,6 +76,7 @@ def test_the_other_offer_waits_until_the_bank_says_yes(a: Accepted) -> None:
     r = a.answer(answer="confirmed")
     assert r.status_code == 200, r.text
     assert (a.request(), a.status(a.bid), a.status(a.rival)) == ("accepted", "accepted", "rejected another_offer")
+    assert a.deal() == "active", "a yes by hand leaves the deal to be worked"
     assert a.row()["full_name"] == "A B", "it goes on with this client"
     assert [e["data"]["answer"] for e in a.events()] == ["confirmed"]
     assert a.answer(answer="confirmed").status_code == 200, "said twice"
@@ -90,6 +91,7 @@ def test_no_opens_the_request_again_and_erases_the_client(a: Accepted) -> None:
     r = a.answer(answer="declined", reason="repayments_too_high")
     assert r.status_code == 200 and r.json()["reason_text"] == "Repayments too high for the income"
     assert (a.request(), a.status(a.bid), a.status(a.rival)) == ("bidding", "rejected bank_declined", "submitted")
+    assert a.deal() == "declined", "its deal ends with it"
     row = a.row()
     assert {row[k] for k in ("full_name", "email", "phone", "address", "date_of_birth", "document_number")} == {None}
     assert a.events()[0]["data"]["reason"] == "repayments_too_high"
@@ -113,6 +115,7 @@ def test_the_client_can_leave_before_and_after_a_yes(a: Accepted, outcome: str, 
         a.answer(answer="confirmed")
     assert a.client(outcome) == "stored"
     assert a.status(a.bid) == "rejected client_withdrew" and a.request() == "bidding"
+    assert a.deal() == "withdrawn"
     assert a.row()["full_name"] is None and a.notices() == [title]
     assert "withdrawn" not in [e["data"]["answer"] for e in a.events()], "the client knows already"
     assert a.client(outcome) == "already_released"
