@@ -98,6 +98,7 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
         else meta.get("risk_score"),
         "collateral_type": params.get("collateral_type"),
         "ltv_pct": params.get("ltv_pct"),
+        "net_worth": row.get("net_worth"),
     }
     for key in FIELDS:
         if key not in raw:
@@ -119,6 +120,8 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
             out = _str(v)
         if out is not None:
             facts[key] = out
+    if band := _str(meta.get("net_worth_band")):
+        facts["net_worth_band"] = band
     return facts
 
 
@@ -138,7 +141,8 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "test": row.get("test_for") is not None,
         "client_tier": {k: tier[k] for k in ("source", "code", "name")} if tier else None,
         "section": {k: section[k] for k in ("key", "name", "owner")} if section else None,
-        "facts": build_facts(row),
+        # The range only: the number rules are tested on means nothing outside them.
+        "facts": {k: v for k, v in build_facts(row).items() if k != "net_worth"},
     }
 
 

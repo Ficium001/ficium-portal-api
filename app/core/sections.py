@@ -19,18 +19,25 @@ def for_bank(
     conn: Session, institution_id: str, rows: Iterable[Mapping[Any, Any]], key: str = "id",
     member: str | None = None,
 ) -> list[dict[str, Any]]:
-    """The rows as this bank reads them: its tier for the client, its section and who has the
-    request. With a member, also what that person may do with it."""
+    """The rows as this bank reads them: its tier for the client, the client's net worth in its own
+    ranges (db/142), its section and who has the request. With a member,
+    also what that person may do with it."""
     out = add_tiers(conn, institution_id, rows, key)
     ids = sorted({str(r[key]) for r in out})
     found: dict[str, Any] = {}
     if ids:
-        found = {str(r[0]): r[1] for r in conn.execute(text("""
-            SELECT x.id, institution.request_section(CAST(:iid AS uuid), CAST(:me AS uuid), x.id)
+        found = {str(r[0]): r for r in conn.execute(text("""
+            SELECT x.id, institution.request_section(CAST(:iid AS uuid), CAST(:me AS uuid), x.id),
+                   institution.net_worth_facts(CAST(:iid AS uuid), x.id)
               FROM unnest(CAST(:ids AS uuid[])) AS x(id)
         """), {"iid": institution_id, "me": member, "ids": ids}).fetchall()}
     for r in out:
-        r["section"] = found.get(str(r[key]))
+        seen = found.get(str(r[key]))
+        r["section"] = seen[1] if seen else None
+        worth = seen[2] if seen else {}
+        r["net_worth"] = worth.get("net_worth")
+        if worth and isinstance(r.get("metadata"), dict):
+            r["metadata"] = {**r["metadata"], "net_worth_band": worth["net_worth_band"]}
     return out
 
 

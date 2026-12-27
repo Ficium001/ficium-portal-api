@@ -113,25 +113,6 @@ ALTER TABLE public.portal_notifications ADD CONSTRAINT portal_notifications_kind
   'task_late', 'answer_due', 'client_update', 'request_given', 'request_late'));
 
 -- 2. What a request can be sorted by --------------------------------------------------
--- Net worth above 5M is split, so private clients can be told apart. "> 5M" stays for requests already sent.
-CREATE OR REPLACE FUNCTION institution.client_tier_fields() RETURNS jsonb
-LANGUAGE sql IMMUTABLE SET search_path TO 'pg_catalog' AS $$ SELECT '[
-  {"field": "gross_monthly_income", "kind": "num", "unit": "money", "label": "Monthly income"},
-  {"field": "dsr_post_pct", "kind": "num", "unit": "pct", "label": "Share of income for repayments, with this loan"},
-  {"field": "dsr_current_pct", "kind": "num", "unit": "pct", "label": "Share of income for repayments, today"},
-  {"field": "years_employed", "kind": "num", "unit": "years", "label": "Years in this work"},
-  {"field": "ltv_pct", "kind": "num", "unit": "pct", "label": "Loan as a share of the property or vehicle"},
-  {"field": "existing_monthly_repayment", "kind": "num", "unit": "money", "label": "Repays each month today"},
-  {"field": "employment_status", "kind": "str", "label": "Work", "options": ["employed", "self_employed", "business_owner", "freelance", "retired", "student", "unemployed"]},
-  {"field": "employment_type", "kind": "str", "label": "Type of contract", "options": ["permanent", "contract", "temporary"]},
-  {"field": "income_basis", "kind": "str", "label": "Proof of income", "options": ["checked", "payslip_provided", "told"]},
-  {"field": "income_currency", "kind": "str", "label": "Paid in", "options": ["MUR", "USD", "EUR", "GBP", "ZAR"]},
-  {"field": "net_worth_band", "kind": "str", "label": "Net worth", "options": ["> 50M", "25M-50M", "10M-25M", "5M-10M", "> 5M", "1M-5M", "500k-1M", "< 500k", "negative"]},
-  {"field": "collateral_type", "kind": "str", "label": "Security", "options": ["residential_property", "land", "vehicle", "business_asset", "none"]},
-  {"field": "kyc_verified", "kind": "bool", "label": "Identity confirmed"},
-  {"field": "has_existing_loans", "kind": "bool", "label": "Has other loans"}
-]'::jsonb $$;
-
 /** What this bank can write a routing rule on: its products and its own tiers are among the choices. */
 CREATE FUNCTION institution.routing_fields(p_institution uuid) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$

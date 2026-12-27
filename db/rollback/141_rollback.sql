@@ -85,23 +85,6 @@ DROP FUNCTION governance.section_words(uuid, jsonb, text);
 DROP FUNCTION governance.describe_sections(uuid, jsonb);
 DROP FUNCTION governance.work_hours_words(jsonb);
 DROP FUNCTION institution.apply_section_policy(governance.action);
-CREATE OR REPLACE FUNCTION institution.client_tier_fields() RETURNS jsonb
-LANGUAGE sql IMMUTABLE SET search_path TO 'pg_catalog' AS $$ SELECT '[
-  {"field": "gross_monthly_income", "kind": "num", "unit": "money", "label": "Monthly income"},
-  {"field": "dsr_post_pct", "kind": "num", "unit": "pct", "label": "Share of income for repayments, with this loan"},
-  {"field": "dsr_current_pct", "kind": "num", "unit": "pct", "label": "Share of income for repayments, today"},
-  {"field": "years_employed", "kind": "num", "unit": "years", "label": "Years in this work"},
-  {"field": "ltv_pct", "kind": "num", "unit": "pct", "label": "Loan as a share of the property or vehicle"},
-  {"field": "existing_monthly_repayment", "kind": "num", "unit": "money", "label": "Repays each month today"},
-  {"field": "employment_status", "kind": "str", "label": "Work", "options": ["employed", "self_employed", "business_owner", "freelance", "retired", "student", "unemployed"]},
-  {"field": "employment_type", "kind": "str", "label": "Type of contract", "options": ["permanent", "contract", "temporary"]},
-  {"field": "income_basis", "kind": "str", "label": "Proof of income", "options": ["checked", "payslip_provided", "told"]},
-  {"field": "income_currency", "kind": "str", "label": "Paid in", "options": ["MUR", "USD", "EUR", "GBP", "ZAR"]},
-  {"field": "net_worth_band", "kind": "str", "label": "Net worth", "options": ["> 5M", "1M-5M", "500k-1M", "< 500k", "negative"]},
-  {"field": "collateral_type", "kind": "str", "label": "Security", "options": ["residential_property", "land", "vehicle", "business_asset", "none"]},
-  {"field": "kyc_verified", "kind": "bool", "label": "Identity confirmed"},
-  {"field": "has_existing_loans", "kind": "bool", "label": "Has other loans"}
-]'::jsonb $$;
 DELETE FROM public.portal_notifications WHERE kind IN ('request_given', 'request_late');
 ALTER TABLE public.portal_notifications DROP CONSTRAINT portal_notifications_kind_check;
 ALTER TABLE public.portal_notifications ADD CONSTRAINT portal_notifications_kind_check CHECK (kind IN (

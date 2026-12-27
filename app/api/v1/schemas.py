@@ -79,7 +79,7 @@ class Facts(BaseModel):
     dsr_post_pct: float | None = f("The same with this loan added, interest included at an example rate.", 18)
     has_existing_loans: bool | None = f("The client has other loans.", True)
     existing_monthly_repayment: float | None = f("What those cost a month.", 10200)
-    net_worth_band: str | None = f("Net worth, as a band.", "1m_5m")
+    net_worth_band: str | None = f("Net worth, as one of your own ranges (Setup › Client tiers).", "10M-25M")
     affordability_score: float | None = f("Ficium's affordability score.", 74)
     age: float | None = f("Age in years.", 38)
     collateral_type: str | None = f("What secures the loan.", "vehicle")

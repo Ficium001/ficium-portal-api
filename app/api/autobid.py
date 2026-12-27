@@ -70,6 +70,7 @@ from ..core.client_tiers import bank_tiers, tiers_named, unclassified, unknown_t
 from ..core.counter_offer import BankLimits
 from ..core.db import service_session
 from ..core.entitlements import require_module
+from ..core.net_worth import net_worth_limits, unknown_net_worth
 from ..core.problems import Problem
 from ..core.sections import (
     for_bank,
@@ -254,13 +255,15 @@ def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
 
 
 def _know_tiers(svc: Session, institution_id: str, predicate: Any, action: Any) -> None:
-    """A rule can only name tiers and sections the bank has."""
+    """A rule can only name tiers, sections and net worth limits the bank has."""
     if named := tiers_named(predicate, action):
         if why := unknown_tiers(bank_tiers(svc, institution_id), named):
             raise HTTPException(status_code=422, detail=why)
     if in_sections := sections_named(predicate):
         if why := unknown_sections(section_names(svc, institution_id), in_sections):
             raise HTTPException(status_code=422, detail=why)
+    if why := unknown_net_worth(svc, institution_id, predicate):
+        raise HTTPException(status_code=422, detail=why)
 
 
 # ---------------------------------------------------------------------------
@@ -1016,13 +1019,14 @@ def get_config(
         market = _market(svc, m.institution_id)
         tiers = bank_tiers(svc, m.institution_id)
         sections = section_names(svc, m.institution_id)
+        limits = net_worth_limits(svc, m.institution_id)
     return {
         "config": live,
         "market": market,
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": {**vocabulary(tiers.codes, tiers.names, sections), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
+        "vocabulary": {**vocabulary(tiers.codes, tiers.names, sections, limits), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 

@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session
 from ..core import four_eyes
 from ..core.autobid_facts import recent_requests
 from ..core.db import service_session
+from ..core.net_worth import net_worth_limits, with_limits
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..core.sections import sections_named
 from ..deps import current_claims, require_module, tenant_conn
@@ -178,7 +179,7 @@ def readers(svc: Session, iid: str) -> list[dict[str, Any]]:
     return [{**v, "sections": sorted(v["sections"])} for v in out.values()]
 
 
-def starter(people: list[dict[str, Any]], me: str, fields: list[dict[str, Any]]) -> dict[str, Any]:
+def starter(people: list[dict[str, Any]], me: str, fields: list[dict[str, Any]], limits: list[int]) -> dict[str, Any]:
     """Four usual sections to start from. The person setting up heads each until they choose others."""
     sold = next(f["options"] for f in fields if f["field"] == "product")
     business = [p for p in ("business_loan", "sme_loan") if p in sold]
@@ -201,7 +202,7 @@ def starter(people: list[dict[str, Any]], me: str, fields: list[dict[str, Any]])
             *([{"section": "corporate", "when": [{"field": "product", "op": "in", "value": business},
                                                  {"field": "amount", "op": "gte", "value": 10_000_000}]},
                {"section": "sme", "when": [{"field": "product", "op": "in", "value": business}]}] if business else []),
-            {"section": "private", "when": [{"field": "net_worth_band", "op": "in", "value": ["> 50M", "25M-50M", "10M-25M"]}]},
+            {"section": "private", "when": [{"field": "net_worth", "op": "gte", "value": next((x for x in limits if x >= 10_000_000), limits[-1])}]},
         ],
         "default": "retail", "others": "all", "admins": True, "pass_on": "heads", "deals": "all",
         "hours": {"days": [1, 2, 3, 4, 5], "from": "08:30", "to": "16:30", "closed": []},
@@ -266,13 +267,14 @@ def get_sections(claims: dict[str, Any] = Depends(current_claims)) -> dict[str, 
         people = _people(svc, iid)
         me = str(claims.get("member_id"))
         fields = svc.execute(text("SELECT institution.routing_fields(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or []
+        limits = net_worth_limits(svc, iid)
         return {
             "live": live if live and live["policy"] else None,
             "ever_set": live is not None,
             "pending": _pending(svc, iid),
-            "fields": fields,
+            "fields": with_limits(fields, limits),
             "people": people,
-            "starter": starter(people, me, fields),
+            "starter": starter(people, me, fields, limits),
             "used_by": readers(svc, iid),
         }
 

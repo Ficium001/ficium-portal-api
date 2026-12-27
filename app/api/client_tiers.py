@@ -27,6 +27,7 @@ from ..core import four_eyes
 from ..core.autobid_facts import recent_requests
 from ..core.client_tiers import CREDIT_PRODUCTS, bank_tiers, starter, tiers_named
 from ..core.db import service_session
+from ..core.net_worth import net_worth_limits, unknown_net_worth, with_limits
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
 
@@ -69,9 +70,9 @@ def _clean(policy: Policy) -> dict[str, Any]:
     return doc
 
 
-def _check(svc: Session, doc: dict[str, Any]) -> None:
+def _check(svc: Session, iid: str, doc: dict[str, Any]) -> None:
     problem = svc.execute(text("SELECT institution.client_tiers_problem(CAST(:p AS jsonb))"),
-                          {"p": json.dumps(doc)}).scalar()
+                          {"p": json.dumps(doc)}).scalar() or unknown_net_worth(svc, iid, doc)
     if problem:
         raise HTTPException(status_code=422, detail=problem)
 
@@ -129,7 +130,7 @@ def preview(svc: Session, iid: str, doc: dict[str, Any], ids: list[str]) -> dict
                institution.client_tier(CAST(:iid AS uuid), r.id) AS was,
                institution.classify_client(CAST(:doc AS jsonb),
                  coalesce(r.params ->> 'app_product_type', integration.app_type_for_product(p.code)),
-                 institution.client_tier_facts(r.metadata, r.params)) AS now
+                 institution.request_facts(CAST(:iid AS uuid), r.id)) AS now
           FROM unnest(CAST(:ids AS uuid[])) WITH ORDINALITY x(id, n)
           JOIN marketplace.request r ON r.id = x.id JOIN catalog.product p ON p.id = r.product_id
          WHERE coalesce(r.params ->> 'app_product_type', integration.app_type_for_product(p.code)) = ANY (CAST(:products AS text[]))
@@ -191,13 +192,13 @@ def get_client_tiers(claims: dict[str, Any] = Depends(current_claims)) -> dict[s
               LEFT JOIN institution.member k ON k.id = coalesce(a.checker_id, a.maker_id)
              WHERE t.institution_id = CAST(:iid AS uuid) AND t.is_live
         """), {"iid": iid}).mappings().first()
-        fields = svc.execute(text("SELECT institution.client_tier_fields()")).scalar()
+        fields = svc.execute(text("SELECT institution.client_tier_fields()")).scalar() or []
         return {
             "live": dict(live) if live and now.policy else None,
             "ever_set": now.version_no is not None,
             "pending": _pending(svc, iid),
             "can_change": claims.get("user_role", "") in INSTITUTION_ADMIN_ROLES,
-            "fields": fields,
+            "fields": with_limits(fields, net_worth_limits(svc, iid)),
             "products": [p for p in CREDIT_PRODUCTS if p in sold],
             "starter": starter(sold),
             "used_by": readers(svc, iid),
@@ -228,7 +229,7 @@ def preview_client_tiers(
     doc = _clean(body.policy)
     seen = recent_requests(conn, DAYS, 1000)
     with service_session() as svc:
-        _check(svc, doc)
+        _check(svc, iid, doc)
         return {**preview(svc, iid, doc, seen), "used_by": readers(svc, iid)}
 
 
@@ -251,7 +252,7 @@ def set_client_tiers(
         if doc == now.policy:
             raise HTTPException(status_code=409, detail="Nothing changed." if doc else "You already use Ficium's tier.")
         if doc:
-            _check(svc, doc)
+            _check(svc, iid, doc)
         rules = readers(svc, iid)
         codes = [t["code"] for t in doc["tiers"]] if doc else list("ABCD")
         effect = _effect(preview(svc, iid, doc, seen) if doc else None, rules, codes)
