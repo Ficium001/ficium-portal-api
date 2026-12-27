@@ -50,7 +50,8 @@ _DEAL = text("""
            timezone(i.timezone, lp.closed_at) AS closed_at, timezone(i.timezone, now()) AS now,
            i.name AS bank, i.timezone,
            cp.label AS product, cp.pricing, ba.full_name AS client,
-           q.currency::text AS currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata AS facts,
+           q.currency::text AS currency, q.home_rate,
+           (SELECT c.currency::text FROM catalog.country c WHERE c.code = q.country) AS home_currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata AS facts,
            COALESCE(q.metadata ->> 'risk_tier', q.ficium_risk_tier) AS risk_tier,
            COALESCE(q.metadata ->> 'risk_score', q.ficium_score::text) AS risk_score,
            b.rate_type, b.fee_structure -> 'quote' AS quote,
@@ -359,7 +360,9 @@ def _terms(d: Row) -> Section:
 
 
 def _client(d: Row) -> Section:
-    f, p, ccy = d["facts"] or {}, d["params"] or {}, d["currency"]
+    f, p = d["facts"] or {}, d["params"] or {}
+    # What the client earns and repays is in the market's own currency, whatever the deal is in.
+    ccy, rate = d["home_currency"] or d["currency"], float(d["home_rate"] or 1)
     out: list[tuple[str, str]] = []
 
     def add(label: str, value: Any, write: Callable[[Any], str] = str) -> None:
@@ -376,12 +379,17 @@ def _client(d: Row) -> Section:
     add("Work", f.get("employment_status"), lambda v: _words(v) + (
         f", {years:g} years" if (years := number(f.get("years_employed"))) else ""))
     add("Monthly income", f.get("gross_monthly_income"), lambda v: money(v, ccy))
+    paid_in = f.get("income_currency")
+    if paid_in and paid_in != d["currency"]:
+        add("Paid in", paid_in, lambda v: f"{v}, not the {d['currency']} of this deal: repayments move with the exchange rate")
+    elif paid_in and paid_in != ccy:
+        add("Paid in", paid_in, lambda v: f"{v}, as this deal")
     add("Repayments today", f.get("existing_monthly_repayment"), lambda v: f"{money(v, ccy)} a month")
     q = d["quote"] or {}
     if q.get("pricing") == "instalment_loan":
         add("All repayments with this loan", repayment_share(
-            amount=float(d["deal_amount"]), rate=float(d["deal_rate"]), term=int(d["deal_term_months"]),
-            monthly_fees=float(q.get("monthly_fees") or 0), facts=f), lambda v: f"{percent(v, 0)} of income")
+            amount=float(d["deal_amount"]) * rate, rate=float(d["deal_rate"]), term=int(d["deal_term_months"]),
+            monthly_fees=float(q.get("monthly_fees") or 0) * rate, facts=f), lambda v: f"{percent(v, 0)} of income")
     add("Security", p.get("collateral_type") if p.get("collateral_type") != "none" else None, _words)
     add("Loan to value", p.get("ltv_pct"), lambda v: f"{float(v):g}%")
     if "kyc_verified" in f:

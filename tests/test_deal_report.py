@@ -49,7 +49,7 @@ def _record(at: int = 0, stage: dict[str, Any] | None = None, **more: Any) -> Re
     deal = {"id": uuid.uuid4(), "status": "active", "deal_amount": 800000, "deal_rate": 0.0875, "deal_term_months": 60,
             "current_stage_id": IDS[at], "closed_reason": None, "reference": "1A2B3C4D", "started_at": NOW - timedelta(days=9),
             "completed_at": None, "closed_at": None, "now": NOW, "bank": "Test Bank", "timezone": "Indian/Mauritius",
-            "product": "Personal Loan", "pricing": "instalment_loan", "client": "Zoë <Śliwa> & Co", "currency": "MUR",
+            "product": "Personal Loan", "pricing": "instalment_loan", "client": "Zoë <Śliwa> & Co", "currency": "MUR", "home_currency": "MUR", "home_rate": 1,
             "asked_amount": 800000, "asked_term": 60, "params": {}, "facts": {}, "risk_tier": None, "risk_score": None,
             "rate_type": "fixed", "quote": {}, "counter_reason": None, "booked_on": None, "core_reference": None,
             "disbursed_amount": None, "disbursed_on": None, "closed_on": None, **more.pop("deal", {})}
@@ -209,3 +209,15 @@ def test_the_file_name_and_the_bar() -> None:
     r = build(_record(1), "Nam")
     assert r.file_name == "Proposal 1A2B3C4D 2026-12-24.pdf" and r.done == [True, None, False, False]
     assert build(_record(1, deal={"status": "declined", "closed_at": NOW}), "Nam").done == [True, False, False, False]
+
+
+def test_a_deal_in_another_currency_holds_income_in_the_banks_own() -> None:
+    facts = {"gross_monthly_income": 200000, "existing_monthly_repayment": 10000, "income_currency": "EUR"}
+    deal = {"currency": "EUR", "home_currency": "MUR", "home_rate": 50, "deal_amount": 100000, "asked_amount": 100000, "deal_rate": 0.05,
+            "deal_term_months": 240, "facts": facts, "quote": {"pricing": "instalment_loan"}}
+    said = _text(_record(deal=deal))
+    assert "MUR 200,000" in said and "EUR 200,000" not in said
+    assert "22% of income" in said   # EUR 660 is Rs 33,000 a month, on top of the 10,000
+    assert "EUR, as this deal" in said
+    said = _text(_record(deal={**deal, "currency": "MUR", "home_rate": 1}))
+    assert "repayments move with the exchange rate" in said
