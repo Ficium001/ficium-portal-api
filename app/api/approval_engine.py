@@ -44,6 +44,7 @@ from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.client_tiers import FICIUM_TIERS, BankTiers, bank_tiers, unknown_tiers
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
+from ..core.sections import section_names, unknown_sections
 from ..core.webhooks import queue_event
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -453,6 +454,8 @@ class RuleConditions(BaseModel):
     amount_max: int | float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     risk_tiers: list[Literal["A", "B", "C", "D", "E", "F"]] | None = None
+    # The bank's own sections (db/141), by key.
+    sections: list[str] | None = None
     product_types: list[str] | None = None
     secured: bool | None = None
     tenor_months_max: int | None = Field(default=None, ge=1)
@@ -492,7 +495,7 @@ def _params_from(body: dict, tiers: BankTiers = FICIUM_TIERS) -> doa.EntityParam
     amount = body.get("amount")
     figures: dict[str, Any] = {
         "amount": Decimal(str(amount)) if amount is not None else None,
-        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"),
+        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"), "section": body.get("section"),
         "product_type": body.get("product_type"), "secured": body.get("secured"),
         "tenor_months": body.get("tenor_months"),
     }
@@ -527,6 +530,11 @@ def create_doa_rule(
     if named := body.conditions.risk_tiers:
         with service_session() as svc:
             if why := unknown_tiers(bank_tiers(svc, _institution_id(claims)), named):
+                raise HTTPException(status_code=422, detail=why)
+    if in_sections := body.conditions.sections:
+        with service_session() as svc:
+            names = section_names(svc, _institution_id(claims))
+            if why := unknown_sections(names, in_sections):
                 raise HTTPException(status_code=422, detail=why)
     return _request_change(conn, claims, "approval.rule_add", "doa_rule", None,
                            body.model_dump(mode="json", exclude_none=True))

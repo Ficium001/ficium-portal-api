@@ -8,10 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from ..core.client_tiers import add_tiers
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.live import require_live
+from ..core.sections import for_bank
 from ..core.webhooks import queue_event
 from ..deps import current_claims, require_permission, tenant_conn
 
@@ -81,7 +81,7 @@ def list_requests(
     if not rows:
         return []
     with service_session() as svc:
-        return add_tiers(svc, claims["institution_id"], [_row(r) for r in rows])
+        return for_bank(svc, claims["institution_id"], [_row(r) for r in rows], member=claims.get("member_id"))
 
 # ── GET /marketplace/intelligence ─────────────────────────────────────────────
 _DEMAND_SQL = """

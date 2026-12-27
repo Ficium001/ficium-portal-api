@@ -28,12 +28,12 @@ from sqlalchemy.orm import Session
 
 from ..core.answers import AnswerBody, record_answer
 from ..core.bidding import refusal
-from ..core.client_tiers import add_tiers
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
 from ..core.fees import FeeStructure
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
+from ..core.sections import for_bank
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["bids"])
@@ -189,12 +189,15 @@ _BID_SQL = """
            (mb.request_status = 'accepted' AND mb.status IN ('submitted', 'under_review')) AS on_hold,
            ba.answer_due_at, ba.answer, ba.answer_reason, ba.answered_at, ba.money, ba.money_amount, ba.money_at,
            -- The tier the offer was made under (db/140).
-           CASE WHEN bt.bid_id IS NOT NULL THEN jsonb_build_object('source', bt.source, 'code', bt.code, 'name', bt.name) END AS client_tier
+           CASE WHEN bt.bid_id IS NOT NULL THEN jsonb_build_object('source', bt.source, 'code', bt.code, 'name', bt.name) END AS client_tier,
+           rs.section_name, coalesce(rm.full_name, rm.email) AS looked_after_by
       FROM marketplace.my_bids mb
       LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = mb.id
       LEFT JOIN marketplace.request_client rc ON rc.request_id = mb.request_id
       LEFT JOIN marketplace.bid_acceptance ba ON ba.bid_id = mb.id
       LEFT JOIN marketplace.bid_tier bt ON bt.bid_id = mb.id
+      LEFT JOIN marketplace.request_section rs ON rs.request_id = mb.request_id AND rs.institution_id = mb.institution_id
+      LEFT JOIN institution.member rm ON rm.id = rs.owner_id
 """
 _STAGE = {
     "live": "mb.status IN ('submitted', 'under_review')",
@@ -276,7 +279,7 @@ def workspace(
     to_price = _rows(conn, _TO_PRICE_SQL, iid=iid)
     if to_price:
         with service_session() as svc:
-            to_price = add_tiers(svc, iid, to_price, key="request_id")
+            to_price = for_bank(svc, iid, to_price, key="request_id", member=claims.get("member_id"))
     awaiting = _rows(conn, _AWAITING_SQL, sub=p["sub"])
     return {
         "market": dict(market) if market else None,

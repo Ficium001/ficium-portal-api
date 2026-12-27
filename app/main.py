@@ -40,6 +40,7 @@ from .api.integration import router as integration_router
 from .api.internal_admin import router as internal_admin_router
 from .api.marketplace import router as marketplace_router
 from .api.members import router as members_router
+from .api.net_worth import router as net_worth_router
 from .api.notifications import router as notifications_router
 from .api.offer_flow import router as offer_flow_router
 from .api.offer_setup import router as offer_setup_router
@@ -50,6 +51,7 @@ from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
 from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
+from .api.sections import router as sections_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
 from .api.test_requests import router as test_requests_router
@@ -263,6 +265,8 @@ app.include_router(notifications_router)
 app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
+app.include_router(sections_router)    # who inside the bank gets which request (db/141)
+app.include_router(net_worth_router)    # the bank's own net worth ranges (db/142)
 app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management

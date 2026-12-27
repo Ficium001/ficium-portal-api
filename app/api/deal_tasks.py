@@ -27,9 +27,9 @@ from sqlalchemy.orm import Session
 from ..core import deal_tasks as tasks
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..deps import current_claims, require_module, require_permission
+from ..deps import current_claims, require_module, require_permission, sees_deal
 
-router = APIRouter(tags=["tasks"], dependencies=[Depends(require_module("pipeline"))])
+router = APIRouter(tags=["tasks"], dependencies=[Depends(require_module("pipeline")), Depends(sees_deal)])
 _READS = [Depends(require_permission("inst:pipeline"))]
 _WRITES = [Depends(require_permission("inst:pipeline", write=True))]
 

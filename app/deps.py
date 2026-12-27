@@ -222,6 +222,21 @@ def require_permission(*module_keys: str, write: bool = False):
     return _check
 
 
+def sees_deal(request: Request, claims: dict[str, Any] = Depends(current_claims)) -> None:
+    """Router dependency for a deal's own pages: someone in another section of the bank does not
+    find it (db/141). Those pages read on a service session, where row-level security is off."""
+    pipeline_id = request.path_params.get("pipeline_id")
+    if not pipeline_id:
+        return
+    with service_session() as conn:
+        seen = conn.execute(text("""
+            SELECT institution.member_sees_request(CAST(:me AS uuid), l.request_id)
+              FROM marketplace.loan_pipeline l WHERE l.id::text = :p
+        """), {"me": claims.get("member_id"), "p": pipeline_id}).scalar()
+    if seen is False:
+        raise HTTPException(status_code=404, detail="Deal not found.")
+
+
 def require_scope(scope: str):
     """Dependency factory: the bank API route needs an API key that holds `scope`.
 

@@ -42,11 +42,11 @@ from ...core.booking import (
     record_booking,
     record_closure,
 )
-from ...core.client_tiers import add_tiers
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
 from ...core.fees import FeeStructure
 from ...core.ratelimit import limiter
+from ...core.sections import for_bank
 from ...deps import api_key_claims
 from ..bids import ImproveBody, conditions_text, stored_conditions
 from ..pipeline import complete_deal, documents_gate, queue_stage_changed
@@ -102,7 +102,7 @@ def list_requests(
             params,
         ).mappings().all()
         rows, next_cursor = paged.cut(rows, "created_at", "id")
-        asked = add_tiers(conn, iid, rows)
+        asked = for_bank(conn, iid, rows)
         total = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
             text("SELECT count(*) FROM marketplace.request r "

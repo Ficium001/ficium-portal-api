@@ -46,6 +46,7 @@ Ficium-Signature: t=1764150000,v1=5d2a…
     "allocation_mode": null,
     "test": false,
     "client_tier": { "source": "bank", "code": "B", "name": "Strong" },
+    "section": { "key": "retail", "name": "Retail", "owner": "Anjali Doe" },
     "facts": {
       "product": "personal_loan", "amount": 500000, "term_months": 60, "currency": "MUR",
       "risk_tier": "B", "ficium_score": 71, "kyc_verified": true, "income_verified": false,
@@ -65,10 +66,17 @@ means Ficium does not know it. Possible keys: `product`, `amount`, `term_months`
 `collateral_type`, `ltv_pct`, `risk_appetite`, `investment_horizon`,
 `liquidity_pref`, `target_amount`, `monthly_contribution`.
 
+`net_worth_band` is one of your bank's own ranges (Setup › Client tiers), such as `10M-25M`, `> 50M` or `negative`. The
+figure itself is never sent.
+
 `client_tier` says who sorted the client. `source` is `bank` when your bank set its own tiers
 (Setup › Client tiers), and `code` and `name` are yours; otherwise it is `ficium`, A to D. While your
 own tiers are in use, a client who fits none of them is never bid on automatically, and your engine
 is not asked: a person decides.
+
+`section` is where the request went inside your bank and who looks after it (Setup › Sections); null
+without sections. The key is also in the facts, so a rule can price one section only. A section can
+refuse automatic offers: your engine is then not asked.
 
 `dsr_post_pct` is the client's debt ratio with this loan. With *Rules, then your engine* it is worked
 out at your winning rule's price, interest included. In every other case nobody has named a rate yet,

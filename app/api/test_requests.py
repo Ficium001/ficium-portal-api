@@ -14,11 +14,11 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends
 from sqlalchemy import text
 
 from ..core import autobid_engine, test_requests
-from ..core.client_tiers import add_tiers
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.integration_access import integration_admin
 from ..core.live import require_live
+from ..core.sections import for_bank
 from ..deps import current_claims
 
 router = APIRouter(prefix="/test-requests", tags=["test-requests"], dependencies=[Depends(integration_admin)])
@@ -47,7 +47,7 @@ def list_test_requests(claims: dict[str, Any] = Depends(current_claims)) -> dict
               LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = b.id
               LEFT JOIN marketplace.loan_booking bk ON bk.pipeline_id = lp.id
              WHERE r.test_for = CAST(:i AS uuid) ORDER BY r.created_at DESC LIMIT 200"""), of).mappings().all()
-        tiered = add_tiers(conn, claims["institution_id"], rows)
+        tiered = for_bank(conn, claims["institution_id"], rows)
     return {"available": True, "products": [dict(p) for p in products], "requests": tiered}
 
 

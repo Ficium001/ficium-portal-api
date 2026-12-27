@@ -70,6 +70,8 @@ TIER_LETTERS = ("A", "B", "C", "D", "E", "F")
 FIELDS: dict[str, str] = {
     # the request
     "product": "str",
+    # The bank's own section it went to (db/141). Left out when the bank has none.
+    "section": "str",
     "amount": "num",
     "term_months": "num",
     "currency": "str",
@@ -91,7 +93,8 @@ FIELDS: dict[str, str] = {
     "dsr_post_pct": "num",
     "has_existing_loans": "bool",
     "existing_monthly_repayment": "num",
-    "net_worth_band": "str",
+    # A stand-in just inside the client's range: exact on the bank's own limits only (db/142).
+    "net_worth": "num",
     "affordability_score": "num",
     # borrower
     "age": "num",
@@ -106,6 +109,7 @@ FIELDS: dict[str, str] = {
     "monthly_contribution": "num",
 }
 
+RANGE_OPS = frozenset({"between", "lte", "gte"})
 OPS_BY_KIND: dict[str, frozenset[str]] = {
     "num": frozenset({"eq", "in", "between", "lte", "gte"}),
     "str": frozenset({"eq", "in"}),
@@ -150,6 +154,10 @@ def _check_value(kind: str, field: str, v: Any, path: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def ops_for(field: str) -> frozenset[str]:
+    return RANGE_OPS if field == "net_worth" else OPS_BY_KIND[FIELDS[field]]
+
+
 def _validate_leaf(node: dict[str, Any], path: str) -> None:
     if set(node.keys()) - {"field", "op", "value"}:
         raise RuleValidationError(f"{path}: unexpected keys in condition")
@@ -157,7 +165,7 @@ def _validate_leaf(node: dict[str, Any], path: str) -> None:
     if field not in FIELDS:
         raise RuleValidationError(f"{path}: unknown field {field!r}")
     kind = FIELDS[field]
-    if op not in OPS_BY_KIND[kind]:
+    if op not in ops_for(field):
         raise RuleValidationError(f"{path}: operator {op!r} is not valid for {field}")
 
     if op == "in":
@@ -823,15 +831,19 @@ def select_winning_rule(
 
 def vocabulary(
     tiers: Sequence[str] = RISK_TIERS, tier_names: Mapping[str, str] | None = None,
+    sections: Mapping[str, str] | None = None, net_worth_limits: Sequence[int] = (),
 ) -> dict[str, Any]:
     """What the portal's rule builder offers: fields, operators, enums, and the bank's tiers."""
     return {
         "fields": [
-            {"field": f, "kind": k, "ops": sorted(OPS_BY_KIND[k])} for f, k in FIELDS.items()
+            {"field": f, "kind": k, "ops": sorted(ops_for(f))} for f, k in FIELDS.items()
+            if f != "section" or sections
         ],
         "products": list(PRODUCT_TYPES),
         "risk_tiers": list(tiers),
         "tier_names": dict(tier_names or {}),
+        "sections": dict(sections or {}),
+        "net_worth_limits": list(net_worth_limits),
         "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
         "margin_pct": {"min": -50, "max": 50},
     }
