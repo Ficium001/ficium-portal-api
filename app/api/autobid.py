@@ -66,11 +66,18 @@ from ..core.autobid_rules import (
 )
 from ..core.autobid_templates import TemplateError, starter_rule
 from ..core.bidding import refusal
-from ..core.client_tiers import add_tiers, bank_tiers, tiers_named, unclassified, unknown_tiers
+from ..core.client_tiers import bank_tiers, tiers_named, unclassified, unknown_tiers
 from ..core.counter_offer import BankLimits
 from ..core.db import service_session
 from ..core.entitlements import require_module
 from ..core.problems import Problem
+from ..core.sections import (
+    for_bank,
+    no_automatic_offers,
+    section_names,
+    sections_named,
+    unknown_sections,
+)
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..deps import current_claims, tenant_conn
 
@@ -247,9 +254,12 @@ def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
 
 
 def _know_tiers(svc: Session, institution_id: str, predicate: Any, action: Any) -> None:
-    """A rule can only name tiers the bank has."""
+    """A rule can only name tiers and sections the bank has."""
     if named := tiers_named(predicate, action):
         if why := unknown_tiers(bank_tiers(svc, institution_id), named):
+            raise HTTPException(status_code=422, detail=why)
+    if in_sections := sections_named(predicate):
+        if why := unknown_sections(section_names(svc, institution_id), in_sections):
             raise HTTPException(status_code=422, detail=why)
 
 
@@ -680,7 +690,7 @@ def preview_rule(
         ).mappings().all()
         refs = reference_rates(svc, m.institution_id)
         limits = bank_limits(svc, m.institution_id, [r["product_id"] for r in rows])
-        return _preview(svc, m.institution_id, body, add_tiers(svc, m.institution_id, rows), refs, limits)
+        return _preview(svc, m.institution_id, body, for_bank(svc, m.institution_id, rows), refs, limits)
 
 
 def _client_view(svc: Session, institution_id: str, request_id: str, bid: PricedBid
@@ -704,7 +714,7 @@ def _preview(svc: Session, institution_id: str, body: PreviewRequest, rows: Any,
     sample: list[dict[str, Any]] = []
     matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
-        if unclassified(r["client_tier"]):
+        if unclassified(r["client_tier"]) or no_automatic_offers(r["section"]):
             continue    # as the engine does: a person decides
         facts = build_facts(r)
         limit = limits.get(str(r["product_id"]))
@@ -1005,13 +1015,14 @@ def get_config(
     with service_session() as svc:
         market = _market(svc, m.institution_id)
         tiers = bank_tiers(svc, m.institution_id)
+        sections = section_names(svc, m.institution_id)
     return {
         "config": live,
         "market": market,
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": {**vocabulary(tiers.codes, tiers.names), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
+        "vocabulary": {**vocabulary(tiers.codes, tiers.names, sections), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 
@@ -1360,6 +1371,7 @@ _SAMPLE_REQUEST: dict[str, Any] = {
     "created_at": None,
     "allocation_mode": None,
     "client_tier": {"source": "ficium", "code": "B", "name": None},
+    "section": None,
     "facts": {
         "product": "personal_loan",
         "amount": 500000,

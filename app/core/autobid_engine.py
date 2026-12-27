@@ -49,11 +49,12 @@ from .autobid_rules import (
     select_winning_rule,
 )
 from .bidding import BidInput, BidPlacementError, place_bid
-from .client_tiers import UNCLASSIFIED, add_tiers, unclassified
+from .client_tiers import UNCLASSIFIED, unclassified
 from .config import settings
 from .counter_offer import BankLimits
 from .db import service_session
 from .entitlements import record_usage
+from .sections import for_bank, no_automatic_offers
 
 log = structlog.get_logger(__name__)
 
@@ -345,7 +346,7 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
     iid = str(cfg["institution_id"])
     rid = str(req["id"])
     with service_session() as conn:
-        req = add_tiers(conn, iid, [req])[0]
+        req = for_bank(conn, iid, [req])[0]
     obj = request_object(req)
     facts = obj["facts"]
     base = {
@@ -354,7 +355,10 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
         "config_version": cfg["version"],
         "product": facts.get("product"),
         "client_tier": obj["client_tier"],
+        "section": obj["section"],
     }
+    if why := no_automatic_offers(req["section"]):
+        return Outcome(iid, "no_match", detail={**base, "reason": why})
     if unclassified(req["client_tier"]):
         return Outcome(iid, "no_match", detail={**base, "reason": UNCLASSIFIED})
 

@@ -61,6 +61,7 @@ class Facts(BaseModel):
     amount: float | None = f("Amount asked for.", 250000)
     term_months: int | None = f("Term asked for.", 60)
     currency: str | None = f("Currency of the amount asked for. Income and repayments are in your market's own.", "MUR")
+    section: str | None = f("Key of the section of your bank it went to, if you use sections.", "private")
     risk_tier: str | None = f("The client's tier, A is best: yours if your bank set its own under Setup › Client tiers, "
                               "otherwise Ficium's. Left out if the client fits none.", "B")
     ficium_score: float | None = f("Ficium's score.", 712)
@@ -103,6 +104,15 @@ class ClientTier(BaseModel):
     name: str | None = f("Your name for it.", "Strong")
 
 
+SECTION: dict[str, Any] = {"key": "private", "name": "Private banking", "owner": "Anjali Doe"}
+
+
+class RequestSection(BaseModel):
+    key: str = f("The section's key. It never changes, even if the name does.", "private", ...)
+    name: str = f("Its name.", "Private banking", ...)
+    owner: str | None = f("Who looks after the request. Null: nobody yet.", "Anjali Doe")
+
+
 class OpenRequest(Answer):
     request_id: uuid.UUID = f("The request. You send it back with your bid.", REQUEST, ...)
     product_type: str | None = f("Product type.", "personal_loan")
@@ -113,6 +123,7 @@ class OpenRequest(Answer):
     test: bool = f("Your bank made it to test with. No client did.", False, False)
     allocation_mode: str | None = f("Who splits a mixed portfolio, if it is one.", None, values="client_specified institution_decides")
     client_tier: ClientTier | None = f("The client's tier for your bank.", TIER)
+    section: RequestSection | None = f("Where it went inside your bank, if you use sections.", SECTION)
     facts: Facts = Field(..., description="The client's figures. A fact we do not have is left out.", examples=[_FACTS])
     already_bid: bool = f("Your bank has a bid on it.", False, False)
 

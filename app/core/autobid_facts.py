@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .autobid_rules import FIELDS, RISK_TIERS, TIER_LETTERS
-from .client_tiers import add_tiers
+from .sections import for_bank
 
 # Columns of the projection; the SQL below and build_facts() must agree.
 REQUEST_SQL = """
@@ -80,7 +80,7 @@ def _str(v: Any) -> str | None:
 def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     """Request row (REQUEST_SQL) -> flat facts keyed by the rule vocabulary.
 
-    A row that went through client_tiers.add_tiers carries this bank's `client_tier`: a bank that
+    A row that went through sections.for_bank carries this bank's `client_tier`: a bank that
     sorts clients itself reads its own tier, and none when the client fits none."""
     meta = row.get("metadata") or {}
     params = row.get("params") or {}
@@ -88,6 +88,7 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     own = own if own and own["source"] == "bank" else None
     raw: dict[str, Any] = {
         "product": row.get("product_type"),
+        "section": (row.get("section") or {}).get("key"),
         "amount": row.get("amount"),
         "term_months": row.get("term_months"),
         "currency": row.get("currency"),
@@ -126,6 +127,7 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
     closes = row.get("bid_window_closes_at")
     created = row.get("created_at")
     tier = row.get("client_tier")
+    section = row.get("section")
     return {
         "request_id": str(row["id"]),
         "product_type": row.get("product_type"),
@@ -135,6 +137,7 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "allocation_mode": row.get("allocation_mode"),
         "test": row.get("test_for") is not None,
         "client_tier": {k: tier[k] for k in ("source", "code", "name")} if tier else None,
+        "section": {k: section[k] for k in ("key", "name", "owner")} if section else None,
         "facts": build_facts(row),
     }
 
@@ -162,4 +165,4 @@ def load_request(
     )
     if row is None:
         return None
-    return add_tiers(conn, institution_id, [row])[0] if institution_id else dict(row)
+    return for_bank(conn, institution_id, [row])[0] if institution_id else dict(row)

@@ -35,6 +35,9 @@ class _R:
                  rows: list | None = None) -> None:
         self.row, self._scalar, self.rows = row, scalar, rows or []
 
+    def scalar(self) -> Any:
+        return self._scalar
+
     def first(self) -> Any:
         if self.row is None:
             return None
@@ -83,6 +86,8 @@ class Fake:
     def execute(self, stmt: Any, params: Any = None) -> _R:
         q = str(stmt)
         self.sql.append(q)
+        if "member_sees_request" in q:
+            return _R(scalar=True)
         if "institution.licensed_modules" in q:
             return _R({"modules": ["pipeline"]})
         if ("FROM marketplace.deal_document" in q and "deal_document_act" not in q

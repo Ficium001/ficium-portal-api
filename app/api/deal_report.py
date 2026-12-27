@@ -19,13 +19,13 @@ from sqlalchemy.orm import Session
 from ..core import deal_report
 from ..core.db import service_session
 from ..core.deal_report_pdf import render
-from ..deps import current_claims, may, require_module
+from ..deps import current_claims, may, require_module, sees_deal
 from .approval_engine import _record as record
 from .approval_engine import takes_part
 from .deal_documents import _deal
 
 router = APIRouter(
-    prefix="/pipelines", tags=["deal-report"], dependencies=[Depends(require_module("pipeline"))],
+    prefix="/pipelines", tags=["deal-report"], dependencies=[Depends(require_module("pipeline")), Depends(sees_deal)],
 )
 
 

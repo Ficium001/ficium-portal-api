@@ -45,7 +45,14 @@ from ..core.credit_decision import (
 )
 from ..core.db import service_session
 from ..core.webhooks import queue_event
-from ..deps import current_claims, refuse_viewer, require_module, require_permission, tenant_conn
+from ..deps import (
+    current_claims,
+    refuse_viewer,
+    require_module,
+    require_permission,
+    sees_deal,
+    tenant_conn,
+)
 from .notifications import _write_notification
 
 log = structlog.get_logger()
@@ -56,7 +63,7 @@ log = structlog.get_logger()
 router = APIRouter(
     prefix="/pipelines",
     tags=["pipeline"],
-    dependencies=[Depends(require_module("pipeline"))],
+    dependencies=[Depends(require_module("pipeline")), Depends(sees_deal)],
 )
 _READS = [Depends(require_permission("inst:pipeline"))]
 _WRITES = [Depends(require_permission("inst:pipeline", write=True))]
@@ -564,6 +571,7 @@ def _submit_for_credit_approval(
                cp.code AS product_code, cp.label AS product_label,
                COALESCE(r.currency, cp.currency, 'MUR') AS currency, COALESCE(r.home_rate, 1) AS home_rate,
                institution.client_tier(lp.institution_id, r.id) AS client_tier,
+               rs.section_key, rs.section_name,
                r.params ->> 'collateral_type' AS collateral_type,
                ba.full_name AS borrower_name
         FROM marketplace.loan_pipeline lp
@@ -571,6 +579,8 @@ def _submit_for_credit_approval(
         LEFT JOIN catalog.product cp ON cp.id = r.product_id
         LEFT JOIN marketplace.bid_acceptance ba
                ON ba.request_id = lp.request_id AND ba.institution_id = lp.institution_id
+        LEFT JOIN marketplace.request_section rs
+               ON rs.request_id = lp.request_id AND rs.institution_id = lp.institution_id
         WHERE lp.id = :pid
     """), {"pid": pipeline_id})) or {}
 
@@ -585,6 +595,7 @@ def _submit_for_credit_approval(
     params = doa.facility(
         amount=home_amount,
         currency=deal.get("currency"), risk_tier=tier.get("code"), weakest=tier.get("weakest") or "D",
+                    section=deal.get("section_key"),
         product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
     )
@@ -606,6 +617,7 @@ def _submit_for_credit_approval(
         "currency": deal.get("currency"),
         "risk_tier": tier.get("code"),
         "risk_tier_name": tier.get("name"),
+        "section": deal.get("section_name"),
         "secured": secured,
         "product_code": deal.get("product_code"),
         "product_label": deal.get("product_label"),

@@ -50,6 +50,7 @@ from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
 from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
+from .api.sections import router as sections_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
 from .api.test_requests import router as test_requests_router
@@ -263,6 +264,7 @@ app.include_router(notifications_router)
 app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
+app.include_router(sections_router)    # who inside the bank gets which request (db/141)
 app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management

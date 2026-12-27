@@ -84,7 +84,9 @@ def list_notifications(
         rows = conn.execute(text("""
             SELECT id, kind, title, body, link, read_at, created_at, metadata
             FROM public.portal_notifications
-            WHERE institution_id = :iid AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+            WHERE institution_id = :iid AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
+                   -- About a request of another section: not for this person (db/141).
+                   AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
             ORDER BY created_at DESC
             LIMIT :lim
         """), {"iid": institution_id, "me": claims.get("member_id"), "lim": limit}).mappings().all()
@@ -105,7 +107,9 @@ def unread_count(claims: dict = Depends(current_claims)) -> dict:
             SELECT count(*) AS n
             FROM public.portal_notifications
             WHERE institution_id = :iid AND read_at IS NULL
-              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+              AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
+                   -- About a request of another section: not for this person (db/141).
+                   AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
         """), {"iid": institution_id, "me": claims.get("member_id")}).fetchone()
         return {"unread": row.n if row else 0}
 
@@ -127,7 +131,9 @@ def mark_read(
             UPDATE public.portal_notifications
             SET read_at = now()
             WHERE id = :id AND institution_id = :iid AND read_at IS NULL
-              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+              AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
+                   -- About a request of another section: not for this person (db/141).
+                   AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
         """), {"id": notification_id, "iid": institution_id, "me": claims.get("member_id")})
         conn.commit()
     return {"ok": True}
@@ -147,7 +153,9 @@ def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
             UPDATE public.portal_notifications
             SET read_at = now()
             WHERE institution_id = :iid AND read_at IS NULL
-              AND (member_id IS NULL OR member_id = CAST(:me AS uuid))
+              AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
+                   -- About a request of another section: not for this person (db/141).
+                   AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
             RETURNING id
         """), {"iid": institution_id, "me": claims.get("member_id")}).fetchall()
         conn.commit()

@@ -29,12 +29,19 @@ from ..core.booking import (
     record_closure,
 )
 from ..core.db import service_session
-from ..deps import current_claims, refuse_viewer, require_module, require_permission, tenant_conn
+from ..deps import (
+    current_claims,
+    refuse_viewer,
+    require_module,
+    require_permission,
+    sees_deal,
+    tenant_conn,
+)
 
 router = APIRouter(
     prefix="/pipelines",
     tags=["booking"],
-    dependencies=[Depends(require_module("pipeline"))],
+    dependencies=[Depends(require_module("pipeline")), Depends(sees_deal)],
 )
 _READS = [Depends(require_permission("inst:pipeline", "inst:booking"))]
 

@@ -71,11 +71,30 @@ async def autobid_sweep() -> int | None:
         return None
 
 
+def _run_sections() -> dict[str, int]:
+    with service_session() as conn:
+        done = conn.execute(text("SELECT institution.run_sections()")).scalar()
+        return dict(done or {})
+
+
+async def sections_once() -> dict[str, int] | None:
+    """Requests inside a bank: sort what was missed, tell heads what is late, move it (db/141)."""
+    try:
+        done = await asyncio.to_thread(_run_sections)
+    except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+        log.exception("maintenance_sections_error")
+        return None
+    if any(done.values()):
+        log.info("maintenance_sections", **done)
+    return done
+
+
 async def run_forever(stop: asyncio.Event) -> None:
     log.info("maintenance_started", interval_s=settings.maintenance_interval_s)
     while not stop.is_set():
         await run_once()
         await publish_market_if_due()
+        await sections_once()    # before automatic offers, which read the section
         await autobid_sweep()
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.maintenance_interval_s)

@@ -70,6 +70,8 @@ TIER_LETTERS = ("A", "B", "C", "D", "E", "F")
 FIELDS: dict[str, str] = {
     # the request
     "product": "str",
+    # The bank's own section it went to (db/141). Left out when the bank has none.
+    "section": "str",
     "amount": "num",
     "term_months": "num",
     "currency": "str",
@@ -823,15 +825,18 @@ def select_winning_rule(
 
 def vocabulary(
     tiers: Sequence[str] = RISK_TIERS, tier_names: Mapping[str, str] | None = None,
+    sections: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """What the portal's rule builder offers: fields, operators, enums, and the bank's tiers."""
     return {
         "fields": [
             {"field": f, "kind": k, "ops": sorted(OPS_BY_KIND[k])} for f, k in FIELDS.items()
+            if f != "section" or sections
         ],
         "products": list(PRODUCT_TYPES),
         "risk_tiers": list(tiers),
         "tier_names": dict(tier_names or {}),
+        "sections": dict(sections or {}),
         "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
         "margin_pct": {"min": -50, "max": 50},
     }

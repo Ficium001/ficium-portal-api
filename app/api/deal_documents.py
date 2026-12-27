@@ -32,10 +32,10 @@ from sqlalchemy.orm import Session
 from ..core.aio import run_async
 from ..core.db import service_session
 from ..core.storage import storage_signed_upload_url, storage_signed_url
-from ..deps import current_claims, may, require_module, require_permission
+from ..deps import current_claims, may, require_module, require_permission, sees_deal
 from .pipeline import queue_stage_changed
 
-router = APIRouter(tags=["documents-checklist"], dependencies=[Depends(require_module("pipeline"))])
+router = APIRouter(tags=["documents-checklist"], dependencies=[Depends(require_module("pipeline")), Depends(sees_deal)])
 _READS = [Depends(require_permission("inst:pipeline"))]
 _WRITES = [Depends(require_permission("inst:pipeline", write=True))]
 

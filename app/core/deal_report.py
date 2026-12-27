@@ -53,6 +53,7 @@ _DEAL = text("""
            q.currency::text AS currency, q.home_rate,
            (SELECT c.currency::text FROM catalog.country c WHERE c.code = q.country) AS home_currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata AS facts,
            COALESCE(bt.code, CASE WHEN bt.bid_id IS NULL THEN COALESCE(q.metadata ->> 'risk_tier', q.ficium_risk_tier) END) AS risk_tier,
+           rs.section_name, coalesce(rm.full_name, rm.email) AS looked_after_by,
            bt.source AS tier_source, bt.name AS tier_name, bt.version_no AS tier_version, bt.detail AS tier_detail,
            COALESCE(q.metadata ->> 'risk_score', q.ficium_score::text) AS risk_score,
            b.rate_type, b.fee_structure -> 'quote' AS quote,
@@ -63,6 +64,8 @@ _DEAL = text("""
       JOIN marketplace.request q ON q.id = lp.request_id
       JOIN marketplace.bid b ON b.id = lp.bid_id
       LEFT JOIN marketplace.bid_tier bt ON bt.bid_id = b.id
+      LEFT JOIN marketplace.request_section rs ON rs.request_id = lp.request_id AND rs.institution_id = lp.institution_id
+      LEFT JOIN institution.member rm ON rm.id = rs.owner_id
       LEFT JOIN catalog.product cp ON cp.id = q.product_id
       LEFT JOIN marketplace.bid_acceptance ba ON ba.request_id = lp.request_id AND ba.institution_id = lp.institution_id
       LEFT JOIN marketplace.loan_booking bk ON bk.pipeline_id = lp.id
@@ -388,6 +391,8 @@ def _client(d: Row) -> Section:
 
     add("Purpose", p.get("loan_purpose"), _words)
     add(*_tier(d))
+    add("Section", d.get("section_name"))
+    add("Looked after by", d.get("looked_after_by"))
     add("Risk score", d["risk_score"], lambda v: f"{float(v):g} out of 100")
     add("Work", f.get("employment_status"), lambda v: _words(v) + (
         f", {years:g} years" if (years := number(f.get("years_employed"))) else ""))

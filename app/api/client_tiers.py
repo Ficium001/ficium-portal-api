@@ -110,6 +110,12 @@ def readers(svc: Session, iid: str) -> list[dict[str, Any]]:
     """), {"iid": iid}).mappings().all()
     for r in approvals:
         out[str(r["id"])] = {"kind": "approval", "name": f"#{r['priority']} {r['name']}", "live": True, "tiers": set(r["tiers"])}
+    # Which section a request goes to can depend on the tier too (db/141).
+    policy = svc.execute(text("SELECT institution.live_section_policy(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or {}
+    names = {s["key"]: s["name"] for s in policy.get("sections", [])}
+    for i, rule in enumerate(policy.get("rules", []), 1):
+        if named := {t for c in rule["when"] if c["field"] == "tier" for t in c["value"]}:
+            out[f"rule{i}"] = {"kind": "routing", "name": f"#{i} to {names[rule['section']]}", "live": True, "tiers": named}
     return [{**v, "tiers": sorted(v["tiers"])} for v in out.values()]
 
 
@@ -159,7 +165,8 @@ def _effect(seen: dict[str, Any] | None, rules: list[dict[str, Any]], codes: lis
     elif seen:
         out.append(f"No request for these products in the last {seen['days']} days to try it on.")
     for kind, said in (("automatic_offer", "Automatic offer rules that name tiers and will read these"),
-                       ("approval", "Credit approval rules that name tiers and will read these")):
+                       ("approval", "Credit approval rules that name tiers and will read these"),
+                       ("routing", "Section rules that name tiers and will read these")):
         if names := [r["name"] for r in rules if r["kind"] == kind]:
             out.append(f"{said}: {', '.join(names)}.")
     for r in rules:
