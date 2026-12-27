@@ -60,7 +60,7 @@ class Facts(BaseModel):
     product: str | None = f("Product type.", "personal_loan")
     amount: float | None = f("Amount asked for.", 250000)
     term_months: int | None = f("Term asked for.", 60)
-    currency: str | None = f("Currency of every amount.", "MUR")
+    currency: str | None = f("Currency of the amount asked for. Income and repayments are in your market's own.", "MUR")
     risk_tier: str | None = f("Ficium's risk tier, A is best.", "B")
     ficium_score: float | None = f("Ficium's score.", 712)
     kyc_verified: bool | None = f("Ficium checked who the client is.", True)
@@ -71,6 +71,8 @@ class Facts(BaseModel):
     employment_type: str | None = f("Permanent, contract and so on.", "permanent")
     years_employed: float | None = f("Years in the present job.", 6)
     gross_monthly_income: float | None = f("Income a month before tax.", 85000)
+    income_currency: str | None = f("Currency the client is paid in. If it isn't the loan's, repayments move "
+                                    "with the exchange rate.", "MUR")
     dsr_current_pct: float | None = f("Share of income that goes to debt today, in percent.", 12)
     dsr_post_pct: float | None = f("The same with this loan added, interest included at an example rate.", 18)
     has_existing_loans: bool | None = f("The client has other loans.", True)

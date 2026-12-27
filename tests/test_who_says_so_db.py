@@ -40,3 +40,15 @@ def test_the_new_labels_reach_rules_and_the_api(f: Flow) -> None:
     validate_predicate({"all": [{"field": "product", "op": "eq", "value": "mortgage"}, rule]})
     assert not matches(rule, facts)
     assert matches(rule, {**facts, "income_basis": "checked"})
+
+
+def test_the_currency_of_the_pay_reaches_rules(f: Flow) -> None:
+    got = ingest(f, {"gross_monthly_income": 202800, "income_currency": "EUR", "income_amount": 4000, "income_basis": "told"})
+    assert (got["income_currency"], got["income_amount"], got["gross_monthly_income"]) == ("EUR", 4000, 202800)
+    rule = {"field": "income_currency", "op": "eq", "value": "MUR"}
+    validate_predicate({"all": [{"field": "product", "op": "eq", "value": "mortgage"}, rule]})
+    facts = build_facts({"metadata": got, "params": {}})
+    assert not matches(rule, facts)
+    assert matches({**rule, "value": "EUR"}, facts)
+    # The copy kept for comparison is made the same way.
+    assert "income_currency" in f.w.q("SELECT pg_get_viewdef('integration.v_request_parity'::regclass)")

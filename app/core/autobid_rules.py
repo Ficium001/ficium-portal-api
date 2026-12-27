@@ -82,6 +82,7 @@ FIELDS: dict[str, str] = {
     "employment_type": "str",
     "years_employed": "num",
     "gross_monthly_income": "num",
+    "income_currency": "str",
     # affordability and existing debt
     "dsr_current_pct": "num",
     "dsr_post_pct": "num",
