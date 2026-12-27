@@ -20,7 +20,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .autobid_rules import FIELDS, RISK_TIERS
+from .autobid_rules import FIELDS, RISK_TIERS, TIER_LETTERS
+from .client_tiers import add_tiers
 
 # Columns of the projection; the SQL below and build_facts() must agree.
 REQUEST_SQL = """
@@ -77,15 +78,20 @@ def _str(v: Any) -> str | None:
 
 
 def build_facts(row: dict[str, Any]) -> dict[str, Any]:
-    """Request row (REQUEST_SQL) -> flat facts keyed by the rule vocabulary."""
+    """Request row (REQUEST_SQL) -> flat facts keyed by the rule vocabulary.
+
+    A row that went through client_tiers.add_tiers carries this bank's `client_tier`: a bank that
+    sorts clients itself reads its own tier, and none when the client fits none."""
     meta = row.get("metadata") or {}
     params = row.get("params") or {}
+    own = row.get("client_tier")
+    own = own if own and own["source"] == "bank" else None
     raw: dict[str, Any] = {
         "product": row.get("product_type"),
         "amount": row.get("amount"),
         "term_months": row.get("term_months"),
         "currency": row.get("currency"),
-        "risk_tier": meta.get("risk_tier") or row.get("ficium_risk_tier"),
+        "risk_tier": own["code"] if own else meta.get("risk_tier") or row.get("ficium_risk_tier"),
         "ficium_score": row.get("ficium_score")
         if row.get("ficium_score") is not None
         else meta.get("risk_score"),
@@ -107,7 +113,7 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
             out = _bool(v)
         elif kind == "tier":
             s = _str(v)
-            out = s.upper() if s and s.upper() in RISK_TIERS else None
+            out = s.upper() if s and s.upper() in (TIER_LETTERS if own else RISK_TIERS) else None
         else:
             out = _str(v)
         if out is not None:
@@ -119,6 +125,7 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
     """The JSON a bank receives for one request (decision engine and /v1/requests)."""
     closes = row.get("bid_window_closes_at")
     created = row.get("created_at")
+    tier = row.get("client_tier")
     return {
         "request_id": str(row["id"]),
         "product_type": row.get("product_type"),
@@ -127,15 +134,32 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": created.isoformat() if created else None,
         "allocation_mode": row.get("allocation_mode"),
         "test": row.get("test_for") is not None,
+        "client_tier": {k: tier[k] for k in ("source", "code", "name")} if tier else None,
         "facts": build_facts(row),
     }
 
 
-def load_request(conn: Session, request_id: str) -> dict[str, Any] | None:
+def recent_requests(conn: Session, days: int, limit: int) -> list[str]:
+    """The newest requests the signed-in person can see (row-level security decides). Their
+    figures are then read on a service session, since a tenant one
+    can't use the integration schema."""
+    return [str(r[0]) for r in conn.execute(text("""
+        SELECT r.id FROM marketplace.request r
+         WHERE r.created_at > now() - make_interval(days => :d)
+         ORDER BY r.created_at DESC LIMIT :n
+    """), {"d": days, "n": limit}).fetchall()]
+
+
+def load_request(
+    conn: Session, request_id: str, institution_id: str | None = None,
+) -> dict[str, Any] | None:
+    """The request, and with a bank given, that bank's tier for the client."""
     row = (
         # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
         conn.execute(text(REQUEST_SQL + " WHERE r.id = CAST(:rid AS uuid)"), {"rid": request_id})
         .mappings()
         .first()
     )
-    return dict(row) if row else None
+    if row is None:
+        return None
+    return add_tiers(conn, institution_id, [row])[0] if institution_id else dict(row)

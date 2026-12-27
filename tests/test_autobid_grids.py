@@ -55,7 +55,7 @@ def test_grid_action_is_valid_without_rate_pct() -> None:
         lambda a: a["grid"].update(amount_bands=[100, 500_000, 2_000_000]),   # must start at 0
         lambda a: a["grid"].update(term_bands=[0, 60, 60]),                    # not rising
         lambda a: a["grid"].update(term_bands=[0, 500]),                       # past 480 months
-        lambda a: a["grid"]["rates"].update(E=[[1, 1], [1, 1], [1, 1]]),       # unknown tier
+        lambda a: a["grid"]["rates"].update(G=[[1, 1], [1, 1], [1, 1]]),       # unknown tier
         lambda a: a["grid"]["rates"]["A"].pop(),                               # missing row
         lambda a: a["grid"]["rates"]["A"][0].append(9.0),                      # extra column
         lambda a: a["grid"]["rates"]["B"][0].__setitem__(0, 0),                # 0 % rate

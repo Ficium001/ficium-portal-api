@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from ..core.answers import AnswerBody, record_answer
 from ..core.bidding import refusal
+from ..core.client_tiers import add_tiers
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
 from ..core.fees import FeeStructure
@@ -186,11 +187,14 @@ _BID_SQL = """
            coalesce(ba.full_name, rc.full_name) AS client_name,
            -- The client took another bank's offer and waits for its answer: this one stays open (db/133).
            (mb.request_status = 'accepted' AND mb.status IN ('submitted', 'under_review')) AS on_hold,
-           ba.answer_due_at, ba.answer, ba.answer_reason, ba.answered_at, ba.money, ba.money_amount, ba.money_at
+           ba.answer_due_at, ba.answer, ba.answer_reason, ba.answered_at, ba.money, ba.money_amount, ba.money_at,
+           -- The tier the offer was made under (db/140).
+           CASE WHEN bt.bid_id IS NOT NULL THEN jsonb_build_object('source', bt.source, 'code', bt.code, 'name', bt.name) END AS client_tier
       FROM marketplace.my_bids mb
       LEFT JOIN marketplace.loan_pipeline lp ON lp.bid_id = mb.id
       LEFT JOIN marketplace.request_client rc ON rc.request_id = mb.request_id
       LEFT JOIN marketplace.bid_acceptance ba ON ba.bid_id = mb.id
+      LEFT JOIN marketplace.bid_tier bt ON bt.bid_id = mb.id
 """
 _STAGE = {
     "live": "mb.status IN ('submitted', 'under_review')",
@@ -270,6 +274,9 @@ def workspace(
     decided = c["won"] + c.pop("decided_against")
     market = conn.execute(text(MARKET_SQL), {"iid": iid}).mappings().first()
     to_price = _rows(conn, _TO_PRICE_SQL, iid=iid)
+    if to_price:
+        with service_session() as svc:
+            to_price = add_tiers(svc, iid, to_price, key="request_id")
     awaiting = _rows(conn, _AWAITING_SQL, sub=p["sub"])
     return {
         "market": dict(market) if market else None,

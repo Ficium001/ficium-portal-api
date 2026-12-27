@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from .autobid_rules import RISK_TIERS
+from .autobid_rules import RISK_TIERS, TIER_LETTERS
 
 
 @dataclass(frozen=True)
@@ -46,15 +46,16 @@ def is_secured(product_type: str | None, collateral_type: str | None) -> bool:
 def facility(
     *, amount: Decimal | None, currency: str | None, product_type: str | None,
     tenor_months: int | None, risk_tier: str | None, secured: bool | None,
+    weakest: str = RISK_TIERS[-1],
 ) -> EntityParams:
     """The figures the approval rules look at for a facility: the same for a real deal and for
     the simulator. What nobody knows is read the careful way, so a rule about risk or security
-    is never skipped in silence: no risk tier counts as the weakest, no security as unsecured."""
+    is never skipped in silence: no tier counts as the bank's weakest, no security as unsecured."""
     tier = (risk_tier or "").strip().upper()
     return EntityParams(
         entity_type="facility", amount=amount, currency=currency, product_type=product_type,
         tenor_months=tenor_months, secured=bool(secured),
-        risk_tier=tier if tier in RISK_TIERS else RISK_TIERS[-1],
+        risk_tier=tier if tier in TIER_LETTERS else weakest,
     )
 
 

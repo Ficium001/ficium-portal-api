@@ -204,7 +204,7 @@ def test_the_preview_shows_what_the_client_would_see(f: Flow, monkeypatch: pytes
     def preview() -> dict[str, Any]:
         with bids.service_session() as svc:
             rows = svc.execute(autobid_api.text(REQUEST_SQL + " WHERE r.id = CAST(:r AS uuid)"), {"r": f.w.request}).mappings().all()
-            return autobid_api._preview(svc, f.w.bank, body, rows, {}, {})
+            return autobid_api._preview(svc, f.w.bank, body, autobid_api.add_tiers(svc, f.w.bank, rows), {}, {})
 
     out = preview()
     assert out["would_bid"] == 1 and out["sample"][0]["quote"]["apr"] > 0.0875 and out["sample"][0]["reason"] is None

@@ -167,12 +167,16 @@ GET /v1/requests?product_type=personal_loan&amount_min=50000&limit=20
     "created_at": "2027-01-05T09:12:44Z",
     "updated_at": "2027-01-05T09:12:44Z",
     "allocation_mode": null,
+    "client_tier": {"source": "bank", "code": "B", "name": "Strong"},
     "facts": {"product": "personal_loan", "amount": 250000, "term_months": 60, "currency": "MUR",
               "risk_tier": "B", "ficium_score": 712},
     "already_bid": false
   }]
 }
 ```
+
+`client_tier` is yours when your bank set its own tiers (Setup › Client tiers), otherwise Ficium's.
+`GET /v1/bids` gives the tier each bid was made under; it never changes afterwards.
 
 Then place your bid:
 
