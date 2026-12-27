@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from ..core.client_tiers import add_tiers
 from ..core.config import settings
 from ..core.db import service_session
 from ..core.live import require_live
@@ -23,6 +24,7 @@ def _row(r) -> dict: return dict(r._mapping)
 def list_requests(
     product_type: str | None = Query(default=None),
     conn: Session = Depends(tenant_conn),
+    claims: dict = Depends(current_claims),
 ) -> list[dict]:
     sql = """
         SELECT r.id, r.consumer_ref, r.product_id,
@@ -76,7 +78,10 @@ def list_requests(
     # legitimately returned zero rows (e.g. a product-restricted group with
     # no current matches). Removed rather than "fixed to be scoped" so there
     # is exactly one authorization path to maintain, not two that can drift.
-    return [_row(r) for r in rows]
+    if not rows:
+        return []
+    with service_session() as svc:
+        return add_tiers(svc, claims["institution_id"], [_row(r) for r in rows])
 
 # ── GET /marketplace/intelligence ─────────────────────────────────────────────
 _DEMAND_SQL = """

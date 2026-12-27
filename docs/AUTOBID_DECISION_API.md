@@ -45,6 +45,7 @@ Ficium-Signature: t=1764150000,v1=5d2a…
     "created_at": "2026-11-26T12:00:00+00:00",
     "allocation_mode": null,
     "test": false,
+    "client_tier": { "source": "bank", "code": "B", "name": "Strong" },
     "facts": {
       "product": "personal_loan", "amount": 500000, "term_months": 60, "currency": "MUR",
       "risk_tier": "B", "ficium_score": 71, "kyc_verified": true, "income_verified": false,
@@ -57,12 +58,17 @@ Ficium-Signature: t=1764150000,v1=5d2a…
 
 `facts` holds only what the borrower released and what is present; a missing key
 means Ficium does not know it. Possible keys: `product`, `amount`, `term_months`,
-`currency`, `risk_tier` (A best … D), `ficium_score`, `kyc_verified`,
+`currency`, `risk_tier` (A is best; left out if the client fits none of your tiers), `ficium_score`, `kyc_verified`,
 `income_verified` (somebody checked it), `income_basis` (`told`, `payslip_provided` or `checked`), `employment_status`, `employment_type`, `years_employed`,
 `gross_monthly_income`, `dsr_current_pct`, `dsr_post_pct`, `has_existing_loans`,
 `existing_monthly_repayment`, `net_worth_band`, `affordability_score`, `age`,
 `collateral_type`, `ltv_pct`, `risk_appetite`, `investment_horizon`,
 `liquidity_pref`, `target_amount`, `monthly_contribution`.
+
+`client_tier` says who sorted the client. `source` is `bank` when your bank set its own tiers
+(Setup › Client tiers), and `code` and `name` are yours; otherwise it is `ficium`, A to D. While your
+own tiers are in use, a client who fits none of them is never bid on automatically, and your engine
+is not asked: a person decides.
 
 `dsr_post_pct` is the client's debt ratio with this loan. With *Rules, then your engine* it is worked
 out at your winning rule's price, interest included. In every other case nobody has named a rate yet,

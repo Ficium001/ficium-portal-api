@@ -127,7 +127,7 @@ def test_limits_enforced() -> None:
         {"rate_pct": 0},
         {"rate_pct": 101},
         {"rate_pct": True},
-        {"rate_by_tier": {"E": 5}},
+        {"rate_by_tier": {"G": 5}},
         {"rate_by_tier": {"A": 0}},
         {"rate_by_tier": {}},
         {"rate_type": "tracker"},

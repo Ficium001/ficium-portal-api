@@ -38,7 +38,7 @@ def create_test_request(
         rid = repeat or test_requests.create(conn, iid, body, test_requests.by_key(claims))
         if idempotency_key and not repeat:
             test_requests.keep_key(conn, iid, idempotency_key, body, rid)
-        made = load_request(conn, rid)
+        made = load_request(conn, rid, iid)
         conn.commit()
     assert made is not None
     if not repeat:

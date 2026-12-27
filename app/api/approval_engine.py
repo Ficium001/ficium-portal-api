@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 
 from ..core import doa, four_eyes, offer_gate
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
+from ..core.client_tiers import FICIUM_TIERS, BankTiers, bank_tiers, unknown_tiers
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..core.webhooks import queue_event
@@ -451,7 +452,7 @@ class RuleConditions(BaseModel):
     amount_min: int | float | None = Field(default=None, ge=0)
     amount_max: int | float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
-    risk_tiers: list[Literal["A", "B", "C", "D"]] | None = None
+    risk_tiers: list[Literal["A", "B", "C", "D", "E", "F"]] | None = None
     product_types: list[str] | None = None
     secured: bool | None = None
     tenor_months_max: int | None = Field(default=None, ge=1)
@@ -487,7 +488,7 @@ def _load_rules(conn: Session, entity_type: str) -> list[doa.DoaRule]:
     ]
 
 
-def _params_from(body: dict) -> doa.EntityParams:
+def _params_from(body: dict, tiers: BankTiers = FICIUM_TIERS) -> doa.EntityParams:
     amount = body.get("amount")
     figures: dict[str, Any] = {
         "amount": Decimal(str(amount)) if amount is not None else None,
@@ -496,7 +497,7 @@ def _params_from(body: dict) -> doa.EntityParams:
         "tenor_months": body.get("tenor_months"),
     }
     if body["entity_type"] == "facility":      # read exactly as a real deal is
-        return doa.facility(**figures)
+        return doa.facility(**figures, weakest=tiers.codes[-1])
     return doa.EntityParams(entity_type=body["entity_type"], **figures)
 
 
@@ -523,6 +524,10 @@ def create_doa_rule(
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
+    if named := body.conditions.risk_tiers:
+        with service_session() as svc:
+            if why := unknown_tiers(bank_tiers(svc, _institution_id(claims)), named):
+                raise HTTPException(status_code=422, detail=why)
     return _request_change(conn, claims, "approval.rule_add", "doa_rule", None,
                            body.model_dump(mode="json", exclude_none=True))
 
@@ -536,7 +541,9 @@ def simulate_routing(
     """Dry-run the DoA matrix. Uses the exact evaluator live routing uses."""
     _require_module(claims)
     try:
-        rule = doa.evaluate(_load_rules(conn, body["entity_type"]), _params_from(body))
+        with service_session() as svc:
+            tiers = bank_tiers(svc, claims["institution_id"])
+        rule = doa.evaluate(_load_rules(conn, body["entity_type"]), _params_from(body, tiers))
     except doa.NoMatchingRule as exc:
         raise HTTPException(
             status_code=409,

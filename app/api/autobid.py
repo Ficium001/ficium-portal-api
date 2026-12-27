@@ -48,7 +48,7 @@ from sqlalchemy.orm import Session
 
 from ..core import autobid_decision, four_eyes, sealed
 from ..core.autobid_engine import bank_limits, reference_rates
-from ..core.autobid_facts import REQUEST_SQL, build_facts
+from ..core.autobid_facts import REQUEST_SQL, build_facts, recent_requests
 from ..core.autobid_rules import (
     PRODUCT_TYPES,
     PricedBid,
@@ -66,6 +66,7 @@ from ..core.autobid_rules import (
 )
 from ..core.autobid_templates import TemplateError, starter_rule
 from ..core.bidding import refusal
+from ..core.client_tiers import add_tiers, bank_tiers, tiers_named, unclassified, unknown_tiers
 from ..core.counter_offer import BankLimits
 from ..core.db import service_session
 from ..core.entitlements import require_module
@@ -186,6 +187,7 @@ def _check_product_limits(institution_id: str, predicate: dict[str, Any],
     amount = float(action["amount"]["value"]) if action["amount"]["mode"] == "fixed" else None
     term = int(action["term"]["value"]) if action["term"]["mode"] == "fixed" else None
     with service_session() as svc:
+        _know_tiers(svc, institution_id, predicate, action)
         code = action_reference_code(action)
         refs = reference_rates(svc, institution_id) if code else {}
         if code and code not in refs:
@@ -242,6 +244,13 @@ def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
         validate_guardrails(guardrails)
     except RuleValidationError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+def _know_tiers(svc: Session, institution_id: str, predicate: Any, action: Any) -> None:
+    """A rule can only name tiers the bank has."""
+    if named := tiers_named(predicate, action):
+        if why := unknown_tiers(bank_tiers(svc, institution_id), named):
+            raise HTTPException(status_code=422, detail=why)
 
 
 # ---------------------------------------------------------------------------
@@ -659,23 +668,19 @@ def preview_rule(
         validate_action(body.action)
     except RuleValidationError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    rows = (
-        conn.execute(
-            # constant SQL; the window is bound
-            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-            text(
-                REQUEST_SQL + " WHERE r.home_rate = 1 AND r.created_at > now() - make_interval(days => :d) "
-                "ORDER BY r.created_at DESC LIMIT 500"
-            ),
-            {"d": body.days},
-        )
-        .mappings()
-        .all()
-    )
+    seen = recent_requests(conn, body.days, 500)
     with service_session() as svc:
+        _know_tiers(svc, m.institution_id, body.predicate, body.action)
+        rows = svc.execute(
+            # constant SQL; the ids are bound
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+            text(REQUEST_SQL + " WHERE r.home_rate = 1 AND r.id = ANY (CAST(:ids AS uuid[])) "
+                 "ORDER BY r.created_at DESC"),
+            {"ids": seen},
+        ).mappings().all()
         refs = reference_rates(svc, m.institution_id)
         limits = bank_limits(svc, m.institution_id, [r["product_id"] for r in rows])
-        return _preview(svc, m.institution_id, body, rows, refs, limits)
+        return _preview(svc, m.institution_id, body, add_tiers(svc, m.institution_id, rows), refs, limits)
 
 
 def _client_view(svc: Session, institution_id: str, request_id: str, bid: PricedBid
@@ -699,7 +704,9 @@ def _preview(svc: Session, institution_id: str, body: PreviewRequest, rows: Any,
     sample: list[dict[str, Any]] = []
     matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
-        facts = build_facts(dict(r))
+        if unclassified(r["client_tier"]):
+            continue    # as the engine does: a person decides
+        facts = build_facts(r)
         limit = limits.get(str(r["product_id"]))
         if not matches(body.predicate, facts_at_price(body.action, facts, refs, limit)):
             continue
@@ -721,6 +728,7 @@ def _preview(svc: Session, institution_id: str, body: PreviewRequest, rows: Any,
                     "amount": facts.get("amount"),
                     "term_months": facts.get("term_months"),
                     "risk_tier": facts.get("risk_tier"),
+                    "tier_name": (r["client_tier"] or {}).get("name"),
                     "bid": bid.__dict__ if quote else None,
                     "pricing": pricing.trace or None,
                     "quote": quote,
@@ -764,10 +772,11 @@ def rule_template(
             .mappings()
             .first()
         )
+        tiers = bank_tiers(svc, m.institution_id)
     if row is None or not row["enabled"]:
         raise HTTPException(status_code=409, detail="Your bank isn't licensed for this product.")
     try:
-        return starter_rule(product, dict(row))
+        return starter_rule(product, dict(row), tiers.codes)
     except TemplateError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
 
@@ -995,13 +1004,14 @@ def get_config(
         p["can_approve"] = m.may_approve and not p["mine"]
     with service_session() as svc:
         market = _market(svc, m.institution_id)
+        tiers = bank_tiers(svc, m.institution_id)
     return {
         "config": live,
         "market": market,
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": {**vocabulary(), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
+        "vocabulary": {**vocabulary(tiers.codes, tiers.names), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 
@@ -1349,6 +1359,7 @@ _SAMPLE_REQUEST: dict[str, Any] = {
     "bid_window_closes_at": None,
     "created_at": None,
     "allocation_mode": None,
+    "client_tier": {"source": "ficium", "code": "B", "name": None},
     "facts": {
         "product": "personal_loan",
         "amount": 500000,

@@ -24,6 +24,7 @@ from .api.bids import router as bids_router
 from .api.booking import router as booking_router
 from .api.catalog import router as catalog_router
 from .api.client_contact import router as client_contact_router
+from .api.client_tiers import router as client_tiers_router
 from .api.controls import router as controls_router
 from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
@@ -262,6 +263,7 @@ app.include_router(notifications_router)
 app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
+app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)
 app.include_router(api_keys_router)     # institution API key management
 app.include_router(webhooks_router)     # webhook CRUD + delivery log

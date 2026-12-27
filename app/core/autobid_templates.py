@@ -17,6 +17,7 @@ Every value stays inside the bank's [min_rate, max_rate].
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from .autobid_rules import ANY_TIER, RISK_TIERS
@@ -65,7 +66,9 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return round(min(hi, max(lo, v)) * 20) / 20   # nearest 0.05
 
 
-def starter_rule(product: str, limits: dict[str, Any]) -> dict[str, Any]:
+def starter_rule(
+    product: str, limits: dict[str, Any], tiers: Sequence[str] = RISK_TIERS,
+) -> dict[str, Any]:
     """A draft rule (name, predicate, action, guardrails) for one product.
 
     limits: the product_config row, rates as fractions (0.085 = 8.5 %)."""
@@ -92,8 +95,8 @@ def starter_rule(product: str, limits: dict[str, Any]) -> dict[str, Any]:
         ]
 
     if credit:
-        n = len(RISK_TIERS) - 1
-        rates = {t: row(lo + (hi - lo) * i / n) for i, t in enumerate(RISK_TIERS)}
+        n = max(len(tiers) - 1, 1)
+        rates = {t: row(lo + (hi - lo) * i / n) for i, t in enumerate(tiers)}
     else:
         rates = {ANY_TIER: row((lo + hi) / 2)}
 

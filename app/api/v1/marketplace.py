@@ -42,6 +42,7 @@ from ...core.booking import (
     record_booking,
     record_closure,
 )
+from ...core.client_tiers import add_tiers
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
 from ...core.fees import FeeStructure
@@ -101,6 +102,7 @@ def list_requests(
             params,
         ).mappings().all()
         rows, next_cursor = paged.cut(rows, "created_at", "id")
+        asked = add_tiers(conn, iid, rows)
         total = conn.execute(
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
             text("SELECT count(*) FROM marketplace.request r "
@@ -117,8 +119,8 @@ def list_requests(
         "total": total,
         "limit": paged.limit,
         "next_cursor": next_cursor,
-        "requests": [{**request_object(dict(r)), "updated_at": r["updated_at"], "already_bid": str(r["id"]) in mine}
-                     for r in rows],
+        "requests": [{**request_object(r), "updated_at": r["updated_at"], "already_bid": str(r["id"]) in mine}
+                     for r in asked],
     }
 
 
@@ -155,10 +157,12 @@ def list_bids(
                     marketplace.accept_by(b.id) AS accept_by, b.version, b.closed_reason, r.currency,
                     coalesce(r.params ->> 'app_product_type',
                              integration.app_type_for_product(p.code)) AS product_type,
-                    r.amount AS amount_requested, r.ficium_risk_tier
+                    r.amount AS amount_requested, r.ficium_risk_tier,
+                    CASE WHEN bt.bid_id IS NOT NULL THEN jsonb_build_object('source', bt.source, 'code', bt.code, 'name', bt.name) END AS client_tier
                 FROM marketplace.bid b
                 JOIN marketplace.request r ON r.id = b.request_id
                 JOIN catalog.product p ON p.id = r.product_id
+                LEFT JOIN marketplace.bid_tier bt ON bt.bid_id = b.id
                 WHERE {where} {paged.sql("b.submitted_at", "b.updated_at", "b.id")}
             """),
             params,

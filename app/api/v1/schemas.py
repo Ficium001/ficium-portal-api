@@ -61,7 +61,8 @@ class Facts(BaseModel):
     amount: float | None = f("Amount asked for.", 250000)
     term_months: int | None = f("Term asked for.", 60)
     currency: str | None = f("Currency of the amount asked for. Income and repayments are in your market's own.", "MUR")
-    risk_tier: str | None = f("Ficium's risk tier, A is best.", "B")
+    risk_tier: str | None = f("The client's tier, A is best: yours if your bank set its own under Setup › Client tiers, "
+                              "otherwise Ficium's. Left out if the client fits none.", "B")
     ficium_score: float | None = f("Ficium's score.", 712)
     kyc_verified: bool | None = f("Ficium checked who the client is.", True)
     income_verified: bool | None = f("Somebody checked the income. Not the identity: that is `kyc_verified`.", False)
@@ -93,6 +94,15 @@ _FACTS: dict[str, Any] = {"product": "personal_loan", "amount": 250000, "term_mo
                           "risk_tier": "B", "ficium_score": 712, "gross_monthly_income": 85000}
 
 
+TIER: dict[str, Any] = {"source": "bank", "code": "B", "name": "Strong"}
+
+
+class ClientTier(BaseModel):
+    source: str = f("Who sorted the client: `bank` if your bank set its own tiers, otherwise `ficium`.", "bank", ..., values="bank ficium")
+    code: str | None = f("The tier's letter, A is best. Null: the client fits none of your tiers.", "B")
+    name: str | None = f("Your name for it.", "Strong")
+
+
 class OpenRequest(Answer):
     request_id: uuid.UUID = f("The request. You send it back with your bid.", REQUEST, ...)
     product_type: str | None = f("Product type.", "personal_loan")
@@ -102,6 +112,7 @@ class OpenRequest(Answer):
     updated_at: Time | None = f("When it last changed.", "2027-01-05T09:12:44Z")
     test: bool = f("Your bank made it to test with. No client did.", False, False)
     allocation_mode: str | None = f("Who splits a mixed portfolio, if it is one.", None, values="client_specified institution_decides")
+    client_tier: ClientTier | None = f("The client's tier for your bank.", TIER)
     facts: Facts = Field(..., description="The client's figures. A fact we do not have is left out.", examples=[_FACTS])
     already_bid: bool = f("Your bank has a bid on it.", False, False)
 
@@ -129,6 +140,7 @@ class Bid(Answer):
     counter_reason: str | None = f("Why you offered less than was asked, if you did.", None)
     fee_structure: dict[str, Any] | None = f("Your fees, with `quote`: the instalment, total cost and APR Ficium worked out from them.", {**FEES, "quote": QUOTE})
     ficium_risk_tier: str | None = f("Ficium's risk tier for the request.", "B")
+    client_tier: ClientTier | None = f("The client's tier when you made the bid.", TIER)
     submitted_at: Time = f("When it was placed.", "2027-01-05T10:02:11Z", ...)
     updated_at: Time | None = f("When it last changed.", "2027-01-05T10:02:11Z")
     expires_at: Time | None = f("When the offer lapses.", "2027-02-04T10:02:11Z")

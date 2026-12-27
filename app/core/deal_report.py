@@ -52,7 +52,8 @@ _DEAL = text("""
            cp.label AS product, cp.pricing, ba.full_name AS client,
            q.currency::text AS currency, q.home_rate,
            (SELECT c.currency::text FROM catalog.country c WHERE c.code = q.country) AS home_currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata AS facts,
-           COALESCE(q.metadata ->> 'risk_tier', q.ficium_risk_tier) AS risk_tier,
+           COALESCE(bt.code, CASE WHEN bt.bid_id IS NULL THEN COALESCE(q.metadata ->> 'risk_tier', q.ficium_risk_tier) END) AS risk_tier,
+           bt.source AS tier_source, bt.name AS tier_name, bt.version_no AS tier_version, bt.detail AS tier_detail,
            COALESCE(q.metadata ->> 'risk_score', q.ficium_score::text) AS risk_score,
            b.rate_type, b.fee_structure -> 'quote' AS quote,
            CASE WHEN jsonb_typeof(b.conditions) = 'object' THEN b.conditions ->> 'counter_reason' END AS counter_reason,
@@ -61,6 +62,7 @@ _DEAL = text("""
       JOIN institution.institution i ON i.id = lp.institution_id
       JOIN marketplace.request q ON q.id = lp.request_id
       JOIN marketplace.bid b ON b.id = lp.bid_id
+      LEFT JOIN marketplace.bid_tier bt ON bt.bid_id = b.id
       LEFT JOIN catalog.product cp ON cp.id = q.product_id
       LEFT JOIN marketplace.bid_acceptance ba ON ba.request_id = lp.request_id AND ba.institution_id = lp.institution_id
       LEFT JOIN marketplace.loan_booking bk ON bk.pipeline_id = lp.id
@@ -359,6 +361,17 @@ def _terms(d: Row) -> Section:
                    table=Table(["", "Asked", "Offered"], rows, [0.3, 0.3, 0.4]))
 
 
+def _tier(d: Row) -> tuple[str, str | None]:
+    """The tier the offer was made under, frozen then (db/140)."""
+    if d.get("tier_source") != "bank":
+        return "Risk tier", d["risk_tier"]
+    if not (d.get("tier_detail") or {}).get("covered"):
+        return "Client tier", None
+    if not d["risk_tier"]:
+        return "Client tier", f"In none of your tiers (version {d['tier_version']})"
+    return "Client tier", f"{d['tier_name']} ({d['risk_tier']}, version {d['tier_version']})"
+
+
 def _client(d: Row) -> Section:
     f, p = d["facts"] or {}, d["params"] or {}
     # What the client earns and repays is in the market's own currency, whatever the deal is in.
@@ -374,7 +387,7 @@ def _client(d: Row) -> Section:
             out.append((label, str(value)))
 
     add("Purpose", p.get("loan_purpose"), _words)
-    add("Risk tier", d["risk_tier"])
+    add(*_tier(d))
     add("Risk score", d["risk_score"], lambda v: f"{float(v):g} out of 100")
     add("Work", f.get("employment_status"), lambda v: _words(v) + (
         f", {years:g} years" if (years := number(f.get("years_employed"))) else ""))

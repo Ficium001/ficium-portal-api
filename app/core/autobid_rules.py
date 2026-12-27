@@ -27,7 +27,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypeGuard
@@ -63,6 +63,9 @@ PRODUCT_TYPES = (
     "mixed_portfolio",
 )
 RISK_TIERS = ("A", "B", "C", "D")
+"""Ficium's own tiers: what a bank reads until it sets its own (db/140, core/client_tiers.py)."""
+TIER_LETTERS = ("A", "B", "C", "D", "E", "F")
+"""Every letter a tier can have. That the bank has the tier is checked where a rule is saved."""
 
 FIELDS: dict[str, str] = {
     # the request
@@ -133,8 +136,8 @@ def _check_value(kind: str, field: str, v: Any, path: str) -> None:
         if not isinstance(v, bool):
             raise RuleValidationError(f"{path}: {field} needs true or false")
     elif kind == "tier":
-        if v not in RISK_TIERS:
-            raise RuleValidationError(f"{path}: risk tier must be one of {', '.join(RISK_TIERS)}")
+        if v not in TIER_LETTERS:
+            raise RuleValidationError(f"{path}: tier must be one of {', '.join(TIER_LETTERS)}")
     else:
         if not isinstance(v, str) or not v.strip() or len(v) > MAX_STR_LEN:
             raise RuleValidationError(f"{path}: {field} needs text of 1-{MAX_STR_LEN} characters")
@@ -252,6 +255,16 @@ def action_reference_code(action: dict[str, Any]) -> str | None:
     return str(ref["code"]) if ref else None
 
 
+def conditions_in(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every single condition of a predicate, whatever group it is in."""
+    if "not" in node:
+        return conditions_in(node["not"])
+    for key in ("all", "any"):
+        if key in node:
+            return [c for sub in node[key] for c in conditions_in(sub)]
+    return [node]
+
+
 def _mentions(node: dict[str, Any], field: str) -> bool:
     if "all" in node:
         return any(_mentions(s, field) for s in node["all"])
@@ -345,10 +358,10 @@ def _validate_grid(grid: Any, ok: Any, what: str) -> None:
         raise RuleValidationError("grid.rates must have at least one row set")
     if ANY_TIER in rates:
         if len(rates) != 1:
-            raise RuleValidationError(f"grid.rates uses either {ANY_TIER} or risk tiers, not both")
-    elif set(rates) - set(RISK_TIERS):
+            raise RuleValidationError(f"grid.rates uses either {ANY_TIER} or tiers, not both")
+    elif set(rates) - set(TIER_LETTERS):
         raise RuleValidationError(
-            f"grid.rates keys must be risk tiers {', '.join(RISK_TIERS)} (or {ANY_TIER} alone)")
+            f"grid.rates keys must be tiers {', '.join(TIER_LETTERS)} (or {ANY_TIER} alone)")
     n_a, n_t = len(grid["amount_bands"]), len(grid["term_bands"])
     priced = 0
     for tier, rows in rates.items():
@@ -405,8 +418,8 @@ def validate_action(action: Any) -> None:
             raise RuleValidationError(f"rate_pct must be {what}")
     tiers = action.get("rate_by_tier")
     if tiers is not None:
-        if not isinstance(tiers, dict) or not tiers or set(tiers) - set(RISK_TIERS):
-            raise RuleValidationError(f"rate_by_tier keys must be {', '.join(RISK_TIERS)}")
+        if not isinstance(tiers, dict) or not tiers or set(tiers) - set(TIER_LETTERS):
+            raise RuleValidationError(f"rate_by_tier keys must be {', '.join(TIER_LETTERS)}")
         if not all(ok(v) for v in tiers.values()):
             raise RuleValidationError(f"every rate_by_tier value must be {what}")
     if action["rate_type"] not in ("fixed", "variable"):
@@ -485,7 +498,7 @@ def validate_guardrails(guardrails: Any) -> None:
 
 
 def _tier_rank(t: Any) -> int | None:
-    return RISK_TIERS.index(t) if t in RISK_TIERS else None
+    return TIER_LETTERS.index(t) if t in TIER_LETTERS else None
 
 
 def _eval_leaf(node: dict[str, Any], facts: dict[str, Any]) -> bool | None:
@@ -723,7 +736,7 @@ def _price_at(
     if grid:
         row_key = ANY_TIER if ANY_TIER in grid["rates"] else tier
         if row_key not in grid["rates"]:
-            why = ("the request has no risk tier" if tier is None
+            why = ("the client is in no tier" if tier is None
                    else f"the grid has no row for tier {tier}")
             return Pricing(None, why, declined=tier is not None)
         ai = band_index(grid["amount_bands"], amount)
@@ -808,14 +821,17 @@ def select_winning_rule(
     return min(matching, key=lambda c: (c.priority, c.approved_at, c.rule_id))
 
 
-def vocabulary() -> dict[str, Any]:
-    """What the portal's rule builder offers: fields, their operators, enums."""
+def vocabulary(
+    tiers: Sequence[str] = RISK_TIERS, tier_names: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """What the portal's rule builder offers: fields, operators, enums, and the bank's tiers."""
     return {
         "fields": [
             {"field": f, "kind": k, "ops": sorted(OPS_BY_KIND[k])} for f, k in FIELDS.items()
         ],
         "products": list(PRODUCT_TYPES),
-        "risk_tiers": list(RISK_TIERS),
+        "risk_tiers": list(tiers),
+        "tier_names": dict(tier_names or {}),
         "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
         "margin_pct": {"min": -50, "max": 50},
     }

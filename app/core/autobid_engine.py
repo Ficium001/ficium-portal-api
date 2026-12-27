@@ -49,6 +49,7 @@ from .autobid_rules import (
     select_winning_rule,
 )
 from .bidding import BidInput, BidPlacementError, place_bid
+from .client_tiers import UNCLASSIFIED, add_tiers, unclassified
 from .config import settings
 from .counter_offer import BankLimits
 from .db import service_session
@@ -343,6 +344,8 @@ def _ids(rule: dict[str, Any] | None) -> dict[str, Any]:
 def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> Outcome:
     iid = str(cfg["institution_id"])
     rid = str(req["id"])
+    with service_session() as conn:
+        req = add_tiers(conn, iid, [req])[0]
     obj = request_object(req)
     facts = obj["facts"]
     base = {
@@ -350,7 +353,10 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
         "approval_mode": cfg["approval_mode"],
         "config_version": cfg["version"],
         "product": facts.get("product"),
+        "client_tier": obj["client_tier"],
     }
+    if unclassified(req["client_tier"]):
+        return Outcome(iid, "no_match", detail={**base, "reason": UNCLASSIFIED})
 
     with service_session() as conn:
         ok, missing = _can_bid(conn, iid)

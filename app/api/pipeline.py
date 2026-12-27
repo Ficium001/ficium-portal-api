@@ -563,7 +563,7 @@ def _submit_for_credit_approval(
                UPPER(LEFT(lp.consumer_id::text, 8)) AS consumer_ref,
                cp.code AS product_code, cp.label AS product_label,
                COALESCE(r.currency, cp.currency, 'MUR') AS currency, COALESCE(r.home_rate, 1) AS home_rate,
-               COALESCE(r.metadata ->> 'risk_tier', r.ficium_risk_tier) AS risk_tier,
+               institution.client_tier(lp.institution_id, r.id) AS client_tier,
                r.params ->> 'collateral_type' AS collateral_type,
                ba.full_name AS borrower_name
         FROM marketplace.loan_pipeline lp
@@ -575,6 +575,8 @@ def _submit_for_credit_approval(
     """), {"pid": pipeline_id})) or {}
 
     secured = doa.is_secured(deal.get("product_code"), deal.get("collateral_type"))
+    # The approval rules are written in the bank's tiers of today, so the client is read in those too.
+    tier = deal.get("client_tier") or {}
     # The approval rules' amounts are in the bank's own currency.
     home_amount = (
         Decimal(str(deal["deal_amount"])) * Decimal(str(deal.get("home_rate") or 1))
@@ -582,7 +584,7 @@ def _submit_for_credit_approval(
     )
     params = doa.facility(
         amount=home_amount,
-        currency=deal.get("currency"), risk_tier=deal.get("risk_tier"),
+        currency=deal.get("currency"), risk_tier=tier.get("code"), weakest=tier.get("weakest") or "D",
         product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
     )
@@ -602,7 +604,8 @@ def _submit_for_credit_approval(
         "rate": float(deal["deal_rate"]) if deal.get("deal_rate") is not None else None,
         "term_months": deal.get("deal_term_months"),
         "currency": deal.get("currency"),
-        "risk_tier": deal.get("risk_tier"),
+        "risk_tier": tier.get("code"),
+        "risk_tier_name": tier.get("name"),
         "secured": secured,
         "product_code": deal.get("product_code"),
         "product_label": deal.get("product_label"),

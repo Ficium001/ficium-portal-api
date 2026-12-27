@@ -159,7 +159,7 @@ def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
         """), {"bid": str(bid_id), "iid": iid}).mappings().first()
         if found is None:
             raise HTTPException(status_code=404, detail="No accepted bid of yours with this id.")
-        asked = load_request(conn, str(found["request_id"]))
+        asked = load_request(conn, str(found["request_id"]), iid)
         # Before the answer: if this cannot be written, nothing is told.
         conn.execute(text("""
             INSERT INTO audit.event (actor_type, actor_ip, institution_id, action, resource_type, resource_id, outcome, metadata)
