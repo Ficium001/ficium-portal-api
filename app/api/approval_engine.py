@@ -766,7 +766,7 @@ def approval_analytics(
     """)).fetchall()
     lost = conn.execute(text("""
         SELECT count(*) AS deals_lost,
-               COALESCE(sum((entity_snapshot->>'amount')::numeric), 0) AS amount_lost
+               COALESCE(sum(coalesce(entity_snapshot->>'home_amount', entity_snapshot->>'amount')::numeric), 0) AS amount_lost
         FROM institution.approval_instance
         WHERE status = 'withdrawn' AND withdraw_reason = 'market_expired'
     """)).fetchone()

@@ -78,7 +78,10 @@ _ELIGIBLE_SQL = """
        AND institution.home_market(c.institution_id) =
            (SELECT r.country FROM marketplace.request r WHERE r.id = CAST(:rid AS uuid)
              -- A test request is its own bank's only (db/129).
-             AND (r.test_for IS NULL OR r.test_for = c.institution_id))
+             AND (r.test_for IS NULL OR r.test_for = c.institution_id)
+             -- Rules, rate grids and daily amounts are priced for the bank's own currency.
+             -- A request in another one is for a person (db/138).
+             AND r.home_rate = 1)
        -- product_codes picks what goes to the bank's own decision engine. In rules mode the
        -- rules name their products, so it does not apply (the portal hides it there).
        AND (c.decision_mode = 'rules' OR c.product_codes IS NULL

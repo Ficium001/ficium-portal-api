@@ -29,7 +29,7 @@ def list_requests(
                p.code    AS product_code,
                p.label   AS product_label,
                pf.label  AS product_family_label,
-               r.country, r.currency, r.amount, r.term_months,
+               r.country, r.currency, r.home_rate, r.amount, r.term_months,
                r.params, r.metadata, r.status, r.allocation_mode,
                r.bid_window_opens_at, r.bid_window_closes_at,
                r.source, r.created_at,
