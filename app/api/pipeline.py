@@ -595,7 +595,7 @@ def _submit_for_credit_approval(
     params = doa.facility(
         amount=home_amount,
         currency=deal.get("currency"), risk_tier=tier.get("code"), weakest=tier.get("weakest") or "D",
-                    section=deal.get("section_key"),
+        section=deal.get("section_key"),
         product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
     )

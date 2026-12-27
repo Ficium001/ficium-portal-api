@@ -495,7 +495,7 @@ def _params_from(body: dict, tiers: BankTiers = FICIUM_TIERS) -> doa.EntityParam
     amount = body.get("amount")
     figures: dict[str, Any] = {
         "amount": Decimal(str(amount)) if amount is not None else None,
-        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"),
+        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"), "section": body.get("section"),
         "product_type": body.get("product_type"), "secured": body.get("secured"),
         "tenor_months": body.get("tenor_months"),
     }
