@@ -531,7 +531,7 @@ def quote(
         conn.execute(
             text("""
         SELECT r.id, r.bid_window_closes_at, r.params ->> 'max_rate' AS max_rate, r.amount,
-               r.product_id, r.metadata
+               r.product_id, r.metadata, r.home_rate
           FROM marketplace.request r
          WHERE r.id = coalesce(CAST(:rid AS uuid),
                                (SELECT b.request_id FROM marketplace.bid b WHERE b.id = CAST(:bid AS uuid)))"""),
@@ -627,18 +627,19 @@ def _share(body: QuoteBody, req: Any, terms: Any) -> float | None:
     q = (terms or {}).get("quote") or {}
     if q.get("pricing") != "instalment_loan":
         return None
+    home = float(req["home_rate"])  # income is in the bank's own currency
     return repayment_share(
-        amount=body.amount_offered,
+        amount=body.amount_offered * home,
         rate=body.rate,
         term=body.term_months,
-        monthly_fees=float(q.get("monthly_fees") or 0),
+        monthly_fees=float(q.get("monthly_fees") or 0) * home,
         facts=req["metadata"] or {},
     )
 
 
 def _eligible(body: QuoteBody, req: Any, limits: Any, terms: Any) -> dict[str, Any] | None:
     """The most this client qualifies for at these terms, when that is less than they asked."""
-    if limits is None:
+    if limits is None or req["home_rate"] != 1:  # the suggestion is worked out in the bank's own currency
         return None
     q = (terms or {}).get("quote") or {}
 

@@ -68,8 +68,8 @@ def list_requests(
     paged: Paged,
     claims: dict[str, Any] = Depends(api_key_claims),
     product_type: str | None = Query(default=None, max_length=40, description="Only this product.", examples=["personal_loan"]),
-    amount_min: float | None = Query(default=None, description="Only this amount or more.", examples=[50000]),
-    amount_max: float | None = Query(default=None, description="Only this amount or less.", examples=[500000]),
+    amount_min: float | None = Query(default=None, description="Only this amount or more, in your own currency.", examples=[50000]),
+    amount_max: float | None = Query(default=None, description="Only this amount or less, in your own currency.", examples=[500000]),
 ) -> dict[str, Any]:
     """
     The client requests you can bid on now: your products, your market, still open, and not
@@ -88,8 +88,8 @@ def list_requests(
                            WHERE d.request_id = r.id AND d.institution_id = CAST(:iid AS uuid))
           AND (CAST(:pt AS text) IS NULL OR coalesce(r.params ->> 'app_product_type',
                integration.app_type_for_product(p.code)) = CAST(:pt AS text))
-          AND (CAST(:amin AS numeric) IS NULL OR r.amount >= CAST(:amin AS numeric))
-          AND (CAST(:amax AS numeric) IS NULL OR r.amount <= CAST(:amax AS numeric))
+          AND (CAST(:amin AS numeric) IS NULL OR r.amount * r.home_rate >= CAST(:amin AS numeric))
+          AND (CAST(:amax AS numeric) IS NULL OR r.amount * r.home_rate <= CAST(:amax AS numeric))
           AND (CAST(:since AS timestamptz) IS NULL OR r.updated_at >= :since)
     """
     params: dict[str, Any] = {"iid": iid, "pt": product_type, "amin": amount_min,
@@ -577,7 +577,7 @@ def analytics_summary(
     claims: dict[str, Any] = Depends(api_key_claims),
     days: int = Query(default=30, ge=1, le=365, description="How many days back.", examples=[30]),
 ) -> dict[str, Any]:
-    """Your bids and deals over a period, counted and averaged."""
+    """Your bids and deals over a period, counted and averaged. Amounts are in your own currency."""
     iid = claims["institution_id"]
 
     with _svc() as conn:
@@ -585,17 +585,17 @@ def analytics_summary(
             text("""
                 SELECT
                     COUNT(*)                                        AS total_bids,
-                    COUNT(*) FILTER (WHERE status = 'accepted')    AS accepted_bids,
-                    COUNT(*) FILTER (WHERE status = 'rejected')    AS rejected_bids,
-                    COUNT(*) FILTER (WHERE status IN ('submitted', 'under_review')) AS pending_bids,
-                    COUNT(*) FILTER (WHERE status = 'expired')     AS expired_bids,
-                    COUNT(*) FILTER (WHERE status = 'withdrawn')   AS withdrawn_bids,
-                    AVG(rate)                                       AS avg_rate,
-                    AVG(amount_offered)                             AS avg_amount,
-                    SUM(amount_offered) FILTER (WHERE status='accepted') AS total_accepted_value
-                FROM marketplace.bid
-                WHERE institution_id = CAST(:iid AS uuid)
-                  AND submitted_at >= now() - CAST(:days || ' days' AS interval)
+                    COUNT(*) FILTER (WHERE b.status = 'accepted')    AS accepted_bids,
+                    COUNT(*) FILTER (WHERE b.status = 'rejected')    AS rejected_bids,
+                    COUNT(*) FILTER (WHERE b.status IN ('submitted', 'under_review')) AS pending_bids,
+                    COUNT(*) FILTER (WHERE b.status = 'expired')     AS expired_bids,
+                    COUNT(*) FILTER (WHERE b.status = 'withdrawn')   AS withdrawn_bids,
+                    AVG(b.rate)                                       AS avg_rate,
+                    AVG(b.amount_offered * r.home_rate)                             AS avg_amount,
+                    SUM(b.amount_offered * r.home_rate) FILTER (WHERE b.status='accepted') AS total_accepted_value
+                FROM marketplace.bid b JOIN marketplace.request r ON r.id = b.request_id
+                WHERE b.institution_id = CAST(:iid AS uuid)
+                  AND b.submitted_at >= now() - CAST(:days || ' days' AS interval)
             """),
             {"iid": iid, "days": days},
         ).fetchone()
@@ -604,15 +604,15 @@ def analytics_summary(
             text("""
                 SELECT
                     COUNT(*)                                           AS total_pipelines,
-                    COUNT(*) FILTER (WHERE status = 'completed')      AS completed_pipelines,
-                    COUNT(*) FILTER (WHERE status = 'active')         AS active_pipelines,
-                    AVG(deal_amount)                                   AS avg_deal_amount,
-                    AVG(deal_rate)                                     AS avg_deal_rate,
-                    AVG(EXTRACT(EPOCH FROM (completed_at - started_at))/86400)
-                        FILTER (WHERE status = 'completed')           AS avg_completion_days
-                FROM marketplace.loan_pipeline
-                WHERE institution_id = CAST(:iid AS uuid)
-                  AND started_at >= now() - CAST(:days || ' days' AS interval)
+                    COUNT(*) FILTER (WHERE lp.status = 'completed')      AS completed_pipelines,
+                    COUNT(*) FILTER (WHERE lp.status = 'active')         AS active_pipelines,
+                    AVG(lp.deal_amount * coalesce(r.home_rate, 1))                                   AS avg_deal_amount,
+                    AVG(lp.deal_rate)                                     AS avg_deal_rate,
+                    AVG(EXTRACT(EPOCH FROM (lp.completed_at - lp.started_at))/86400)
+                        FILTER (WHERE lp.status = 'completed')           AS avg_completion_days
+                FROM marketplace.loan_pipeline lp LEFT JOIN marketplace.request r ON r.id = lp.request_id
+                WHERE lp.institution_id = CAST(:iid AS uuid)
+                  AND lp.started_at >= now() - CAST(:days || ' days' AS interval)
             """),
             {"iid": iid, "days": days},
         ).fetchone()

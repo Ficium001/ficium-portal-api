@@ -222,10 +222,11 @@ def place_bid(conn: Session, bid: BidInput) -> BidResult:
         problem = conn.execute(
             text("""
                 SELECT marketplace.bid_limit_problem(
-                    CAST(:iid AS uuid), CAST(:pid AS uuid), :rate, :amount, :term) AS p
+                    CAST(:iid AS uuid), CAST(:pid AS uuid), :rate, :amount, :term,
+                    (SELECT home_rate FROM marketplace.request WHERE id = CAST(:rid AS uuid))) AS p
             """),
             {"iid": bid.institution_id, "pid": str(req.product_id), "rate": bid.rate,
-             "amount": bid.amount_offered, "term": bid.term_months},
+             "amount": bid.amount_offered, "term": bid.term_months, "rid": bid.request_id},
         ).scalar()
         if problem:
             raise BidPlacementError(422, f"Outside your product limits: {problem}.")

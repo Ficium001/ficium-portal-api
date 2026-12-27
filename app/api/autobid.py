@@ -664,7 +664,7 @@ def preview_rule(
             # constant SQL; the window is bound
             # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
             text(
-                REQUEST_SQL + " WHERE r.created_at > now() - make_interval(days => :d) "
+                REQUEST_SQL + " WHERE r.home_rate = 1 AND r.created_at > now() - make_interval(days => :d) "
                 "ORDER BY r.created_at DESC LIMIT 500"
             ),
             {"d": body.days},

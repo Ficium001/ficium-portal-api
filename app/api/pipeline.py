@@ -141,6 +141,7 @@ def list_pipelines(
             -- anonymised consumer ref (first 8 chars of anon UUID)
             UPPER(LEFT(lp.consumer_id::text, 8))           AS consumer_ref,
             cp.label                                        AS product_label,
+            (SELECT r.currency FROM marketplace.request r WHERE r.id = lp.request_id) AS currency,
             lp.deal_amount,
             lp.deal_rate,
             lp.deal_term_months,
@@ -208,6 +209,7 @@ def get_pipeline(
             lp.request_id,
             lp.bid_id,
             lp.status,
+            (SELECT r.currency FROM marketplace.request r WHERE r.id = lp.request_id) AS currency,
             lp.deal_amount,
             lp.deal_rate,
             lp.deal_term_months,
@@ -560,7 +562,7 @@ def _submit_for_credit_approval(
         SELECT lp.deal_amount, lp.deal_rate, lp.deal_term_months,
                UPPER(LEFT(lp.consumer_id::text, 8)) AS consumer_ref,
                cp.code AS product_code, cp.label AS product_label,
-               COALESCE(r.currency, cp.currency, 'MUR') AS currency,
+               COALESCE(r.currency, cp.currency, 'MUR') AS currency, COALESCE(r.home_rate, 1) AS home_rate,
                COALESCE(r.metadata ->> 'risk_tier', r.ficium_risk_tier) AS risk_tier,
                r.params ->> 'collateral_type' AS collateral_type,
                ba.full_name AS borrower_name
@@ -573,8 +575,13 @@ def _submit_for_credit_approval(
     """), {"pid": pipeline_id})) or {}
 
     secured = doa.is_secured(deal.get("product_code"), deal.get("collateral_type"))
+    # The approval rules' amounts are in the bank's own currency.
+    home_amount = (
+        Decimal(str(deal["deal_amount"])) * Decimal(str(deal.get("home_rate") or 1))
+        if deal.get("deal_amount") is not None else None
+    )
     params = doa.facility(
-        amount=Decimal(str(deal["deal_amount"])) if deal.get("deal_amount") is not None else None,
+        amount=home_amount,
         currency=deal.get("currency"), risk_tier=deal.get("risk_tier"),
         product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
@@ -591,6 +598,7 @@ def _submit_for_credit_approval(
     snapshot = {
         "pipeline_id": pipeline_id,
         "amount": float(deal["deal_amount"]) if deal.get("deal_amount") is not None else None,
+        "home_amount": float(home_amount) if home_amount is not None else None,
         "rate": float(deal["deal_rate"]) if deal.get("deal_rate") is not None else None,
         "term_months": deal.get("deal_term_months"),
         "currency": deal.get("currency"),
