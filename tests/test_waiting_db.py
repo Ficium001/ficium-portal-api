@@ -306,6 +306,13 @@ def test_the_badge_and_the_report_say_whose_move_it_is(c: tuple[Flow, str], monk
     monkeypatch.setattr(portal_badges, "_institution_modules", lambda _: {"pipeline"})
     assert _ok(x.as_(x.w.sam).http.get("/portal/badges"))["my_steps"] == 0
     with x.role("postgres", None) as s:
-        assert deal_report.standing(deal_report.read(s, x.w.bank, pid)).waiting_for == "the client"
+        said = deal_report.standing(deal_report.read(s, x.w.bank, pid))
+    assert said.waiting_for == "the client" and said.due is None and "The deadline has stopped" in said.headline
+    q = _question(x, pid, "sam", "office", stage_id=_id(x, pid, "Client file"))
+    for who in ("the client, and Office", "the client"):
+        with x.role("postgres", None) as s:
+            assert deal_report.standing(deal_report.read(s, x.w.bank, pid)).waiting_for == who
+        if who != "the client":
+            _ok(_reply(x, "office", q, "Yes"))
     _sent(x, pid, "Payslips")
     assert _ok(x.as_(x.w.sam).http.get("/portal/badges"))["my_steps"] == 1

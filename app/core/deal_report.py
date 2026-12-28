@@ -76,6 +76,7 @@ _STAGES = text("""
            d.label, d.approval_route, d.decision_source, d.sla_hours,
            timezone(i.timezone, psi.started_at) AS started_at, timezone(i.timezone, psi.submitted_at) AS submitted_at,
            timezone(i.timezone, psi.completed_at) AS completed_at, timezone(i.timezone, marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused)) AS due_at,
+           psi.client_since IS NOT NULL AND psi.client_paused AS clock_stopped,
            psi.approval_instance_id, coalesce(nullif(btrim(o.full_name), ''), o.email) AS owner, marketplace.left_out(psi.id) IS NOT NULL AS left_out,
            institution.department_of(institution.live_departments(i.id), coalesce(psi.department_key, d.department_key)) ->> 'name' AS department,
            institution.user_display_name(i.id, psi.submitted_by) AS submitted_by,
@@ -223,7 +224,7 @@ def _holding(r: Record, stage: Row, year: int) -> list[str]:
 
 def _with(r: Record, about: Callable[[Row], bool]) -> str | None:
     """Who has an open task about it."""
-    return listed(sorted({t["assignee_name"] for t in r.tasks if t["status"] == "open" and about(t)})) or None
+    return listed(sorted({t["assignee_name"] for t in r.tasks if t["status"] == "open" and t.get("turn") != "asker" and about(t)})) or None
 
 
 def _who(r: Record, stage: Row) -> str | None:
@@ -236,12 +237,13 @@ def _who(r: Record, stage: Row) -> str | None:
             return f"a checker in {stage['department']}"
         return f"a second person{f' (not {stage["submitted_by"]})' if stage['submitted_by'] else ''}"
     its_own = {d["id"] for d in r.documents if d["stage_def_id"] == stage["stage_def_id"]}
-    if given := _with(r, lambda t: t["stage_id"] == stage["id"] or t["document_id"] in its_own):
-        return given
+    given = _with(r, lambda t: t["stage_id"] == stage["id"] or t["document_id"] in its_own)
     papers = _open_documents(r, stage)
     for giver, name in (("borrower", "the client"), ("third_party", "a third party")):
         if papers and all(d["provided_by"] == giver and d["status"] in ("required", "rejected") for d in papers):
-            return name
+            return f"{name}, and {given}" if given else name
+    if given:
+        return given
     return stage["owner"] or (f"someone in {stage['department']}" if stage["department"] else None)
 
 
@@ -292,14 +294,14 @@ def standing(r: Record) -> Standing:
         said = f"under way since {begun}. It can be sent for credit approval now."
     else:
         said = f"under way since {begun}. Nothing is missing, so it can be finished now."
-    when = "" if stage["due_at"] is None else (
+    when = "" if stage["due_at"] is None else " The deadline has stopped until the client answers." if stage["clock_stopped"] and not late else (
         f" It was due on {day(stage['due_at'], year)}." if late else f" Due on {day(stage['due_at'], year)}.")
     holding += [f"{s['label']} runs at the same time{f', with {w}' if (w := _who(r, s)) else ''}{', and is late' if s['due_at'] and s['due_at'] < d['now'] else ''}."
                 for s in needed[at + 1:] if s["status"] in ("active", "awaiting_approval")]
     following = next((s["label"] for s in needed[at + 1:] if s["status"] == "pending"), None)
     return Standing(
         headline=f"{stage['label']}: {said}{when}", tone="late" if late else "waiting" if waits else "going", since=since.date(),
-        due=stage["due_at"].date() if stage["due_at"] else None, waiting_for=who, holding=holding, then=following, **reached)
+        due=stage["due_at"].date() if stage["due_at"] and (late or not stage["clock_stopped"]) else None, waiting_for=who, holding=holding, then=following, **reached)
 
 
 # ── The whole report ─────────────────────────────────────────────────────────

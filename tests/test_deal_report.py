@@ -26,7 +26,7 @@ def _stage(n: int, status: str = "pending", **more: Any) -> dict[str, Any]:
             "rejection_reason": None, "approval_route": n == 1, "decision_source": "external" if n == 1 else None,
             "sla_hours": 72, "started_at": None, "submitted_at": None, "completed_at": None, "due_at": None,
             "approval_instance_id": None, "submitted_by": None, "approved_by": None, "owner": None,
-            "department": None, "left_out": False, **more}
+            "department": None, "left_out": False, "clock_stopped": False, **more}
 
 
 def _document(name: str, n: int, status: str = "required", by: str = "borrower", **more: Any) -> dict[str, Any]:
@@ -84,7 +84,7 @@ def test_the_person_a_task_names_comes_first() -> None:
     record = _record(documents=[paper], tasks=[
         _task("Sha", stage_id=IDS[0]), _task("Kis", document_id=paper["id"]), _task("Kis", stage_id=IDS[0]),
         _task("Bo", stage_id=IDS[2]), _task("Cy"), _task("Di", stage_id=IDS[0], status="done")])
-    assert standing(record).waiting_for == "Kis and Sha"
+    assert standing(record).waiting_for == "the client, and Kis and Sha"
 
 
 def test_late_or_due() -> None:
