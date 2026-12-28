@@ -8,7 +8,7 @@
 --   1. institution.department_policy: the bank's departments, one row per approved version (departments.policy_set, two people).
 --        {"departments": [{"key": "legal", "name": "Legal",
 --                          "people": [member ids], "checkers": [member ids], "heads": [member ids],
---                          "give": "head" | "open" | "turn" | "least"}],      turn and least: with the SECTIONS add-on
+--                          "give": "head" | "open" | "turn" | "least"}],      turn, least: shared by itself
 --         "reassign": "heads" | "checkers",      checkers: they may give a step to someone else too
 --         "see":      "all" | "theirs"}          theirs: a deal is seen by who has or had a step of it, and by who made the offer
 --   2. A step of a workflow has: a department; whether it runs at the same time as the step before it (alongside); and when it
@@ -22,7 +22,15 @@
 --      and everything after it: those are taken again. Not once the client has a letter to sign.
 --   6. marketplace.step_event: every step of a step, who and why. run_steps(): tells about late steps, replaces who has left.
 --
+--   7. An add-on: entitlements.module DEPARTMENTS, given to a bank in the admin site. It opens "inst:departments". Workflows, the
+--      progress bar and sending back stay in every package. If it ends, what is set up goes on, unchanged; the heads give out the work.
+--
 -- Loans, savings and investments alike: a workflow belongs to a product. The API before this one runs on it as before.
+
+INSERT INTO entitlements.module (module_code, name, description, billing_model, portal_module) VALUES
+  ('DEPARTMENTS', 'Departments', 'Gives each step of a deal to a department and a person, with checkers, sharing of work and results.', 'flat', 'inst:departments');
+UPDATE institution.system_group SET module_permissions = array_append(module_permissions, 'inst:departments')
+ WHERE slug = 'institution_admin' AND NOT 'inst:departments' = ANY (module_permissions);
 
 -- 1. Tables ------------------------------------------------------------------------
 CREATE TABLE institution.department_policy (
@@ -237,7 +245,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
         FROM s CROSS JOIN LATERAL (SELECT x::uuid AS id, i FROM jsonb_array_elements_text(s.dept -> 'people') WITH ORDINALITY o(x, i)) w
         CROSS JOIN LATERAL (SELECT max(o.owned_at) AS last_at, count(*) FILTER (WHERE o.status IN ('active', 'awaiting_approval')) AS waiting
                               FROM marketplace.pipeline_stage_instance o WHERE o.owner_id = w.id) h
-       WHERE s.dept ->> 'give' IN ('turn', 'least') AND 'inst:sections' = ANY (institution.licensed_modules(s.institution_id)))
+       WHERE s.dept ->> 'give' IN ('turn', 'least') AND 'inst:departments' = ANY (institution.licensed_modules(s.institution_id)))
   SELECT who.id FROM who, s
    WHERE s.dept IS NOT NULL AND who.id IS NOT NULL AND who.id IS DISTINCT FROM p_not AND institution.in_department(s.dept, who.id)
      AND institution.can_work_on(who.id, s.pipeline_id) AND NOT institution.is_away(who.id)
@@ -645,7 +653,6 @@ BEGIN
       IF NOT coalesce(d ->> 'give' IN ('head', 'open', 'turn', 'least'), false) THEN RETURN t || ': choose how its work is shared.'; END IF;
       IF d ->> 'give' IN ('turn', 'least') THEN
         IF d -> 'people' = '[]' THEN RETURN t || ': add the people who share the work.'; END IF;
-        IF NOT 'inst:sections' = ANY (institution.licensed_modules(p_institution)) THEN RETURN t || ': sharing by itself is part of Sections and routing. Ask Ficium to add it, or let the head give out the work.'; END IF;
       END IF;
     END LOOP;
   END IF;
@@ -690,6 +697,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE pol jsonb := nullif(a.payload -> 'policy', 'null'); v_problem text; v_last integer;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended('departments:' || a.institution_id, 0));
+  IF pol IS NOT NULL AND NOT 'inst:departments' = ANY (institution.licensed_modules(a.institution_id)) THEN
+    RAISE EXCEPTION 'DEPARTMENTS_REFUSED: Departments are not part of your package. Ask Ficium to add them.'; END IF;
   v_problem := institution.departments_problem(a.institution_id, pol);
   IF v_problem IS NOT NULL THEN RAISE EXCEPTION 'DEPARTMENTS_REFUSED: %', v_problem; END IF;
   SELECT max(version_no) INTO v_last FROM institution.department_policy WHERE institution_id = a.institution_id;
@@ -698,7 +707,7 @@ BEGIN
   INSERT INTO institution.department_policy (institution_id, version_no, policy, via_action_id) VALUES (a.institution_id, coalesce(v_last, 0) + 1, pol, a.id);
 END $$;
 INSERT INTO governance.four_eyes_catalog (category, label, screen, default_on, locked, locked_reason, maker_module, sort_order)
-VALUES ('departments.policy_set', 'Change departments', 'Setup › Departments', true, true, 'It decides who works on a deal and who checks it, so it always needs a second person.', 'inst:pipeline', 47);
+VALUES ('departments.policy_set', 'Change departments', 'Setup › Departments', true, true, 'It decides who works on a deal and who checks it, so it always needs a second person.', 'inst:departments', 47);
 
 -- 11. The steps of a workflow -----------------------------------------------------------------------
 /** What is wrong with the departments, the order or the conditions of these steps, or null. */

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from app import maintenance
+from app import deps, maintenance
 from app.api import deal_documents, departments, pipeline_templates
 from app.core import bank_emails, deal_report, offer_gate
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
@@ -34,7 +34,15 @@ def x(t: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:
 
     for m in (departments, pipeline_templates, deal_documents):
         monkeypatch.setattr(m, "service_session", bids.service_session)
+    _add_on(t)
     return t
+
+
+def _add_on(x: Flow, status: str = "active") -> None:
+    x.w.q("RESET ROLE")
+    x.w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, status) VALUES (%s, 'DEPARTMENTS', %s) "
+          "ON CONFLICT (institution_id, module_code) DO UPDATE SET status = excluded.status", x.w.bank, status)
+    deps._modules_cache.clear()
 
 
 def _dept(key: str, name: str, staff: list[str], heads: list[str], **over: Any) -> dict[str, Any]:
@@ -120,7 +128,7 @@ def loan(x: Flow) -> tuple[Flow, str]:
 def test_two_people_set_departments_up_and_read_all_of_it(x: Flow) -> None:
     w = x.w
     start = _ok(x.as_(w.maker).http.get(URL))
-    assert start["live"] is None and start["sharing"] and [k["name"] for k in start["starter"]["departments"]][:2] == ["Sales", "Credit risk"]
+    assert start["live"] is None and [k["name"] for k in start["starter"]["departments"]][:2] == ["Sales", "Credit risk"]
     asked = _ok(x.as_(w.maker).http.put(URL, json={"policy": _policy(x)}))
     assert _shown(x, asked)["Legal"][1] == "Legal. Heads: Head. People: Ravi, Rita. Given in turn"
     _refused(x.as_(w.checker).http.put(URL, json={"policy": _policy(x)}), 409, "already waits")
@@ -151,22 +159,29 @@ def test_a_set_up_that_cannot_work_is_refused_in_words(x: Flow, change: Any, why
     _refused(x.as_(x.w.maker).http.put(URL, json={"policy": p}), 422, why)
 
 
-def test_departments_are_for_every_bank_and_sharing_is_the_add_on(x: Flow) -> None:
-    _licence(x, "suspended")
-    _refused(x.as_(x.w.maker).http.put(URL, json={"policy": _policy(x)}), 422, "part of Sections and routing")
-    plain = _policy(x)
-    for k in plain["departments"]:
-        k["give"] = "head"
-    _live(x, plain)
+def test_without_the_add_on_there_is_nothing_to_set(x: Flow) -> None:
+    w = x.w
+    asked = _ok(x.as_(w.maker).http.put(URL, json={"policy": _policy(x)}))
+    _add_on(x, "suspended")
+    _refused(_approve(x, "checker", asked), 409, "not part of your package")
+    for call in (x.as_(w.maker).http.get(URL), x.as_(w.maker).http.put(URL, json={"policy": _policy(x)}), x.as_(w.maker).http.get(URL + "/history")):
+        assert call.status_code == 403
+    assert _ok(x.as_(w.maker).http.get(URL + "/mine"))["on"] is False
 
 
-def test_when_the_add_on_ends_the_head_gives_out_the_work(loan: tuple[Flow, str]) -> None:
-    x, _ = loan
+def test_the_sections_add_on_is_not_needed(x: Flow) -> None:
     _licence(x, "suspended")
-    x.w.q("UPDATE marketplace.pipeline_stage_instance SET owner_id = NULL")
-    x.w.q("DELETE FROM marketplace.request_section")
-    x.w.q("SELECT marketplace.run_steps()")
-    assert x.w.q("SELECT count(*) FROM marketplace.pipeline_stage_instance WHERE owner_id IS NOT NULL") == 0
+    _live(x, _policy(x))
+
+
+def test_when_the_add_on_ends_deals_go_on_and_the_head_gives_out_the_work(loan: tuple[Flow, str]) -> None:
+    x, pid = loan
+    _add_on(x, "suspended")
+    _refused(_do(x, "rita", pid, "Client file", "advance"), 403, "Sam in Sales has this step")
+    _ok(_do(x, "sam", pid, "Client file", "advance"))
+    _ok(_credit(x, pid))
+    assert _at(x, pid)["Offer letter"] == ("active", None), "not shared by itself any more"
+    _ok(_do(x, "head", pid, "Offer letter", "owner", what="give", member_id=x.w.rita))
 
 
 @pytest.mark.parametrize(("change", "why"), [

@@ -1,6 +1,6 @@
 # ruff: noqa: E501  (SQL and message text)
 # =============================================================================
-# ficium-portal-api — Departments (db/143): who works on the steps of a deal
+# ficium-portal-api — Departments (db/143, add-on DEPARTMENTS): who works on the steps of a deal
 #
 #   Setting up (administrators; the change is approved by a second person)
 #   GET  /institution/departments            the set-up, a change that waits, choices
@@ -11,6 +11,7 @@
 #   GET  /institution/departments/mine       my departments; heads see who has what and who is away
 #   GET  /institution/departments/results    how long each department and person takes
 #
+# Setting up needs the DEPARTMENTS add-on. The rest does not: if it ends, what is set up goes on.
 # Which department does which step is in Deal workflows (pipeline_templates.py). Taking, giving and
 # sending back a step is on the deal (pipeline.py). Being away: PUT /institution/sections/away.
 # =============================================================================
@@ -27,11 +28,12 @@ from sqlalchemy.orm import Session
 from ..core import four_eyes
 from ..core.db import service_session
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..deps import _institution_modules, current_claims, require_module, tenant_conn
+from ..deps import current_claims, require_module, tenant_conn
 
 router = APIRouter(prefix="/institution/departments", tags=["departments"], dependencies=[Depends(require_module("pipeline"))])
 
 CATEGORY = "departments.policy_set"
+_ADD_ON = [Depends(require_module("inst:departments"))]
 
 
 class Department(BaseModel):
@@ -117,7 +119,7 @@ def _starter(me: str) -> dict[str, Any]:
             "reassign": "heads", "see": "all"}
 
 
-@router.get("")
+@router.get("", dependencies=_ADD_ON)
 def get_departments(claims: dict[str, Any] = Depends(current_claims)) -> dict[str, Any]:
     iid = _iid(claims)
     _admin(claims)
@@ -131,12 +133,10 @@ def get_departments(claims: dict[str, Any] = Depends(current_claims)) -> dict[st
         return {
             "live": live if live["policy"] else None, "pending": _pending(svc, iid), "people": _people(svc, iid),
             "starter": _starter(str(claims.get("member_id"))), "used_by": [dict(u) for u in used],
-            # Sharing by itself comes with the Sections add-on.
-            "sharing": "inst:sections" in _institution_modules(iid),
         }
 
 
-@router.get("/history")
+@router.get("/history", dependencies=_ADD_ON)
 def departments_history(claims: dict[str, Any] = Depends(current_claims)) -> list[dict[str, Any]]:
     iid = _iid(claims)
     _admin(claims)
@@ -150,7 +150,7 @@ def departments_history(claims: dict[str, Any] = Depends(current_claims)) -> lis
         """), {"iid": iid}).mappings().all()]
 
 
-@router.put("")
+@router.put("", dependencies=_ADD_ON)
 def set_departments(
     body: Annotated[ChangeBody, Body()],
     claims: dict[str, Any] = Depends(current_claims),

@@ -1337,4 +1337,8 @@ ALTER TABLE marketplace.credit_decision DROP COLUMN superseded_at;
 ALTER TABLE marketplace.pipeline_stage_instance DROP COLUMN department_key, DROP COLUMN owner_id, DROP COLUMN owned_at, DROP COLUMN late_told_at, DROP COLUMN skipped_because;
 DROP INDEX marketplace.pipeline_stage_instance_open_idx;
 ALTER TABLE institution.pipeline_stage_def DROP COLUMN department_key, DROP COLUMN alongside, DROP COLUMN only_when;
+UPDATE institution.system_group SET module_permissions = array_remove(module_permissions, 'inst:departments');
+DELETE FROM entitlements.usage_event WHERE module_code = 'DEPARTMENTS';
+DELETE FROM entitlements.institution_entitlement WHERE module_code = 'DEPARTMENTS';
+DELETE FROM entitlements.module WHERE module_code = 'DEPARTMENTS';
 DELETE FROM ops.schema_migration WHERE filename = '143_departments.sql';
