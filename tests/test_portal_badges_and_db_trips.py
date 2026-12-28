@@ -166,7 +166,7 @@ def test_own_pending_items_do_not_count_as_needing_me() -> None:
 
 def test_every_list_gets_all_it_needs() -> None:
     """Called in-process, a list gets no value from FastAPI: what a badge leaves out arrives as a
-    `Depends` or `Query` object, the count fails, and the badge is empty (the open requests, db/140)."""
+    `Depends` or `Query` object, the count fails, and the badge is empty."""
     seen, missing = 0, []
     for call in ast.walk(ast.parse(inspect.getsource(portal_badges))):
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
@@ -176,8 +176,9 @@ def test_every_list_gets_all_it_needs() -> None:
         if not (inspect.ismodule(module) and module.__name__.startswith("app.api.")):
             continue
         seen += 1
-        params = list(inspect.signature(getattr(module, call.func.attr)).parameters.values())
-        given = {p.name for p in params[:len(call.args)]} | {k.arg for k in call.keywords}
+        params = [*inspect.signature(getattr(module, call.func.attr)).parameters.values()]
+        given = {p.name for p in params[:len(call.args)]}
+        given |= {k.arg for k in call.keywords}
         missing += [f"{call.func.attr}({p.name})" for p in params if p.name not in given
                     and type(p.default).__module__.startswith("fastapi")]
     assert seen >= 8 and missing == []
