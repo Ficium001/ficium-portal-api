@@ -202,9 +202,6 @@ def test_only_administrators_set_it_up(t: Flow) -> None:
     (lambda p, w: p["rules"][0].update(when=[]), "1 to 12 conditions"),
     (lambda p, w: p["rules"][0].update(when=[_c("product", "in", ["spaceship"])]), "choose from the list"),
     (lambda p, w: p["rules"][0].update(when=[_c("age", "gte", 60)]), "unknown condition"),
-    (lambda p, w: p.update(hours={"days": [8], "from": "08:00", "to": "16:00"}), "days you work"),
-    (lambda p, w: p.update(hours={"days": [1], "from": "16:00", "to": "08:00"}), "an hour or more"),
-    (lambda p, w: p.update(hours={"days": [1], "from": "08:00", "to": "16:00", "closed": ["2027-02-30"]}), "is not a date"),
 ])
 def test_a_set_up_that_cannot_work_is_refused_in_words(t: Flow, change: Any, why: str) -> None:
     p = _policy(t)

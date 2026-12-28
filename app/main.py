@@ -61,6 +61,7 @@ from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.v1.unknown import router as v1_unknown_router
 from .api.webhooks import router as webhooks_router
+from .api.work_calendar import router as work_calendar_router
 from .core import api_traffic, approval_outbox, call_log, cell, problems, sealed, webhooks
 from .core.config import settings
 from .core.db import close_pool, init_pool
@@ -270,6 +271,7 @@ app.include_router(reference_rates_router)
 app.include_router(sections_router)    # who inside the bank gets which request (db/141)
 app.include_router(departments_router) # who inside the bank works on a deal (db/143)
 app.include_router(client_wait_router) # while a deal waits for the client (db/144)
+app.include_router(work_calendar_router) # when the bank works (db/145)
 app.include_router(net_worth_router)    # the bank's own net worth ranges (db/142)
 app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)

@@ -158,13 +158,13 @@ def list_pipelines(
             psd.stage_key                                   AS current_stage_key,
             psi_cur.status                                  AS current_stage_status,
             psi_cur.id                                      AS current_stage_instance_id,
-            marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused) AS current_sla_due_at,
+            marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused, lp.institution_id) AS current_sla_due_at,
             -- progress counts
             (SELECT COUNT(*) FROM marketplace.pipeline_stage_instance x
              WHERE x.pipeline_id = lp.id AND x.status = 'completed')::int AS stages_completed,
             -- SLA breached if active and past due
             (psi_cur.sla_due_at IS NOT NULL
-             AND marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused) < now()
+             AND marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused, lp.institution_id) < now()
              AND psi_cur.status NOT IN ('completed','skipped'))            AS sla_breached,
             -- booked in the bank's core system (db/025)
             EXISTS (SELECT 1 FROM marketplace.loan_booking b
@@ -264,7 +264,7 @@ def get_pipeline(
             psi.approved_at,
             psi.started_at,
             psi.completed_at,
-            marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused) AS sla_due_at,
+            marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused, CAST(:iid AS uuid)) AS sla_due_at,
             marketplace.step_waiting(psi.id) AS waiting,
             psi.updated_at,
             -- from stage def
@@ -292,7 +292,7 @@ def get_pipeline(
             psd.sla_hours,
             -- SLA breach flag
             (psi.sla_due_at IS NOT NULL
-             AND marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused) < now()
+             AND marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused, CAST(:iid AS uuid)) < now()
              AND psi.status NOT IN ('completed','skipped'))  AS sla_breached,
             psd.alongside,
             marketplace.left_out(psi.id) AS left_out,

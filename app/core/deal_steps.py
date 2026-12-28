@@ -92,7 +92,7 @@ def steps_of(conn: Session, institution_id: str, member_id: str | None, deals: l
                                    ELSE to_jsonb(w.work ->> 'department_key' IS NOT NULL AND w.work @> '{"checker": true, "worked": false}') END) ORDER BY x.position)
                    FROM marketplace.pipeline_stage_instance x JOIN institution.pipeline_stage_def d ON d.id = x.stage_def_id
                    CROSS JOIN LATERAL (SELECT marketplace.step_work(CAST(:me AS uuid), x.id) AS work) w
-                   CROSS JOIN LATERAL (SELECT marketplace.due_now(x.sla_due_at, x.client_since, x.client_paused) AS due) t
+                   CROSS JOIN LATERAL (SELECT marketplace.due_now(x.sla_due_at, x.client_since, x.client_paused, l.institution_id) AS due) t
                   WHERE x.pipeline_id = l.id AND l.status = 'active' AND x.status IN ('active', 'awaiting_approval')), '[]'::jsonb) AS open
           FROM marketplace.loan_pipeline l WHERE l.id = ANY (CAST(:ids AS uuid[])) AND l.institution_id = CAST(:iid AS uuid)
     """), {"ids": deals, "iid": institution_id, "me": member_id}).fetchall()} if deals else {}
