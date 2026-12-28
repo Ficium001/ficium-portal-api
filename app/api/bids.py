@@ -184,7 +184,8 @@ _BID_SQL = """
                     WHERE d.request_id = mb.request_id)
            -- Items shared from posting (db/113): visible while the request runs.
            OR rc.request_id IS NOT NULL AS identity_disclosed,
-           coalesce(ba.full_name, rc.full_name) AS client_name,
+           coalesce(marketplace.client_names(ba.full_name, ba.co_applicants), rc.full_name) AS client_name,
+           (SELECT q.metadata ? 'co_applicants' FROM marketplace.request q WHERE q.id = mb.request_id) AS joint,
            -- The client took another bank's offer and waits for its answer: this one stays open (db/133).
            (mb.request_status = 'accepted' AND mb.status IN ('submitted', 'under_review')) AS on_hold,
            ba.answer_due_at, ba.answer, ba.answer_reason, ba.answered_at, ba.money, ba.money_amount, ba.money_at,
@@ -206,7 +207,7 @@ _STAGE = {
 }
 
 _TO_PRICE_SQL = """
-    SELECT r.id AS request_id, r.consumer_ref, rc.full_name AS client_name, p.code AS product_code, p.label AS product_label, p.pricing,
+    SELECT r.id AS request_id, r.consumer_ref, rc.full_name AS client_name, r.metadata ? 'co_applicants' AS joint, p.code AS product_code, p.label AS product_label, p.pricing,
            r.amount, r.currency, r.term_months, r.params ->> 'max_rate' AS max_rate, r.ficium_risk_tier,
            r.bid_window_closes_at, r.created_at,
            (pc.product_id IS NOT NULL) AS licensed

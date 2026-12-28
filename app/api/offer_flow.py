@@ -81,6 +81,9 @@ def _readiness(conn: Session, iid: str, pipeline_id: str) -> dict:
             "The borrower's name and email are not on this deal yet. They are "
             "revealed when the borrower accepts your bid."
         )
+    for other in borrower.get("others", []):
+        if not other["email"]:
+            blockers.append(f"{other['name']} is on this deal too and has no email address, so they can't sign here.")
     if not templates:
         blockers.append(
             "There is no approved offer template. Install the standard one, or "
@@ -91,7 +94,8 @@ def _readiness(conn: Session, iid: str, pipeline_id: str) -> dict:
         "ready": not blockers,
         "blockers": blockers,
         "approval": {"state": approval.state, "message": approval.message},
-        "borrower": {"name": borrower.get("name", ""), "email": borrower.get("email", "")},
+        "borrower": {"name": borrower.get("name", ""), "email": borrower.get("email", ""),
+                     "others": borrower.get("others", [])},
         "templates": templates,
         "default_template_id": templates[0]["id"] if templates else None,
         "already_sent": int(live.n if live else 0),

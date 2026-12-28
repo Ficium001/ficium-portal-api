@@ -20,7 +20,8 @@ def for_bank(
     member: str | None = None,
 ) -> list[dict[str, Any]]:
     """The rows as this bank reads them: its tier for the client, the client's net worth in its own
-    ranges (db/142), its section and who has the request. With a member,
+    ranges (db/142), the figures it reads when several people ask (db/148), its section and who
+    has the request. With a member,
     also what that person may do with it."""
     out = add_tiers(conn, institution_id, rows, key)
     ids = sorted({str(r[key]) for r in out})
@@ -28,12 +29,14 @@ def for_bank(
     if ids:
         found = {str(r[0]): r for r in conn.execute(text("""
             SELECT x.id, institution.request_section(CAST(:iid AS uuid), CAST(:me AS uuid), x.id),
-                   institution.net_worth_facts(CAST(:iid AS uuid), x.id)
+                   institution.net_worth_facts(CAST(:iid AS uuid), x.id),
+                   institution.joint_facts(CAST(:iid AS uuid), x.id)
               FROM unnest(CAST(:ids AS uuid[])) AS x(id)
         """), {"iid": institution_id, "me": member, "ids": ids}).fetchall()}
     for r in out:
         seen = found.get(str(r[key]))
         r["section"] = seen[1] if seen else None
+        r["joint_facts"] = seen[3] if seen else None
         worth = seen[2] if seen else {}
         r["net_worth"] = worth.get("net_worth")
         if worth and isinstance(r.get("metadata"), dict):

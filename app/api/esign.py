@@ -224,13 +224,21 @@ def create_envelope(
     doc = run_async(_storage_download, body["document_path"])
     doc_hash = hashlib.sha256(doc).hexdigest()
 
+    # Everyone who asked for the deal signs it. Read here, not taken from the page.
+    others = offer_gate.deal_borrower(conn, iid, body["entity_id"]).get("others", [])
+    if any(not o["email"] for o in others):
+        raise HTTPException(status_code=409, detail="Someone on this deal has no email address, so they can't sign here.")
+    tokens = [_new_token() for _ in others]
+
     b_raw, b_hash = _new_token()
     c_raw, c_hash = _new_token()
     signers = [
         {"party": "borrower", "sign_order": 1,
          "display_name": body["borrower_name"], "email": body["borrower_email"],
          "user_ref": str(body.get("borrower_ref") or ""), "token_sha256": b_hash},
-        {"party": "institution", "sign_order": 2,
+        *({"party": "borrower", "sign_order": n, "display_name": o["name"], "email": o["email"], "user_ref": "",
+           "token_sha256": t[1]} for n, (o, t) in enumerate(zip(others, tokens, strict=True), 2)),
+        {"party": "institution", "sign_order": len(others) + 2,
          "display_name": body["countersigner_name"], "email": body["countersigner_email"],
          "user_ref": str(body["countersigner_ref"]), "token_sha256": c_hash},
     ]
@@ -266,7 +274,7 @@ def create_envelope(
     ), {"id": env_id})
     conn.execute(text(
         "SELECT institution.esign_append_event(:id, NULL, 'sent', CAST(:d AS jsonb))"
-    ), {"id": env_id, "d": json.dumps({"to": body["borrower_email"]})})
+    ), {"id": env_id, "d": json.dumps({"to": body["borrower_email"]} | ({"also_to": [o["email"] for o in others]} if others else {}))})
 
     # Email first, commit after: an envelope is only 'sent' if both emails left.
     # On failure the transaction is rolled back and the officer gets a 502.
@@ -274,18 +282,20 @@ def create_envelope(
     ttl = int(body.get("expires_hours") or 72)
     title = _e(body["title"])
     try:
-        run_async(
-            _send_email,
-            body["borrower_email"], f"Action required: sign {body['title']}",
-            f"<p>Dear {_e(body['borrower_name'])},</p>"
-            f"<p>Please review and sign: <a href='{base}/sign/{b_raw}'>{title}</a>."
-            f" This link expires in {ttl} hours.</p>",
-        )
+        for name, email, raw in [(body["borrower_name"], body["borrower_email"], b_raw),
+                                 *((o["name"], o["email"], t[0]) for o, t in zip(others, tokens, strict=True))]:
+            run_async(
+                _send_email,
+                email, f"Action required: sign {body['title']}",
+                f"<p>Dear {_e(name)},</p>"
+                f"<p>Please review and sign: <a href='{base}/sign/{raw}'>{title}</a>."
+                f" This link expires in {ttl} hours.</p>",
+            )
         run_async(
             _send_email,
             body["countersigner_email"], f"Countersignature pending: {body['title']}",
             f"<p>Dear {_e(body['countersigner_name'])},</p>"
-            f"<p>Your countersignature will be required once the borrower signs: "
+            f"<p>Your countersignature will be required once {'everyone who borrows' if others else 'the borrower'} signs: "
             f"<a href='{base}/sign/{c_raw}'>{title}</a>.</p>",
         )
     except EmailNotSent as e:

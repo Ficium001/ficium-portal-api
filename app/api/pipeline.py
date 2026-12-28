@@ -230,7 +230,9 @@ def get_pipeline(
             ba.full_name    AS borrower_name,
             ba.email        AS borrower_email,
             ba.phone        AS borrower_phone,
-            ba.address      AS borrower_address
+            ba.address      AS borrower_address,
+            -- The others on a joint request (db/148): role, name and contact details.
+            ba.co_applicants
         FROM marketplace.loan_pipeline lp
         LEFT JOIN catalog.product cp ON cp.id = (
             SELECT r.product_id FROM marketplace.request r WHERE r.id = lp.request_id
@@ -549,7 +551,7 @@ def _submit_for_credit_approval(
                institution.client_tier(lp.institution_id, r.id) AS client_tier,
                rs.section_key, rs.section_name,
                r.params ->> 'collateral_type' AS collateral_type,
-               ba.full_name AS borrower_name
+               marketplace.client_names(ba.full_name, ba.co_applicants) AS borrower_name
         FROM marketplace.loan_pipeline lp
         LEFT JOIN marketplace.request r ON r.id = lp.request_id
         LEFT JOIN catalog.product cp ON cp.id = r.product_id

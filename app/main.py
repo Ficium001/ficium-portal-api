@@ -40,6 +40,7 @@ from .api.groups import router as groups_router
 from .api.institutions import router as institutions_router
 from .api.integration import router as integration_router
 from .api.internal_admin import router as internal_admin_router
+from .api.joint_requests import router as joint_requests_router
 from .api.marketplace import router as marketplace_router
 from .api.members import router as members_router
 from .api.net_worth import router as net_worth_router
@@ -270,6 +271,7 @@ app.include_router(client_contact_router)  # how soon the bank contacts a client
 app.include_router(reference_rates_router)
 app.include_router(sections_router)    # who inside the bank gets which request (db/141)
 app.include_router(departments_router) # who inside the bank works on a deal (db/143)
+app.include_router(joint_requests_router) # whose figures count on a joint request (db/148)
 app.include_router(client_wait_router) # while a deal waits for the client (db/144)
 app.include_router(work_calendar_router) # when the bank works (db/145)
 app.include_router(net_worth_router)    # the bank's own net worth ranges (db/142)

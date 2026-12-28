@@ -82,7 +82,9 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
 
     A row that went through sections.for_bank carries this bank's `client_tier`: a bank that
     sorts clients itself reads its own tier, and none when the client fits none."""
-    meta = row.get("metadata") or {}
+    # With others asking too, what this bank reads of them all goes over the first person's own
+    # (db/148).
+    meta = {**(row.get("metadata") or {}), **(row.get("joint_facts") or {})}
     params = row.get("params") or {}
     own = row.get("client_tier")
     own = own if own and own["source"] == "bank" else None
@@ -125,6 +127,23 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
+PROFILE = (
+    "kyc_verified", "age", "employment_status", "employment_type", "years_employed",
+    "gross_monthly_income", "income_currency", "income_amount", "income_basis",
+    "has_existing_loans", "existing_monthly_repayment", "existing_loan_balance", "risk_tier")
+
+
+def people(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """Everyone on a joint request, the one who asked first: each with their own figures and no
+    name. Empty when one person asks."""
+    others = meta.get("co_applicants") or []
+    if not others:
+        return []
+    return [{"role": "first", **{k: meta[k] for k in PROFILE if meta.get(k) is not None}}] + [
+        {"role": c.get("role"),
+         **{k: v for k, v in (c.get("profile") or {}).items() if k in PROFILE}} for c in others]
+
+
 def request_object(row: dict[str, Any]) -> dict[str, Any]:
     """The JSON a bank receives for one request (decision engine and /v1/requests)."""
     closes = row.get("bid_window_closes_at")
@@ -143,6 +162,7 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "section": {k: section[k] for k in ("key", "name", "owner")} if section else None,
         # The range only: the number rules are tested on means nothing outside them.
         "facts": {k: v for k, v in build_facts(row).items() if k != "net_worth"},
+        "people": people(row.get("metadata") or {}),
     }
 
 

@@ -23,11 +23,11 @@ def build_starter_docx() -> bytes:
 
     doc.add_paragraph("{{ institution_name }}")
     doc.add_paragraph("{{ today }}")
-    doc.add_paragraph("{{ borrower_full_name }}\n{{ borrower_address }}")
+    doc.add_paragraph("{{ borrower_names }}\n{{ borrower_address }}")
     doc.add_paragraph("Our reference: {{ consumer_ref }}")
 
     doc.add_heading("Facility letter — {{ product_label }}", level=1)
-    doc.add_paragraph("Dear {{ borrower_full_name }},")
+    doc.add_paragraph("Dear {{ borrower_names }},")
     doc.add_paragraph(
         "{{ institution_name }} is pleased to offer you the facility below, "
         "subject to the terms of this letter."

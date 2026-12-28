@@ -151,7 +151,7 @@ def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
     with _svc() as conn:
         found = conn.execute(text("""
             SELECT a.bid_id, a.request_id, lp.id AS loan_id, a.revealed_at, a.full_name, a.email, a.phone, a.address,
-                   a.date_of_birth, a.document_number,
+                   a.date_of_birth, a.document_number, a.co_applicants,
                    (SELECT m.id_document_label FROM catalog.market_rule m WHERE m.country = r.country) AS document_label
               FROM marketplace.bid_acceptance a
               JOIN marketplace.request r ON r.id = a.request_id
@@ -168,4 +168,5 @@ def read_client(request: Request, bid_id: Annotated[uuid.UUID, BID_ID],
         """), {"ip": client_ip(request), "iid": iid, "bid": str(bid_id),
                "meta": json.dumps({"api_key_id": claims["key_id"], "loan_id": found["loan_id"] and str(found["loan_id"])})})
         conn.commit()
-    return {**found, "facts": request_object(asked)["facts"] if asked else {}}
+    figures = request_object(asked) if asked else {"facts": {}, "people": []}
+    return {**found, "co_applicants": found["co_applicants"] or [], "facts": figures["facts"], "people": figures["people"]}
