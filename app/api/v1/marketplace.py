@@ -44,12 +44,13 @@ from ...core.booking import (
 )
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
+from ...core.deal_steps import finish_step
 from ...core.fees import FeeStructure
 from ...core.ratelimit import limiter
 from ...core.sections import for_bank
 from ...deps import api_key_claims
 from ..bids import ImproveBody, conditions_text, stored_conditions
-from ..pipeline import complete_deal, documents_gate, queue_stage_changed
+from ..pipeline import documents_gate, queue_stage_changed
 from . import deals, schemas, testing
 from .deals import BID_ID, LOAN_ID, STAGE_ID
 from .paging import Paged
@@ -332,8 +333,9 @@ def advance_pipeline_stage(
     claims: dict[str, Any] = Depends(api_key_claims),
 ) -> dict[str, Any]:
     """
-    Completes the stage the deal is at and starts the next one, or completes the deal after the
-    last. Where your workflow asks for a second person, the stage waits as `awaiting_approval`
+    Completes a stage that is active and starts what comes next, or completes the deal after the
+    last. Stages that run at the same time are each completed on their own, and a stage your
+    workflow does not need for this deal is `skipped`. Where your workflow asks for a second person, the stage waits as `awaiting_approval`
     until a colleague approves it in the portal. Sent again for a stage that is done, it changes
     nothing and answers the same.
     """
@@ -352,7 +354,7 @@ def advance_pipeline_stage(
         # Verify stage belongs to this pipeline and is in_progress
         stage = conn.execute(
             text("""
-                SELECT psi.id, psi.status, psi.position,
+                SELECT psi.id, psi.status,
                        psd.stage_key, psd.borrower_label, psd.requires_maker_checker,
                        psd.approval_route, psd.decision_source
                 FROM marketplace.pipeline_stage_instance psi
@@ -398,51 +400,9 @@ def advance_pipeline_stage(
                 "status": "awaiting_approval", "pipeline_completed": False, "next_stage_id": None,
             }
 
-        # Complete this stage
-        conn.execute(
-            text("""
-                UPDATE marketplace.pipeline_stage_instance
-                SET status       = 'completed',
-                    completed_at = now(),
-                    notes        = COALESCE(:note, notes),
-                    updated_at   = now()
-                WHERE id = CAST(:sid AS uuid)
-            """),
-            {"sid": stage_ref, "note": body.note},
-        )
-
-        # Activate the next stage if it exists
-        next_stage = conn.execute(
-            text("""
-                UPDATE marketplace.pipeline_stage_instance
-                SET status     = 'active',
-                    started_at = now(),
-                    updated_at = now()
-                WHERE pipeline_id = CAST(:lid AS uuid)
-                  AND position    = :next_pos
-                  AND status      = 'pending'
-                RETURNING id, position
-            """),
-            {"lid": deal, "next_pos": stage.position + 1},
-        ).fetchone()
-
-        # If no next stage, complete the pipeline
-        if next_stage is None:
-            complete_deal(conn, deal)
-            pipeline_done = True
-        else:
-            conn.execute(
-                text("""
-                    UPDATE marketplace.loan_pipeline
-                    SET current_stage_id = CAST(:nid AS uuid), updated_at = now()
-                    WHERE id = CAST(:lid AS uuid)
-                """),
-                {"nid": str(next_stage.id), "lid": deal},
-            )
-            pipeline_done = False
-
-        queue_stage_changed(conn, iid, deal, stage_ref, "completed", pipeline_completed=pipeline_done,
-                            next_stage_id=str(next_stage.id) if next_stage else None, note=body.note)
+        done = finish_step(conn, deal, stage_ref, None, body.note)
+        queue_stage_changed(conn, iid, deal, stage_ref, "completed", pipeline_completed=done["completed"],
+                            next_stage_id=done["next_stage_id"], note=body.note)
         conn.commit()
 
     return {
@@ -450,8 +410,8 @@ def advance_pipeline_stage(
         "stage_id": stage_ref,
         "stage_key": stage.stage_key,
         "status": "completed",
-        "pipeline_completed": pipeline_done,
-        "next_stage_id": str(next_stage.id) if next_stage else None,
+        "pipeline_completed": done["completed"],
+        "next_stage_id": done["next_stage_id"],
     }
 
 

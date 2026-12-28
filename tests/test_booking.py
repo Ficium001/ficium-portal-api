@@ -61,6 +61,9 @@ class _Result:
     def fetchone(self) -> Any:
         return self._first
 
+    def one(self) -> Any:
+        return self._first
+
     def mappings(self) -> _Result:
         return self
 
@@ -439,8 +442,11 @@ class _AdvanceSession(FakeSession):
                                       stage_key="kyc", borrower_label="KYC",
                                       requires_maker_checker=self.mc,
                                       approval_route=False, decision_source="internal"))
-        if "RETURNING id, position" in q:
-            return _Result(first=_Row(id=NEXT, position=2) if self.has_next else None)
+        if "marketplace.move_on" in q:
+            started = [NEXT] if self.has_next else []
+            return _Result(scalar={"next": started, "done": not started})
+        if "s.department_key FROM" in q:
+            return _Result(first=_Row(id=NEXT, department_key=None))
         return _Result()
 
 
@@ -468,8 +474,7 @@ def test_v1_advance_completes_active_stage_and_activates_next() -> None:
         r = client.put(f"/v1/pipeline/{DEAL}/stages/{STAGE}/advance", json={})
     assert r.status_code == 200, r.text
     assert r.json()["next_stage_id"] == NEXT
-    assert any("SET status     = 'active'" in q for q in s.sql)
-    assert any("current_stage_id" in q for q in s.sql)
+    assert any("marketplace.move_on" in q for q in s.sql)
 
 
 def test_v1_advance_sends_maker_checker_stage_for_approval() -> None:

@@ -56,7 +56,8 @@ def test_a_deal_from_its_first_stage_to_its_booking(r: Flow) -> None:
     s = _standing(r, pid)
     assert s["headline"].startswith("Client documents: under way since ") and "0 of 6 documents checked." in s["headline"]
     assert (s["number"], s["of"], s["waiting_for"], s["then"]) == (1, 6, "the client", "Valuation and title search")
-    assert s["holding"][0] == "Identity document: not received yet." and s["due"]
+    assert s["holding"][0] == "Identity document: not received yet."
+    assert s["due"] is None and "The deadline has stopped until the client answers." in s["headline"], "only the client can go on"
     _to(r, pid, "board_approval")
     assert "for the decision of your credit system." in _standing(r, pid)["headline"]
     _decide(r, pid, "referred_back", reason="Accounts missing")

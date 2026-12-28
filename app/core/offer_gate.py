@@ -92,7 +92,7 @@ def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> Appro
                           AND sd.decision_source = 'external') AS decided_elsewhere
           FROM marketplace.loan_pipeline lp
           LEFT JOIN LATERAL (SELECT cd.* FROM marketplace.credit_decision cd
-                              WHERE cd.pipeline_id = lp.id
+                              WHERE cd.pipeline_id = lp.id AND cd.superseded_at IS NULL
                               ORDER BY cd.created_at DESC LIMIT 1) d ON d.source <> 'engine'
          WHERE lp.id = CAST(:pid AS uuid) AND lp.institution_id = CAST(:iid AS uuid)
     """), ids).fetchone()
@@ -105,6 +105,9 @@ def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> Appro
         FROM institution.approval_instance
         WHERE institution_id = CAST(:iid AS uuid) AND entity_id = CAST(:pid AS uuid)
           AND entity_type IN ('facility', 'offer_letter')
+          -- the deal went back before that decision (db/143): credit decides again
+          AND started_at > COALESCE((SELECT max(superseded_at) FROM marketplace.credit_decision
+                                      WHERE pipeline_id = CAST(:pid AS uuid)), '-infinity')
         ORDER BY (status = 'approved') DESC, started_at DESC
         LIMIT 1
     """), ids).fetchone()

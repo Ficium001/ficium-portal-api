@@ -390,7 +390,7 @@ def approve_action(
         if "BID_REFUSED: " in msg:
             # db/111: it stopped being an offer the bank can make while it waited.
             raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
-        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: ", "WORKFLOW_REFUSED: ", "TIERS_REFUSED: ", "SECTIONS_REFUSED: ", "NET_WORTH_REFUSED: ", "BID_REFUSED: "):
+        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: ", "WORKFLOW_REFUSED: ", "TIERS_REFUSED: ", "SECTIONS_REFUSED: ", "DEPARTMENTS_REFUSED: ", "CLIENT_WAIT_REFUSED: ", "NET_WORTH_REFUSED: ", "BID_REFUSED: "):
             if refused in msg:
                 raise HTTPException(status_code=409, detail=msg.split(refused, 1)[1].split("\n")[0]) from e
         raise HTTPException(status_code=400, detail=describe_error(e)) from e

@@ -2,6 +2,7 @@
 # ficium-portal-api — Deal workflows (Setup > Workflows)
 #
 #   GET  /pipelines/templates        the bank's workflows, any change waiting, and the last one made
+#   GET  /pipelines/templates/choices  departments, and what a stage can depend on
 #   GET  /pipelines/templates/{id}   one workflow whole: stages, their documents, and its version
 #   POST /pipelines/templates        ask for a new workflow
 #   PUT  /pipelines/templates/{id}   ask for a change: the whole workflow as it should be
@@ -14,7 +15,7 @@
 # =============================================================================
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..core import four_eyes
 from ..core.db import service_session
+from ..core.net_worth import net_worth_limits, with_limits
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, require_module, tenant_conn
 
@@ -80,6 +82,9 @@ class StageIn(_Strict):
     decision_source: Literal["internal", "external"] = "internal"
     borrower_label: OptionalName = None
     borrower_visible: bool = True
+    department: Annotated[str | None, BeforeValidator(_blank_is_none)] = Field(default=None, max_length=30)   # a key of the bank's (db/143)
+    alongside: bool = False                         # starts together with the stage before it
+    only_when: list[dict[str, Any]] | None = Field(default=None, max_length=12)   # none: always needed
     documents: list[DocumentIn] = Field(default_factory=list, max_length=50)
 
 
@@ -148,6 +153,19 @@ def list_workflows(claims: dict = Depends(current_claims), conn: Session = Depen
          ORDER BY a.created_at
     """), iid).mappings().all()
     return {"workflows": [dict(r) for r in rows], "waiting_new": [dict(r) for r in new]}
+
+
+@router.get("/choices")
+def stage_choices(claims: dict = Depends(current_claims)) -> dict:
+    """What a stage can be given: the bank's departments, and what it can depend on."""
+    iid = _institution(claims)
+    with service_session() as conn:
+        policy = conn.execute(text("SELECT institution.live_departments(CAST(:iid AS uuid))"), {"iid": iid}).scalar()
+        fields = conn.execute(text("SELECT institution.step_fields(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or []
+        sections = conn.execute(text("SELECT institution.live_section_policy(CAST(:iid AS uuid))"), {"iid": iid}).scalar()
+        return {"departments": [{"key": d["key"], "name": d["name"]} for d in (policy or {}).get("departments", [])],
+                "sections": [{"key": s["key"], "name": s["name"]} for s in (sections or {}).get("sections", [])],
+                "fields": with_limits(fields, net_worth_limits(conn, iid))}
 
 
 @router.get("/{template_id}")

@@ -51,7 +51,9 @@ def client(modules: list[str], **lists: Any):
     defaults = {
         "requests": [{"id": 1}, {"id": 2}],
         "bids": [{"status": "submitted"}, {"status": "accepted"}],
-        "pipelines": {"active": [{}, {}, {}], "completed": [{"booked": True}, {"booked": False}]},
+        "pipelines": {"active": [{"open_stages": [{"for_me": m, "waiting": None}]}
+                                 for m in (True, False, False)],
+                      "completed": [{"booked": True}, {"booked": False}]},
         "envelopes": [{"status": "sent"}, {"status": "completed"}],
         "pending": {"bids": [{"action_status": "pending"}], "internal": []},
         "inbox": [{"my_vote": None}, {"my_vote": "approve"}],
@@ -99,7 +101,7 @@ def test_counts_match_the_list_screens_filters() -> None:
         "open_requests": 2, "client_messages": 2, "live_bids": 1, "active_deals": 3,
         "awaiting_booking": 1,
         "awaiting_signature": 1, "pending_bid_actions": 1, "pending_internal": 0,
-        "awaiting_my_vote": 1, "my_tasks": 1,
+        "awaiting_my_vote": 1, "my_tasks": 1, "my_steps": 1,
     }
 
 

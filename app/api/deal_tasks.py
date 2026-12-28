@@ -9,6 +9,9 @@
   POST /tasks/{id}/pass         to somebody else: the person it is with, who asked, or an administrator
   POST /tasks/{id}/cancel       no longer needed: who asked, or an administrator
 
+  POST /tasks/{id}/reply        to a question (db/144): either of its two people, until who asked says it is answered
+
+A question is a task that goes back and forth. The stage it is about says whose answer it waits for.
 A task never holds a stage up. It closes by itself once its stage, document or deal is settled
 (triggers in db/124). Telling people: core/deal_tasks.py.
 """
@@ -40,6 +43,7 @@ class Ask(BaseModel):
     due_on: date | None = None
     stage_id: UUID | None = None
     document_id: UUID | None = None
+    question: bool = Field(default=False, description="They answer it; it stays open until the asker is satisfied.")
 
     @field_validator("what")
     @classmethod
@@ -64,7 +68,10 @@ def _shown(rows: list[dict[str, Any]], claims: dict[str, Any]) -> list[dict[str,
         is_mine, asked = str(r["assignee_id"]) == mine, str(r["asked_by"]) == mine
         is_open = r["status"] == "open" and claims.get("member_role") != "viewer"
         out.append({**r, "is_mine": is_mine, "asked_by_me": asked,
-                    "can_finish": is_open and is_mine, "can_cancel": is_open and (asked or admin),
+                    "can_finish": is_open and (asked or (admin and r["turn"] == "asker") if r["question"] else is_mine),
+                    "can_reply": is_open and r["question"] and (is_mine or asked),
+                    # Whose move it is: a question comes back to who asked it.
+                    "waits_for_me": is_open and (asked if r["turn"] == "asker" else is_mine), "can_cancel": is_open and (asked or admin),
                     "can_pass": is_open and (is_mine or asked or admin)})
     return out
 
@@ -117,6 +124,10 @@ def deal_tasks(pipeline_id: UUID, claims: dict = Depends(current_claims)) -> lis
         return _shown(tasks.find(conn, iid, "t.pipeline_id = :pid", pid=pipeline_id), claims)
 
 
+# Whose move it is.
+_MINE = "CASE WHEN t.turn = 'asker' THEN t.asked_by ELSE t.assignee_id END = CAST(:me AS uuid)"
+
+
 @router.get("/tasks", dependencies=_READS)
 def my_tasks(
     view: Literal["mine", "asked"] = Query(default="mine"),
@@ -125,8 +136,8 @@ def my_tasks(
 ) -> list[dict]:
     """asked: what I asked other people for. A task I gave myself is one of mine."""
     iid, me = _me(claims)
-    whose = "t.assignee_id = CAST(:me AS uuid)" if view == "mine" else (
-        "t.asked_by = CAST(:me AS uuid) AND t.assignee_id <> t.asked_by")
+    mine = f"({_MINE})" if state == "open" else "t.assignee_id = CAST(:me AS uuid)"
+    whose = mine if view == "mine" else f"t.asked_by = CAST(:me AS uuid) AND t.assignee_id <> t.asked_by AND NOT (t.status = 'open' AND {_MINE})"
     with service_session() as conn:
         return _shown(tasks.find(
             conn, iid, f"{whose} AND (t.status = 'open') = :is_open", me=me, is_open=state == "open"), claims)
@@ -135,7 +146,7 @@ def my_tasks(
 def my_open_tasks(conn: Session, claims: dict[str, Any]) -> list[dict[str, Any]]:
     """Only their ids: the badge counts them on every page (portal_badges.py)."""
     return [dict(r) for r in conn.execute(text("""
-        SELECT id FROM marketplace.deal_task WHERE assignee_id = CAST(:me AS uuid) AND status = 'open'
+        SELECT t.id FROM marketplace.deal_task t WHERE t.status = 'open' AND CASE WHEN t.turn = 'asker' THEN t.asked_by ELSE t.assignee_id END = CAST(:me AS uuid)
     """), {"me": claims.get("member_id")}).mappings()]
 
 
@@ -169,12 +180,14 @@ def ask(pipeline_id: UUID, later: BackgroundTasks, body: Ask = Body(...),
         if body.due_on and body.due_on < deal.today:
             raise HTTPException(status_code=422, detail="Pick today or a later date.")
         asked = list(dict.fromkeys(body.people))
+        if body.question and me in {str(x) for x in asked}:
+            raise HTTPException(status_code=422, detail="Ask someone else.")
         _must_be_able(conn, iid, me, asked)
         ids = [conn.execute(text("""
-            INSERT INTO marketplace.deal_task (institution_id, pipeline_id, stage_id, document_id, what, assignee_id, asked_by, due_on)
-            VALUES (CAST(:iid AS uuid), :pid, :sid, :did, :what, :who, CAST(:me AS uuid), :due) RETURNING id
+            INSERT INTO marketplace.deal_task (institution_id, pipeline_id, stage_id, document_id, what, assignee_id, asked_by, due_on, question, turn)
+            VALUES (CAST(:iid AS uuid), :pid, :sid, :did, :what, :who, CAST(:me AS uuid), :due, :question, CASE WHEN :question THEN 'asked' END) RETURNING id
         """), {"iid": iid, "pid": pipeline_id, "sid": body.stage_id, "did": body.document_id, "what": body.what,
-               "who": who, "me": me, "due": body.due_on}).scalar_one() for who in asked]
+               "who": who, "me": me, "due": body.due_on, "question": body.question}).scalar_one() for who in asked]
         made = tasks.find(conn, iid, "t.id = ANY(:ids)", ids=ids)
         for task in made:
             _record(conn, claims, "asked", task)
@@ -210,6 +223,30 @@ def _close(conn: Session, claims: dict[str, Any], task_id: UUID, status: str, an
     return row
 
 
+class Reply(BaseModel):
+    body: str = Field(max_length=1000)
+
+
+@router.post("/tasks/{task_id}/reply", dependencies=_WRITES)
+def reply(task_id: UUID, later: BackgroundTasks, body: Reply = Body(...), claims: dict = Depends(current_claims)) -> dict:
+    """Then it is the other person's move."""
+    iid, me = _me(claims)
+    words = body.body.strip()
+    if not words:
+        raise HTTPException(status_code=422, detail="Write something first.")
+    with service_session() as conn:
+        task = _open(conn, claims, task_id, "can_reply", "Only the two people of this question can reply.")
+        conn.execute(text("""
+            INSERT INTO marketplace.deal_task_message (task_id, institution_id, by_member, body) VALUES (:id, CAST(:iid AS uuid), CAST(:me AS uuid), :body)
+        """), {"id": task_id, "iid": iid, "me": me, "body": words})
+        conn.execute(text("UPDATE marketplace.deal_task SET turn = :turn WHERE id = :id"), {"id": task_id, "turn": "asker" if task["is_mine"] else "asked"})
+        row = tasks.find(conn, iid, "t.id = :id", id=task_id)[0]
+        if email := tasks.tell_reply(conn, iid, row, by=me, body=words):
+            later.add_task(tasks.send, email)
+        conn.commit()
+        return _shown([row], claims)[0]
+
+
 class Done(BaseModel):
     answer: str | None = Field(default=None, max_length=1000)
 
@@ -217,9 +254,10 @@ class Done(BaseModel):
 @router.post("/tasks/{task_id}/done", dependencies=_WRITES)
 def done(task_id: UUID, body: Done = Body(default=Done()), claims: dict = Depends(current_claims)) -> dict:
     with service_session() as conn:
-        _open(conn, claims, task_id, "can_finish", "Only the person asked can mark this done.")
+        task = _open(conn, claims, task_id, "can_finish", "Only the person asked can mark this done. A question is closed by who asked it.")
         row = _close(conn, claims, task_id, "done", (body.answer or "").strip() or None)
-        tasks.tell_done(conn, str(claims["institution_id"]), row)
+        if not task["question"]:      # who asked closes a question: nobody waits for that news
+            tasks.tell_done(conn, str(claims["institution_id"]), row)
         conn.commit()
         return _shown([row], claims)[0]
 
@@ -246,8 +284,10 @@ def pass_on(task_id: UUID, later: BackgroundTasks, body: PassTo = Body(...),
                      "Only the two people of this task, or an administrator, can pass it on.")
         if task["assignee_id"] == body.to:
             raise HTTPException(status_code=409, detail=f"It is already with {task['assignee_name']}.")
+        if task["question"] and task["asked_by"] == body.to:
+            raise HTTPException(status_code=422, detail="They asked it. Reply instead.")
         _must_be_able(conn, iid, me, [body.to])
-        conn.execute(text("UPDATE marketplace.deal_task SET assignee_id = :to WHERE id = :id"),
+        conn.execute(text("UPDATE marketplace.deal_task SET assignee_id = :to, turn = CASE WHEN question THEN 'asked' END WHERE id = :id"),
                      {"to": body.to, "id": task_id})
         row = tasks.find(conn, iid, "t.id = :id", id=task_id)[0]
         _record(conn, claims, "passed_on", row, was_with=str(task["assignee_id"]))

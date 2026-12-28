@@ -42,14 +42,16 @@ def can_act(m: str) -> str:
 
 
 _TASKS = f"""
-    SELECT t.id, t.pipeline_id, t.stage_id, t.document_id, t.what, t.due_on, t.status, t.answer,
+    SELECT t.id, t.pipeline_id, t.stage_id, t.document_id, t.what, t.due_on, t.status, t.answer, t.question, t.turn,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('by', {name("w")}, 'member_id', x.by_member, 'body', x.body, 'at', x.at) ORDER BY x.id), '[]') FROM marketplace.deal_task_message x
+              JOIN institution.member w ON w.id = x.by_member WHERE x.task_id = t.id) AS messages,
            t.created_at, t.closed_at,
            t.assignee_id, {name("who")} AS assignee_name, {can_act("who")} IS TRUE AS assignee_can_act,
            t.asked_by, {name("asker")} AS asked_by_name, {name("closer")} AS closed_by_name,
            CASE WHEN t.stage_id IS NOT NULL THEN 'stage' WHEN r.credit_decision_id IS NOT NULL THEN 'condition'
                 WHEN t.document_id IS NOT NULL THEN 'document' ELSE 'deal' END AS about,
            COALESCE(sd.label, r.name) AS about_label,
-           (t.status = 'open' AND t.due_on < (now() AT TIME ZONE i.timezone)::date) IS TRUE AS late,
+           (t.status = 'open' AND t.turn IS DISTINCT FROM 'asker' AND t.due_on < (now() AT TIME ZONE i.timezone)::date) IS TRUE AS late,
            UPPER(LEFT(lp.consumer_id::text, 8)) AS consumer_ref, cp.label AS product_label, ba.full_name AS borrower_name
       FROM marketplace.deal_task t
       JOIN institution.institution i ON i.id = t.institution_id
@@ -133,6 +135,16 @@ def tell_assigned(conn: Session, institution_id: str, task: dict[str, Any], by: 
                    f"{asker} asked you to do something on a deal.") + (f" It is due on {due}." if due else ""))
 
 
+def tell_reply(conn: Session, institution_id: str, task: dict[str, Any], by: str, body: str) -> Email | None:
+    """The other person of a question, with the reply. Its words stay in the portal, not in the email."""
+    to = task["asked_by"] if str(task["assignee_id"]) == by else task["assignee_id"]
+    who = task["assignee_name"] if to == task["asked_by"] else task["asked_by_name"]
+    if str(to) == by:
+        return None
+    notify(conn, institution_id, to, "task_reply", f"{who} replied: {_short(body)}", f"About: {_short(task['what'])}. {deal_name(task)}.", task)
+    return _email(conn, {**task, "assignee_id": to}, f"{who} replied to you in Ficium", f"{who} replied about a deal.")
+
+
 def tell_done(conn: Session, institution_id: str, task: dict[str, Any]) -> None:
     """The person who asked, with the answer."""
     if task["assignee_id"] != task["asked_by"]:
@@ -150,7 +162,7 @@ def tell_late() -> list[Email]:
         rows = conn.execute(text("""
             UPDATE marketplace.deal_task t SET late_told_at = now()
              WHERE t.id IN (SELECT d.id FROM marketplace.deal_task d JOIN institution.institution i ON i.id = d.institution_id
-                             WHERE d.status = 'open' AND d.late_told_at IS NULL AND d.due_on < current_date + 1
+                             WHERE d.status = 'open' AND d.turn IS DISTINCT FROM 'asker' AND d.late_told_at IS NULL AND d.due_on < current_date + 1
                                AND d.due_on < (now() AT TIME ZONE i.timezone)::date
                              ORDER BY d.due_on LIMIT 100 FOR UPDATE OF d SKIP LOCKED)
             RETURNING t.id, t.institution_id::text AS institution_id
