@@ -57,7 +57,7 @@ class Accepted:
         return self.w.q("SELECT marketplace.client_update(%s,%s,%s,%s,now())", self.bid, self.w.request, outcome, amount)
 
     def notices(self) -> list[str]:
-        return self.w.q("SELECT coalesce(array_agg(title ORDER BY created_at), '{}') FROM public.portal_notifications WHERE institution_id = %s AND kind IN ('answer_due','client_update')", self.w.bank)
+        return self.w.q("SELECT coalesce(array_agg(title ORDER BY created_at, title), '{}') FROM public.portal_notifications WHERE institution_id = %s AND kind IN ('answer_due','client_update')", self.w.bank)
 
 
 @pytest.fixture
@@ -126,7 +126,7 @@ def test_what_the_client_says_about_the_money(a: Accepted) -> None:
     assert a.client("money_not_yet") == "stored"
     assert a.client("money_different", 280000) == "stored"
     assert a.client("money_arrived") == "stored"
-    assert a.notices() == ["Your client says the money hasn't arrived", "Your client received a different amount"]
+    assert a.notices() == ["Your client received a different amount", "Your client says the money hasn't arrived"]   # one moment, so by title
     assert a.row()["money"] == "arrived"
 
 
