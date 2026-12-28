@@ -7,6 +7,9 @@
 #   GET  /pipelines/{id}          — pipeline detail + stages + Phase 2 reveal          inst:pipeline
 #   POST /pipelines/{id}/stages/{stage_id}/advance   — mark stage complete / submit for approval   inst:pipeline
 #   POST /pipelines/{id}/stages/{stage_id}/approve   — checker approves (maker-checker stages)     inst:pipeline
+#   GET  /pipelines/{id}/stages/{stage_id}/people    — who in its department can be given a stage   inst:pipeline
+#   POST /pipelines/{id}/stages/{stage_id}/owner     — take, give or put back a stage              inst:pipeline
+#   POST /pipelines/{id}/stages/{stage_id}/send-back — to who did it, or to an earlier stage       inst:pipeline
 #   POST /pipelines/{id}/close                         — decline (bank) or withdraw (borrower), with reason   inst:pipeline
 #   POST /pipelines/{id}/credit-decision               — record a decision made in the bank's own system   inst:approvals
 # Every POST also refuses view-only members.
@@ -23,14 +26,18 @@
 #     can advance stages belonging to their institution.
 #   - Institution scoping enforced via explicit institution_id guard on every query.
 #   - maker-checker: advance -> status='awaiting_approval'; approve -> status='completed' + next stage activates.
+#   - what comes next, and who may do what with a stage: core/deal_steps.py (db/143).
 # =============================================================================
 from __future__ import annotations
 
 import json
 from decimal import Decimal
+from typing import Literal
+from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -44,6 +51,14 @@ from ..core.credit_decision import (
     record_decision,
 )
 from ..core.db import service_session
+from ..core.deal_steps import (
+    finish_step,
+    refusal,
+    refuse_checker,
+    refuse_other,
+    steps_of,
+    work,
+)
 from ..core.webhooks import queue_event
 from ..deps import (
     current_claims,
@@ -102,22 +117,6 @@ def documents_gate(conn, pipeline_id: str, stage_id: str) -> None:
     raise HTTPException(status_code=409, detail=" ".join([*said, "See the Documents tab."]))
 
 
-def complete_deal(conn, pipeline_id: str) -> None:
-    """The last stage is done. The database has the last word on open conditions (db/122)."""
-    try:
-        conn.execute(text("""
-            UPDATE marketplace.loan_pipeline
-            SET status = 'completed', completed_at = now(), updated_at = now()
-            WHERE id = :pid
-        """), {"pid": pipeline_id})
-    except DBAPIError as exc:
-        conn.rollback()
-        if "DEAL_CONDITIONS_OPEN" in str(exc):
-            raise HTTPException(status_code=409, detail=(
-                "The credit approval still has open conditions. See the Documents tab.")) from exc
-        raise
-
-
 def _rows(result) -> list[dict]:  return [dict(r._mapping) for r in result.fetchall()]
 def _one(result)  -> dict | None:
     row = result.fetchone()
@@ -162,8 +161,6 @@ def list_pipelines(
             -- progress counts
             (SELECT COUNT(*) FROM marketplace.pipeline_stage_instance x
              WHERE x.pipeline_id = lp.id AND x.status = 'completed')::int AS stages_completed,
-            (SELECT COUNT(*) FROM marketplace.pipeline_stage_instance x
-             WHERE x.pipeline_id = lp.id)::int                            AS stages_total,
             -- SLA breached if active and past due
             (psi_cur.sla_due_at IS NOT NULL
              AND psi_cur.sla_due_at < now()
@@ -192,7 +189,9 @@ def list_pipelines(
         ORDER BY lp.started_at DESC
     """), {"iid": institution_id, "status": status, "me": claims.get("member_id")}))
 
-    return rows
+    with service_session() as svc:
+        more = steps_of(svc, institution_id, claims.get("member_id"), [str(r["id"]) for r in rows])
+    return [{**r, **more[str(r["id"])]} for r in rows]
 
 
 # ── GET /pipelines/{id} ────────────────────────────────────────────────────────
@@ -250,8 +249,8 @@ def get_pipeline(
                     {"pid": pipeline_id})
         svc.commit()
 
-    # Stage instances
-    stages = _rows(conn.execute(text("""
+        # Stage instances. The deal is this bank's, and the reader may see it: both are asked above.
+        stages = _rows(svc.execute(text("""
         SELECT
             psi.id,
             psi.pipeline_id,
@@ -293,6 +292,10 @@ def get_pipeline(
             (psi.sla_due_at IS NOT NULL
              AND psi.sla_due_at < now()
              AND psi.status NOT IN ('completed','skipped'))  AS sla_breached,
+            psd.alongside,
+            marketplace.left_out(psi.id) AS left_out,
+            institution.department_of(institution.live_departments(CAST(:iid AS uuid)), COALESCE(psi.department_key, psd.department_key)) ->> 'name' AS department,
+            marketplace.step_work(CAST(:me AS uuid), psi.id) AS work,
             -- documents placeholder (extend when doc uploads are wired in)
             '[]'::jsonb AS documents
         FROM marketplace.pipeline_stage_instance psi
@@ -300,10 +303,19 @@ def get_pipeline(
         LEFT JOIN institution.approval_instance ai ON ai.id = psi.approval_instance_id
         WHERE psi.pipeline_id = :pid
         ORDER BY psi.position
+    """), {"pid": pipeline_id, "iid": institution_id, "me": claims.get("member_id")}))
+        history = _rows(svc.execute(text("""
+        SELECT e.stage_id, d.label AS stage, e.what, COALESCE(o.full_name, o.email) AS owner, COALESCE(b.full_name, b.email) AS by, e.reason, e.at
+          FROM marketplace.step_event e JOIN marketplace.pipeline_stage_instance s ON s.id = e.stage_id
+          JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
+          LEFT JOIN institution.member o ON o.id = e.owner_id LEFT JOIN institution.member b ON b.id = e.by_member
+         WHERE e.pipeline_id = :pid ORDER BY e.id DESC LIMIT 300
     """), {"pid": pipeline_id}))
+        fields = (svc.execute(text("SELECT institution.step_fields(CAST(:iid AS uuid))"), {"iid": institution_id}).scalar()
+                  if any(x["left_out"] for x in stages) else [])
 
     credit_decisions = list_decisions(conn, institution_id, pipeline_id)
-    return {**pipeline, "stages": stages, "credit_decisions": credit_decisions}
+    return {**pipeline, "stages": stages, "history": history, "fields": fields, "credit_decisions": credit_decisions}
 
 
 def queue_stage_changed(
@@ -357,7 +369,7 @@ def advance_stage(
         # Guard: stage belongs to this pipeline and is active
         stage = _one(conn.execute(text("""
             SELECT psi.id, psi.status, psd.requires_maker_checker, psd.approval_route,
-                   psd.decision_source, psd.label, psi.position
+                   psd.decision_source, psd.label
             FROM marketplace.pipeline_stage_instance psi
             JOIN institution.pipeline_stage_def psd ON psd.id = psi.stage_def_id
             WHERE psi.id = :sid AND psi.pipeline_id = :pid
@@ -367,6 +379,8 @@ def advance_stage(
         if stage["status"] != "active":
             raise HTTPException(status_code=409,
                 detail=f"Stage is '{stage['status']}', not active.")
+        mine = work(conn, claims.get("member_id"), stage_id)
+        refuse_other(mine)
 
         documents_gate(conn, pipeline_id, stage_id)
 
@@ -389,26 +403,27 @@ def advance_stage(
                 SET status       = 'awaiting_approval',
                     submitted_by = :member,
                     submitted_at = now(),
+                    rejection_reason = NULL,
                     notes        = COALESCE(:notes, notes),
                     updated_at   = now()
                 WHERE id = :sid
             """), {"sid": stage_id, "member": member_id, "notes": notes})
-            # Notify institution: a stage is waiting for checker approval
-            _write_notification(
-                conn, institution_id,
-                kind="approval_needed",
-                title="Stage awaiting approval",
-                body="A pipeline stage requires checker sign-off.",
-                link=f"/deals/{pipeline_id}",
-                metadata={"pipeline_id": pipeline_id, "stage_id": stage_id},
-            )
+            if not mine["department_key"]:   # the checkers of a department hear it by name (db/143)
+                _write_notification(
+                    conn, institution_id,
+                    kind="approval_needed",
+                    title="Stage awaiting approval",
+                    body="A pipeline stage requires checker sign-off.",
+                    link=f"/deals/{pipeline_id}",
+                    metadata={"pipeline_id": pipeline_id, "stage_id": stage_id},
+                )
             queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "awaiting_approval", note=notes)
             conn.commit()
             return {"status": "awaiting_approval", "stage_id": stage_id, "pipeline_id": pipeline_id}
         else:
             if not member_id:
                 raise HTTPException(status_code=403, detail="Member identity could not be resolved.")
-            return _complete_stage(conn, pipeline_id, stage_id, stage["position"], member_id, notes, institution_id or "")
+            return _complete_stage(conn, pipeline_id, stage_id, member_id, notes, institution_id)
 
 
 # ── POST /pipelines/{id}/stages/{stage_id}/approve ────────────────────────────
@@ -440,7 +455,7 @@ def approve_stage(
             raise HTTPException(status_code=404, detail="Pipeline not found.")
 
         stage = _one(conn.execute(text("""
-            SELECT psi.id, psi.status, psi.submitted_by, psi.position, psi.approval_instance_id
+            SELECT psi.id, psi.status, psi.approval_instance_id
             FROM marketplace.pipeline_stage_instance psi
             WHERE psi.id = :sid AND psi.pipeline_id = :pid
         """), {"sid": stage_id, "pid": pipeline_id}))
@@ -452,10 +467,12 @@ def approve_stage(
         if stage["status"] != "awaiting_approval":
             raise HTTPException(status_code=409,
                 detail=f"Stage is '{stage['status']}', not awaiting approval.")
+        mine = work(conn, claims.get("member_id"), stage_id)
+        refuse_checker(mine)
         documents_gate(conn, pipeline_id, stage_id)   # a paper can be reopened while it waits
-        # Four-eyes: the approver differs from the submitter, unless the bank switched
+        # Four-eyes: the approver is nobody who worked on it, unless the bank switched
         # "Approve a deal stage" off in Setup › Controls (db/109).
-        alone = bool(stage["submitted_by"]) and str(stage["submitted_by"]) == str(member_id)
+        alone = mine["worked"]
         if alone and not four_eyes.allow_self_approval(institution_id, "deal.stage_approve", conn):
             raise HTTPException(status_code=403,
                 detail="Maker and checker must be different users.")
@@ -474,52 +491,17 @@ def approve_stage(
 
         if not member_id:
             raise HTTPException(status_code=403, detail="Member identity could not be resolved.")
-        return _complete_stage(conn, pipeline_id, stage_id, stage["position"], member_id, notes, institution_id or "")
+        return _complete_stage(conn, pipeline_id, stage_id, member_id, notes, institution_id)
 
 
-# ── Shared: complete a stage + activate next (or close pipeline) ───────────────
+# ── Shared: finish a stage and start what comes next (or complete the deal) ────
 def _complete_stage(
-    conn: Session,
-    pipeline_id:    str,
-    stage_id:       str,
-    position:       int,
-    member_id:      str,
-    notes:          str | None,
-    institution_id: str = "",
+    conn: Session, pipeline_id: str, stage_id: str, member_id: str, notes: str | None, institution_id: str,
 ) -> dict:
-    # Mark this stage complete. Where one person is enough, this is also where we learn who it was.
-    conn.execute(text("""
-        UPDATE marketplace.pipeline_stage_instance
-        SET status       = 'completed',
-            completed_at = now(),
-            submitted_by = COALESCE(submitted_by, CAST(:member AS uuid)),
-            submitted_at = COALESCE(submitted_at, now()),
-            notes        = COALESCE(:notes, notes),
-            updated_at   = now()
-        WHERE id = :sid
-    """), {"sid": stage_id, "notes": notes, "member": member_id})
-
-    # Find next pending stage
-    next_stage = _one(conn.execute(text("""
-        SELECT psi.id FROM marketplace.pipeline_stage_instance psi
-        WHERE psi.pipeline_id = :pid AND psi.position > :pos
-          AND psi.status = 'pending'
-        ORDER BY psi.position LIMIT 1
-    """), {"pid": pipeline_id, "pos": position}))
-
-    if next_stage:
-        # Activate next stage
-        conn.execute(text("""
-            UPDATE marketplace.pipeline_stage_instance
-            SET status = 'active', started_at = now(), updated_at = now()
-            WHERE id = :nid
-        """), {"nid": next_stage["id"]})
-        conn.execute(text("""
-            UPDATE marketplace.loan_pipeline
-            SET current_stage_id = :nid, updated_at = now()
-            WHERE id = :pid
-        """), {"nid": next_stage["id"], "pid": pipeline_id})
-        # Notify institution: pipeline advanced to next stage
+    done = finish_step(conn, pipeline_id, stage_id, member_id, notes)
+    queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed", note=notes,
+                        pipeline_completed=done["completed"], next_stage_id=done["next_stage_id"])
+    if done["started"] and not done["in_department"]:   # a department hears it by name (db/143)
         _write_notification(
             conn, institution_id,
             kind="pipeline_advanced",
@@ -528,19 +510,11 @@ def _complete_stage(
             link=f"/deals/{pipeline_id}",
             metadata={"pipeline_id": pipeline_id, "completed_stage_id": stage_id},
         )
-        queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed",
-                            next_stage_id=str(next_stage["id"]), note=notes)
-        conn.commit()
-        # The borrower hears about it from deal.progress_updated (db/033): no direct call.
-
-        return {"status": "advanced", "next_stage_id": next_stage["id"], "pipeline_id": pipeline_id}
-    else:
-        # All stages done — close pipeline
-        complete_deal(conn, pipeline_id)
-        queue_stage_changed(conn, institution_id, pipeline_id, stage_id, "completed", pipeline_completed=True, note=notes)
-        conn.commit()
-
+    conn.commit()
+    # The borrower hears about it from deal.progress_updated (db/033): no direct call.
+    if done["completed"]:
         return {"status": "completed", "pipeline_id": pipeline_id}
+    return {"status": "advanced", "next_stage_id": done["next_stage_id"], "pipeline_id": pipeline_id}
 
 
 # ── Credit approval: route a facility through the DoA rules ───────────────────
@@ -667,6 +641,83 @@ def _submit_for_credit_approval(
     conn.commit()
     return {"status": "awaiting_approval", "stage_id": stage_id, "pipeline_id": pipeline_id,
             "approval_instance_id": instance_id}
+
+
+# ── Who has a stage, and sending back (db/143) ────────────────────────────────
+def _own_deal(conn: Session, institution_id: str | None, pipeline_id: str, stage_id: str) -> None:
+    if not conn.execute(text("""
+        SELECT 1 FROM marketplace.pipeline_stage_instance s JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id
+         WHERE s.id = CAST(:sid AS uuid) AND l.id = CAST(:pid AS uuid) AND l.institution_id = CAST(:iid AS uuid)
+    """), {"sid": stage_id, "pid": pipeline_id, "iid": institution_id}).first():
+        raise HTTPException(status_code=404, detail="Stage not found.")
+
+
+class OwnerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    what: Literal["take", "give", "put_back"]
+    member_id: UUID | None = None
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class SendBackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # None: back to who did this stage. Otherwise an earlier one.
+    to: UUID | None = None
+    reason: str = Field(max_length=500)
+    # Every stage after it is done again. Credit, and what follows it, always is.
+    redo_all: bool = False
+
+
+@router.get("/{pipeline_id}/stages/{stage_id}/people", dependencies=_READS)
+def stage_people(pipeline_id: UUID, stage_id: UUID, claims: dict = Depends(current_claims)) -> list[dict]:
+    """The people of the stage's department (without one: everybody who works on deals), and what each has."""
+    with service_session() as conn:
+        _own_deal(conn, claims.get("institution_id"), str(pipeline_id), str(stage_id))
+        return _rows(conn.execute(text("""
+            SELECT m.id::text AS id, COALESCE(m.full_name, m.email) AS name, s.owner_id = m.id AS has_it,
+                   institution.is_away(m.id) AS away, institution.can_work_on(m.id, l.id) AS can,
+                   (SELECT count(*) FROM marketplace.pipeline_stage_instance x JOIN marketplace.loan_pipeline y ON y.id = x.pipeline_id AND y.status = 'active'
+                     WHERE x.owner_id = m.id AND x.status = 'active')::int AS waiting
+              FROM marketplace.pipeline_stage_instance s JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id
+              CROSS JOIN LATERAL (SELECT institution.department_of(institution.live_departments(l.institution_id), s.department_key) AS dept) d
+              JOIN institution.member m ON m.institution_id = l.institution_id AND m.active AND m.deactivated_at IS NULL
+             WHERE s.id = CAST(:sid AS uuid) AND CASE WHEN d.dept IS NULL THEN institution.can_work_on(m.id, l.id) ELSE institution.in_department(d.dept, m.id) END
+             ORDER BY 2
+        """), {"sid": str(stage_id)}))
+
+
+@router.post("/{pipeline_id}/stages/{stage_id}/owner", dependencies=_WRITES)
+def stage_owner(pipeline_id: UUID, stage_id: UUID, body: OwnerBody, claims: dict = Depends(current_claims)) -> dict:
+    """Takes effect at once, and is kept in the deal's history."""
+    with service_session() as conn:
+        _own_deal(conn, claims.get("institution_id"), str(pipeline_id), str(stage_id))
+        try:
+            conn.execute(text("SELECT marketplace.step_act(CAST(:me AS uuid), CAST(:sid AS uuid), :what, CAST(:to AS uuid), :why)"),
+                         {"me": claims.get("member_id"), "sid": str(stage_id), "what": body.what, "to": str(body.member_id) if body.member_id else None, "why": body.reason})
+        except DBAPIError as exc:
+            conn.rollback()
+            raise refusal(exc) from exc
+        conn.commit()
+    return {"ok": True}
+
+
+@router.post("/{pipeline_id}/stages/{stage_id}/send-back", dependencies=_WRITES)
+def send_stage_back(pipeline_id: UUID, stage_id: UUID, body: SendBackBody, claims: dict = Depends(current_claims)) -> dict:
+    """The deal goes back, with the reason. `again`: how many finished stages are done again."""
+    iid, pid = str(claims.get("institution_id")), str(pipeline_id)
+    with service_session() as conn:
+        _own_deal(conn, iid, pid, str(stage_id))
+        try:
+            back = conn.execute(text("SELECT marketplace.send_back(CAST(:me AS uuid), CAST(:sid AS uuid), CAST(:to AS uuid), :why, :all)"),
+                                {"me": claims.get("member_id"), "sid": str(stage_id), "to": str(body.to) if body.to else None, "why": body.reason, "all": body.redo_all}).scalar_one()
+        except DBAPIError as exc:
+            conn.rollback()
+            raise refusal(exc) from exc
+        queue_stage_changed(conn, iid, pid, back["stage_id"], "active", next_stage_id=back["stage_id"], note=body.reason.strip())
+        conn.commit()
+    return {"stage_id": back["stage_id"], "again": len(back["again"])}
 
 
 # ── POST /pipelines/{id}/close ────────────────────────────────────────────────

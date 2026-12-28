@@ -89,6 +89,24 @@ async def sections_once() -> dict[str, int] | None:
     return done
 
 
+def _run_steps() -> dict[str, int]:
+    with service_session() as conn:
+        done = conn.execute(text("SELECT marketplace.run_steps()")).scalar()
+        return dict(done or {})
+
+
+async def steps_once() -> dict[str, int] | None:
+    """Steps of deals: tell who has a late one, and replace who has left (db/143)."""
+    try:
+        done = await asyncio.to_thread(_run_steps)
+    except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+        log.exception("maintenance_steps_error")
+        return None
+    if any(done.values()):
+        log.info("maintenance_steps", **done)
+    return done
+
+
 async def run_forever(stop: asyncio.Event) -> None:
     log.info("maintenance_started", interval_s=settings.maintenance_interval_s)
     while not stop.is_set():
@@ -96,6 +114,7 @@ async def run_forever(stop: asyncio.Event) -> None:
         await publish_market_if_due()
         await sections_once()    # before automatic offers, which read the section
         await autobid_sweep()
+        await steps_once()
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.maintenance_interval_s)
         except TimeoutError:

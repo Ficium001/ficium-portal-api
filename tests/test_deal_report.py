@@ -25,7 +25,8 @@ def _stage(n: int, status: str = "pending", **more: Any) -> dict[str, Any]:
     return {"id": IDS[n], "stage_def_id": DEFS[n], "position": n, "status": status, "label": LABELS[n], "notes": None,
             "rejection_reason": None, "approval_route": n == 1, "decision_source": "external" if n == 1 else None,
             "sla_hours": 72, "started_at": None, "submitted_at": None, "completed_at": None, "due_at": None,
-            "approval_instance_id": None, "submitted_by": None, "approved_by": None, **more}
+            "approval_instance_id": None, "submitted_by": None, "approved_by": None, "owner": None,
+            "department": None, "left_out": False, **more}
 
 
 def _document(name: str, n: int, status: str = "required", by: str = "borrower", **more: Any) -> dict[str, Any]:
@@ -160,7 +161,7 @@ def test_the_whole_report() -> None:
         documents=[_document("Spouse's guarantee", 3, credit_decision_id=decision, position=1),
                    _document("Identity", 0, "verified"), _document("Payslips", 0, "waived", review_note="Accounts instead")],
         decisions=[{"id": decision, "outcome": "approved_with_conditions", "conditions": ["Spouse's guarantee"], "reason": None,
-                    "external_reference": "CR-7", "source": "portal", "decided_at": NOW, "recorded_by": "Sha"}],
+                    "external_reference": "CR-7", "source": "portal", "decided_at": NOW, "superseded": False, "recorded_by": "Sha"}],
         tasks=[_task("Kis", answer="He is away", status="done"), _task("Sha", late=True, about_label="Funds released")])
     said = _text(r)
     for words in (

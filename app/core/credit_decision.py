@@ -105,7 +105,7 @@ def list_decisions(conn: Session, institution_id: str, pipeline_id: str) -> list
     rows = conn.execute(
         text("""
             SELECT cd.id, cd.outcome, cd.conditions, cd.reason, cd.external_reference,
-                   cd.source, cd.decided_at, cd.created_at, cd.approval_instance_id,
+                   cd.source, cd.decided_at, cd.created_at, cd.approval_instance_id, cd.superseded_at,
                    institution.user_display_name(cd.institution_id, cd.recorded_by)
                      AS recorded_by_name
               FROM marketplace.credit_decision cd

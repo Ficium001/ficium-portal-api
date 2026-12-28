@@ -26,7 +26,7 @@ FIELDS: dict[str, tuple[Any, str]] = {
     "stage_id": ("e763c843-e64f-4d09-af02-74058f99455c", "The stage."),
     "next_stage_id": ("515b96d5-e035-4d42-87bb-75070733b87b", "The stage that is active now, or null."),
     "stage_key": ("credit_docs", "What kind of stage it is."),
-    "new_status": ("completed", "`completed` or `awaiting_approval`."),
+    "new_status": ("completed", "`completed`, `awaiting_approval`, or `active` when it was sent back to be done again."),
     "pipeline_completed": (False, "That was the last stage."),
     "note": ("Documents checked in LOS", "The note given with it, or null."),
     "product_type": ("personal_loan", "Product type."),

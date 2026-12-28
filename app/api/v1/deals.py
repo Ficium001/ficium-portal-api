@@ -112,7 +112,8 @@ def read_deal(loan_id: Annotated[uuid.UUID, LOAN_ID], claims: dict[str, Any] = D
               FROM marketplace.bid b WHERE b.id = :bid"""), {"bid": deal["bid_id"]}).mappings().one()
         stages = conn.execute(text("""
             SELECT s.id AS stage_id, d.stage_key::text AS stage_key, d.label, s.position, s.status::text AS status,
-                   d.requires_maker_checker, d.approval_route AS credit_decision, s.started_at, s.sla_due_at AS due_at, s.completed_at
+                   d.requires_maker_checker, d.approval_route AS credit_decision,
+                   institution.department_of(institution.live_departments(CAST(:iid AS uuid)), COALESCE(s.department_key, d.department_key)) ->> 'name' AS department, s.started_at, s.sla_due_at AS due_at, s.completed_at
               FROM marketplace.pipeline_stage_instance s JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
              WHERE s.pipeline_id = CAST(:id AS uuid) ORDER BY s.position"""), of).mappings().all()
         documents = conn.execute(text("""
@@ -123,7 +124,7 @@ def read_deal(loan_id: Annotated[uuid.UUID, LOAN_ID], claims: dict[str, Any] = D
              WHERE dd.pipeline_id = CAST(:id AS uuid) AND (q.is_active OR q.mandatory OR dd.status <> 'required')
              ORDER BY s.position NULLS LAST, q.position, q.name"""), of).mappings().all()
         decisions = conn.execute(text("""
-            SELECT outcome, conditions, reason, external_reference, source, decided_at FROM marketplace.credit_decision
+            SELECT outcome, conditions, reason, external_reference, source, decided_at, superseded_at FROM marketplace.credit_decision
              WHERE pipeline_id = CAST(:id AS uuid) ORDER BY created_at DESC"""), of).mappings().all()
         booking = conn.execute(text("""
             SELECT core_reference, booked_on, disbursed_amount, disbursed_on, monthly_amount, term_months, closed_on, closure_reason

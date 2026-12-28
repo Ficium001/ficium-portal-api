@@ -236,6 +236,7 @@ class Stage(Answer):
     position: int = f("Its place, from 1.", 1, ...)
     status: str = f("Where it stands.", "active", ..., values="pending active awaiting_approval completed skipped blocked")
     requires_maker_checker: bool = f("A second person approves it in the portal.", False, False)
+    department: str | None = f("The department of your bank that does it.", "Documentation")
     credit_decision: bool = f("The credit decision stage: it ends with `POST .../credit-decision`.", False, False)
     started_at: Time | None = f("When it began.", "2027-01-06T09:30:00Z")
     due_at: Time | None = f("When it should be done.", "2027-01-11T09:30:00Z")
@@ -265,6 +266,7 @@ class _Decision(Answer):
 
 class Decision(_Decision):
     source: str | None = f("Where it was decided or recorded.", "api", values="engine portal api")
+    superseded_at: Time | None = f("When the deal was sent back before it. Credit then decides again, and this one no longer counts.", None)
 
 
 class _Booked(Answer):

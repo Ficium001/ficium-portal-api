@@ -94,5 +94,6 @@ def test_new_requests_follow_each_persons_choice(f: Flow, monkeypatch: pytest.Mo
     for hour, n in (("-1 day 8 hours", 0), ("7 hours", 0), ("8 hours", 1), ("9 hours", 1)):  # Sunday, too early, on time, once
         w.q(f"SELECT marketplace.queue_request_emails({day.format(hour)})")
         assert len(queued(f)) == n, hour
+    w.raw("UPDATE institution.member SET new_request_emails = 'off' WHERE id = %s", w.maker)   # sending also looks for new ones, at the real time
     [(_, subject, html)] = send(f, monkeypatch)
     assert subject == "1 new request you can bid on"

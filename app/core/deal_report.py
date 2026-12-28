@@ -76,12 +76,14 @@ _STAGES = text("""
            d.label, d.approval_route, d.decision_source, d.sla_hours,
            timezone(i.timezone, psi.started_at) AS started_at, timezone(i.timezone, psi.submitted_at) AS submitted_at,
            timezone(i.timezone, psi.completed_at) AS completed_at, timezone(i.timezone, psi.sla_due_at) AS due_at,
-           psi.approval_instance_id,
+           psi.approval_instance_id, coalesce(nullif(btrim(o.full_name), ''), o.email) AS owner, marketplace.left_out(psi.id) IS NOT NULL AS left_out,
+           institution.department_of(institution.live_departments(i.id), coalesce(psi.department_key, d.department_key)) ->> 'name' AS department,
            institution.user_display_name(i.id, psi.submitted_by) AS submitted_by,
            institution.user_display_name(i.id, psi.approved_by) AS approved_by
       FROM marketplace.pipeline_stage_instance psi
       JOIN institution.pipeline_stage_def d ON d.id = psi.stage_def_id
       JOIN institution.institution i ON i.id = CAST(:iid AS uuid)
+      LEFT JOIN institution.member o ON o.id = psi.owner_id
      WHERE psi.pipeline_id = :pid
      ORDER BY psi.position
 """)
@@ -99,7 +101,7 @@ _DOCUMENTS = text("""
 """)
 _DECISIONS = text("""
     SELECT c.id, c.outcome, c.conditions, c.reason, c.external_reference, c.source, timezone(i.timezone, c.decided_at) AS decided_at,
-           institution.user_display_name(i.id, c.recorded_by) AS recorded_by
+           institution.user_display_name(i.id, c.recorded_by) AS recorded_by, c.superseded_at IS NOT NULL AS superseded
       FROM marketplace.credit_decision c JOIN institution.institution i ON i.id = c.institution_id
      WHERE c.pipeline_id = :pid AND c.institution_id = CAST(:iid AS uuid)
      ORDER BY c.created_at DESC
@@ -230,6 +232,8 @@ def _who(r: Record, stage: Row) -> str | None:
             return r.approver or "the credit approvers"
         if given := _with(r, lambda t: t["stage_id"] == stage["id"] and t["assignee_name"] != stage["submitted_by"]):
             return given
+        if stage["department"]:
+            return f"a checker in {stage['department']}"
         return f"a second person{f' (not {stage["submitted_by"]})' if stage['submitted_by'] else ''}"
     its_own = {d["id"] for d in r.documents if d["stage_def_id"] == stage["stage_def_id"]}
     if given := _with(r, lambda t: t["stage_id"] == stage["id"] or t["document_id"] in its_own):
@@ -238,15 +242,21 @@ def _who(r: Record, stage: Row) -> str | None:
     for giver, name in (("borrower", "the client"), ("third_party", "a third party")):
         if papers and all(d["provided_by"] == giver and d["status"] in ("required", "rejected") for d in papers):
             return name
-    return None
+    return stage["owner"] or (f"someone in {stage['department']}" if stage["department"] else None)
+
+
+def _needed(r: Record) -> list[Row]:
+    """The stages of this deal, without those its workflow leaves out."""
+    return [s for s in r.stages if not s["left_out"]]
 
 
 def standing(r: Record) -> Standing:
     d, today = r.deal, r.deal["now"].date()
     year = today.year
-    at = next((n for n, s in enumerate(r.stages) if s["id"] == d["current_stage_id"]), len(r.stages) - 1)
-    stage = r.stages[at] if r.stages else None
-    reached: dict[str, Any] = {"stage": stage["label"] if stage else None, "number": at + 1, "of": len(r.stages)}
+    needed = _needed(r)
+    at = next((n for n, s in enumerate(needed) if s["id"] == d["current_stage_id"]), len(needed) - 1)
+    stage = needed[at] if needed else None
+    reached: dict[str, Any] = {"stage": stage["label"] if stage else None, "number": at + 1, "of": len(needed)}
     ended: dict[str, Any] = {**reached, "due": None, "waiting_for": None, "holding": [], "then": None}
 
     if d["status"] in ("declined", "withdrawn"):
@@ -284,7 +294,9 @@ def standing(r: Record) -> Standing:
         said = f"under way since {begun}. Nothing is missing, so it can be finished now."
     when = "" if stage["due_at"] is None else (
         f" It was due on {day(stage['due_at'], year)}." if late else f" Due on {day(stage['due_at'], year)}.")
-    following = next((s["label"] for s in r.stages[at + 1:] if s["status"] == "pending"), None)
+    holding += [f"{s['label']} runs at the same time{f', with {w}' if (w := _who(r, s)) else ''}."
+                for s in needed[at + 1:] if s["status"] in ("active", "awaiting_approval")]
+    following = next((s["label"] for s in needed[at + 1:] if s["status"] == "pending"), None)
     return Standing(
         headline=f"{stage['label']}: {said}{when}", tone="late" if late else "waiting" if waits else "going", since=since.date(),
         due=stage["due_at"].date() if stage["due_at"] else None, waiting_for=who, holding=holding, then=following, **reached)
@@ -428,7 +440,7 @@ def _credit(r: Record, year: int) -> Section:
             state = states.get((c["id"], n))
             said.append(f"{words.strip()}{'' if state is None else ' (settled)' if state in SETTLED else ' (still open)'}")
         by = c["recorded_by"] or ("Credit approval in Ficium" if c["source"] == "engine" else "The bank's credit system")
-        rows.append([day(c["decided_at"], year), OUTCOMES[c["outcome"]], said,
+        rows.append([day(c["decided_at"], year), f"{OUTCOMES[c['outcome']]}{'\nReplaced: the deal went back' if c['superseded'] else ''}", said,
                      f"{by}{f'\nReference {c["external_reference"]}' if c['external_reference'] else ''}"])
     return Section("Credit decision", table=Table(["Date", "Decision", "Reason or conditions", "By"], rows, [0.14, 0.2, 0.4, 0.26]))
 
@@ -452,8 +464,11 @@ def _stages(r: Record, year: int) -> Section:
         people = [f"{'Done' if alone else 'Sent'} by {s['submitted_by']}"] if s["submitted_by"] else []
         if s["approved_by"]:
             people.append(f"approved by {s['approved_by']}")
-        rows.append([f"{s['label']}{f'\n{s["notes"].strip()}' if (s['notes'] or '').strip() else ''}",
-                     STAGE_STATES[s["status"]], day(s["started_at"], year) if s["status"] != "pending" else "",
+        elif s["owner"] and s["status"] in ("active", "awaiting_approval"):
+            people = people or [f"With {s['owner']}"]
+        said = "".join(f"\n{x}" for x in (s["department"], (s["notes"] or "").strip()) if x)
+        rows.append([f"{s['label']}{said}",
+                     "Not needed" if s["left_out"] else STAGE_STATES[s["status"]], day(s["started_at"], year) if s["status"] != "pending" else "",
                      day(s["completed_at"], year), _took(s, r.deal["now"]), ", ".join(people)])
     return Section("Stages", table=Table(["Stage", "State", "Started", "Finished", "Took", "Who"], rows, [0.29, 0.14, 0.12, 0.12, 0.12, 0.21]))
 
@@ -511,7 +526,7 @@ def build(r: Record, made_by: str) -> Report:
     return Report(
         bank=d["bank"], client=d["client"] or "Client",
         subtitle=f"{d['product'] or 'Deal'}, ref {d['reference']}, started {day(d['started_at'])}",
-        standing=s, done=[None if x["id"] == d["current_stage_id"] and d["status"] == "active" else x["status"] == "completed" for x in r.stages],
+        standing=s, done=[None if x["id"] == d["current_stage_id"] and d["status"] == "active" else x["status"] == "completed" for x in _needed(r)],
         sections=[_terms(d), *([_client(d), _credit(r, year)] if lends else []), _stages(r, year), _documents(r, year),
                   *_tasks(r, year), *_signing_and_booking(r, year)],
         footer=f"For staff of {d['bank']} only. Made from the live record on {day(d['now'])} at {d['now']:%H:%M} "

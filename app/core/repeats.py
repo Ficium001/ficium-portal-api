@@ -65,12 +65,9 @@ def decision(conn: Session, institution_id: str, loan_id: str, body: CreditDecis
     was = conn.execute(text("""
         SELECT c.id, c.pipeline_id, c.stage_instance_id AS stage_id, c.outcome, c.conditions, c.reason,
                c.external_reference, c.decided_at, c.source, lp.status::text AS deal_status,
-               CASE WHEN c.outcome LIKE 'approved%' THEN (
-                 SELECT n.id FROM marketplace.pipeline_stage_instance n
-                   JOIN marketplace.pipeline_stage_instance s ON s.id = c.stage_instance_id
-                  WHERE n.pipeline_id = c.pipeline_id AND n.position > s.position ORDER BY n.position LIMIT 1) END AS next_stage_id
+               CASE WHEN c.outcome LIKE 'approved%' AND lp.status = 'active' THEN lp.current_stage_id END AS next_stage_id
           FROM marketplace.credit_decision c JOIN marketplace.loan_pipeline lp ON lp.id = c.pipeline_id
-         WHERE c.pipeline_id = CAST(:id AS uuid) AND c.institution_id = CAST(:iid AS uuid) AND c.source = 'api'
+         WHERE c.pipeline_id = CAST(:id AS uuid) AND c.institution_id = CAST(:iid AS uuid) AND c.source = 'api' AND c.superseded_at IS NULL
            AND c.outcome = :outcome AND c.external_reference = btrim(:ref) AND c.conditions = CAST(:conds AS jsonb)
            AND c.reason IS NOT DISTINCT FROM nullif(btrim(:reason), '')
            AND (CAST(:at AS timestamptz) IS NULL OR c.decided_at = :at)
@@ -85,9 +82,9 @@ def stage(conn: Session, loan_id: str, stage_id: uuid.UUID | str) -> dict[str, A
     decision completes. The caller holds the deal (lock_deal)."""
     was = conn.execute(text("""
         SELECT d.stage_key::text AS stage_key, s.status::text AS status,
-               (SELECT n.id FROM marketplace.pipeline_stage_instance n
-                 WHERE n.pipeline_id = s.pipeline_id AND n.position > s.position ORDER BY n.position LIMIT 1) AS next_stage_id
+               CASE WHEN l.status = 'active' THEN l.current_stage_id END AS next_stage_id, l.status = 'completed' AS over
           FROM marketplace.pipeline_stage_instance s JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
+          JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id
          WHERE s.id = CAST(:sid AS uuid) AND s.pipeline_id = CAST(:id AS uuid)
            AND s.status IN ('completed', 'awaiting_approval') AND NOT d.approval_route"""),
         {"sid": str(stage_id), "id": loan_id}).mappings().first()
@@ -95,4 +92,4 @@ def stage(conn: Session, loan_id: str, stage_id: uuid.UUID | str) -> dict[str, A
         return None
     done = was["status"] == "completed"
     return {"loan_id": loan_id, "stage_id": str(stage_id), "stage_key": was["stage_key"], "status": was["status"],
-            "pipeline_completed": done and was["next_stage_id"] is None, "next_stage_id": was["next_stage_id"] if done else None}
+            "pipeline_completed": done and was["over"], "next_stage_id": was["next_stage_id"] if done else None}

@@ -30,6 +30,7 @@ from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
 from .api.deal_report import router as deal_report_router
 from .api.deal_tasks import router as deal_tasks_router
+from .api.departments import router as departments_router
 from .api.doc_templates.router import router as doc_templates_router
 from .api.documents import router as documents_router
 from .api.entitlements import router as entitlements_router
@@ -266,6 +267,7 @@ app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
 app.include_router(sections_router)    # who inside the bank gets which request (db/141)
+app.include_router(departments_router) # who inside the bank works on a deal (db/143)
 app.include_router(net_worth_router)    # the bank's own net worth ranges (db/142)
 app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)
