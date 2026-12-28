@@ -182,7 +182,7 @@ def deal_borrower(conn: Session, institution_id: str, pipeline_id: str) -> dict:
     """Borrower identity revealed on bid acceptance. Read server-side so the
     signing link goes to the identity the deal holds, not to typed text."""
     row = conn.execute(text("""
-        SELECT ba.full_name, ba.email, cp.label AS product_label,
+        SELECT ba.full_name, ba.email, ba.co_applicants, cp.label AS product_label,
                UPPER(LEFT(lp.consumer_id::text, 8)) AS consumer_ref
         FROM marketplace.loan_pipeline lp
         LEFT JOIN marketplace.request r ON r.id = lp.request_id
@@ -198,4 +198,7 @@ def deal_borrower(conn: Session, institution_id: str, pipeline_id: str) -> dict:
         "email": row.email or "",
         "product_label": row.product_label or "",
         "consumer_ref": row.consumer_ref or "",
+        # Everyone else who has to sign (db/148).
+        "others": [{"name": c.get("full_name") or "", "email": c.get("email") or "",
+                    "role": c.get("role")} for c in row.co_applicants or []],
     }

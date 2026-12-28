@@ -98,6 +98,8 @@ FIELDS: dict[str, str] = {
     "affordability_score": "num",
     # borrower
     "age": "num",
+    # Somebody asks with them (db/148). Income and debts are then whatever the bank chose to read.
+    "joint": "bool",
     # security
     "collateral_type": "str",
     "ltv_pct": "num",

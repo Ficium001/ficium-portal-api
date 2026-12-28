@@ -89,6 +89,8 @@ def _decide(conn: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[
         "address": ri.get("address"),
         "date_of_birth": ri.get("date_of_birth"),
         "document_number": ri.get("document_number"),
+        # The others on a joint request (contract 1.20.0): each agreed to it when they joined.
+        "co_applicants": [{"role": c["role"], **c["released_identity"]} for c in body.get("co_applicants") or []],
     }
     try:
         with conn.begin_nested():

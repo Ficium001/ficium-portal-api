@@ -49,9 +49,9 @@ _DEAL = text("""
            timezone(i.timezone, lp.started_at) AS started_at, timezone(i.timezone, lp.completed_at) AS completed_at,
            timezone(i.timezone, lp.closed_at) AS closed_at, timezone(i.timezone, now()) AS now,
            i.name AS bank, i.timezone,
-           cp.label AS product, cp.pricing, ba.full_name AS client,
+           cp.label AS product, cp.pricing, marketplace.client_names(ba.full_name, ba.co_applicants) AS client,
            q.currency::text AS currency, q.home_rate,
-           (SELECT c.currency::text FROM catalog.country c WHERE c.code = q.country) AS home_currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata AS facts,
+           (SELECT c.currency::text FROM catalog.country c WHERE c.code = q.country) AS home_currency, q.amount AS asked_amount, q.term_months AS asked_term, q.params, q.metadata || institution.joint_facts(lp.institution_id, q.id) AS facts, q.metadata -> 'joint' AS joint,
            COALESCE(bt.code, CASE WHEN bt.bid_id IS NULL THEN COALESCE(q.metadata ->> 'risk_tier', q.ficium_risk_tier) END) AS risk_tier,
            rs.section_name, coalesce(rm.full_name, rm.email) AS looked_after_by,
            bt.source AS tier_source, bt.name AS tier_name, bt.version_no AS tier_version, bt.detail AS tier_detail,
@@ -410,7 +410,16 @@ def _client(d: Row) -> Section:
     add("Risk score", d["risk_score"], lambda v: f"{float(v):g} out of 100")
     add("Work", f.get("employment_status"), lambda v: _words(v) + (
         f", {years:g} years" if (years := number(f.get("years_employed"))) else ""))
-    add("Monthly income", f.get("gross_monthly_income"), lambda v: money(v, ccy))
+    others = [c.get("profile") or {} for c in f.get("co_applicants") or []]
+    together = bool(others) and bool(d.get("joint")) and f.get("gross_monthly_income") == d["joint"].get("gross_monthly_income")
+    add("Monthly income" + (", together" if together else ""), f.get("gross_monthly_income"), lambda v: money(v, ccy))
+    for n, c in enumerate(others, 2):
+        said = [_words(c.get("employment_status") or "")]
+        if c.get("gross_monthly_income"):
+            said.append(f"{money(c['gross_monthly_income'], ccy)} a month")
+        if c.get("existing_monthly_repayment"):
+            said.append(f"repays {money(c['existing_monthly_repayment'], ccy)}")
+        add(f"Person {n} on this request", ", ".join(filter(None, said)))
     paid_in = f.get("income_currency")
     if paid_in and paid_in != d["currency"]:
         add("Paid in", paid_in, lambda v: f"{v}, not the {d['currency']} of this deal: repayments move with the exchange rate")

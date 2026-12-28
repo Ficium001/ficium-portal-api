@@ -45,6 +45,7 @@ class TestRequestInput(BaseModel):
     profile: Profile = Field(default="average", description="How good the client looks: `strong` is tier A, `average` B, `weak` D.", examples=["average"])
     amount: float | None = Field(default=None, gt=0, le=1e10, allow_inf_nan=False, description="What the client asks for. Left out: a usual amount.", examples=[250000])
     term_months: int | None = Field(default=None, ge=1, le=480, description="Term in months. Left out: a usual one.", examples=[60])
+    joint: bool = Field(default=False, description="Two people ask together. The profile is of both: each earns part of the income.", examples=[False])
     open_hours: int = Field(default=72, ge=1, le=168, description="How long you can bid on it.", examples=[72])
 
 
@@ -73,6 +74,26 @@ def facts_for(profile: str, amount: float, term_months: int, borrows: bool) -> d
     return {**out, "affordability_score": p["affordability_score"], "gross_monthly_income": income,
             "has_existing_loans": True, "existing_monthly_repayment": round(income * p["today"] / 100),
             "dsr_current_pct": p["today"], "dsr_post_pct": p["after"]}
+
+
+def with_partner(facts: dict[str, Any]) -> dict[str, Any]:
+    """The same income and debts, for two people: the first earns 60% and has the debts."""
+    income = facts["gross_monthly_income"]
+    first = round(income * 0.6, -2) or income
+    repaid = facts.get("existing_monthly_repayment", 0)
+    partner = {"kyc_verified": True, "age": facts["age"], "employment_status": "employed", "employment_type": "permanent",
+               "gross_monthly_income": income - first, "income_basis": "told", "has_existing_loans": False,
+               "existing_monthly_repayment": 0, "risk_tier": facts["risk_tier"]}
+    joint = {k: facts[k] for k in ("gross_monthly_income", "existing_monthly_repayment", "dsr_current_pct", "dsr_post_pct") if k in facts}
+    alone: dict[str, Any] = {k: round(facts[k] * income / first, 1) for k in ("dsr_current_pct", "dsr_post_pct") if k in facts}
+    return {**facts, **alone, "gross_monthly_income": first, **({"existing_monthly_repayment": repaid} if repaid else {}),
+            "co_applicants": [{"role": "co_applicant", "liability_type": "joint_and_several", "profile": partner}], "joint": joint}
+
+
+def _partner(request_id: str) -> dict[str, str]:
+    ref = request_id[:8].upper()
+    return {"role": "co_applicant", "full_name": f"Test Partner {ref}", "email": f"test-{ref.lower()}-2@example.com", "phone": "+000 0000 0001",
+            "address": "1 Test Street", "date_of_birth": "1991-01-01", "document_number": f"TESTP{ref}"}
 
 
 def _client(request_id: str) -> dict[str, str]:
@@ -142,11 +163,12 @@ def create(conn: Session, institution_id: str, body: TestRequestInput, actor: di
     borrows = conn.execute(text(
         "SELECT pricing <> 'pays_customer' FROM catalog.product WHERE id = catalog.product_id_for_app_type(:p)"),
         {"p": body.product_type}).scalar()
+    facts = facts_for(body.profile, amount, months, bool(borrows))
     try:
         rid = str(conn.execute(text("""
             SELECT marketplace.create_test_request(CAST(:i AS uuid), :p, :a, :t, :h, CAST(:f AS jsonb))
         """), {"i": institution_id, "p": body.product_type, "a": amount, "t": months, "h": body.open_hours,
-               "f": json.dumps(facts_for(body.profile, amount, months, bool(borrows)))}).scalar_one())
+               "f": json.dumps(with_partner(facts) if body.joint else facts)}).scalar_one())
     except DBAPIError as e:
         raise _refusal(e) from e
     announce(conn, rid)
@@ -173,7 +195,7 @@ def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answe
            ) -> dict[str, Any]:
     rid = str(request_id)
     was = conn.execute(text("""
-        SELECT r.cancellation_reason, b.id AS bid_id, b.status AS bid,
+        SELECT r.cancellation_reason, r.metadata ? 'co_applicants' AS joint, b.id AS bid_id, b.status AS bid,
                (SELECT lp.id FROM marketplace.loan_pipeline lp WHERE lp.bid_id = b.id) AS loan_id
           FROM marketplace.request r LEFT JOIN marketplace.bid b ON b.request_id = r.id AND b.institution_id = r.test_for
          WHERE r.id = CAST(:r AS uuid) AND r.test_for = CAST(:i AS uuid) FOR UPDATE OF r"""), {"r": rid, "i": institution_id}).first()
@@ -182,7 +204,7 @@ def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answe
     try:
         done = conn.execute(text("""
             SELECT marketplace.answer_test_request(CAST(:i AS uuid), CAST(:r AS uuid), :a, CAST(:c AS jsonb))
-        """), {"i": institution_id, "r": rid, "a": how, "c": json.dumps(_client(rid))}).scalar_one()
+        """), {"i": institution_id, "r": rid, "a": how, "c": json.dumps({**_client(rid), "co_applicants": [_partner(rid)] if was and was.joint else []})}).scalar_one()
     except DBAPIError as e:
         raise _refusal(e) from e
     if how == "accept":

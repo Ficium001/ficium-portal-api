@@ -157,7 +157,7 @@ def test_readiness_ready_with_defaults() -> None:
             {"id": "i", "status": "approved", "resolved_at": None}],
         "LEFT JOIN marketplace.bid_acceptance": [
             {"full_name": "Jane Doe", "email": "jane@x.mu", "product_label": "Home Loan",
-             "consumer_ref": "8F2A1C3D"}],
+             "co_applicants": None, "consumer_ref": "8F2A1C3D"}],
         "FROM institution.doc_template": [
             {"id": "t1", "name": "Facility letter", "doc_category": "facility_letter",
              "current_version": 1}],
@@ -166,7 +166,7 @@ def test_readiness_ready_with_defaults() -> None:
     r = offer_flow._readiness(conn, IID, PID)
     assert r["ready"] is True and r["blockers"] == []
     assert r["default_template_id"] == "t1"
-    assert r["borrower"] == {"name": "Jane Doe", "email": "jane@x.mu"}
+    assert r["borrower"] == {"name": "Jane Doe", "email": "jane@x.mu", "others": []}
     assert r["deal_label"] == "Home Loan — ref 8F2A1C3D"
 
 
@@ -225,7 +225,7 @@ def test_starter_template_is_valid(tmp_path: Path) -> None:
     p = tmp_path / "s.docx"
     p.write_bytes(starter.build_starter_docx())
     c = merge_engine.check_template(p, dt_router.known_merge_fields())
-    assert c.ok and "borrower_full_name" in c.used
+    assert c.ok and "borrower_names" in c.used
 
 
 async def test_bad_upload_refused_before_storage(monkeypatch, tmp_path: Path) -> None:

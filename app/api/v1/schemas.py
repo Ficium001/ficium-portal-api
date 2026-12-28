@@ -82,6 +82,8 @@ class Facts(BaseModel):
     net_worth_band: str | None = f("Net worth, as one of your own ranges (Setup › Client tiers).", "10M-25M")
     affordability_score: float | None = f("Ficium's affordability score.", 74)
     age: float | None = f("Age in years.", 38)
+    joint: bool | None = f("Several people ask together. Income, repayments and net worth here are then everyone's, or the first "
+                           "person's if your bank chose so under Setup › Client tiers. Each person's own are in `people`.", False)
     collateral_type: str | None = f("What secures the loan.", "vehicle")
     ltv_pct: float | None = f("Loan as a share of what secures it, in percent.", 80)
     risk_appetite: str | None = f("Savings and investments: how much risk the client accepts.", "moderate")
@@ -93,6 +95,28 @@ class Facts(BaseModel):
 
 _FACTS: dict[str, Any] = {"product": "personal_loan", "amount": 250000, "term_months": 60, "currency": "MUR",
                           "risk_tier": "B", "ficium_score": 712, "gross_monthly_income": 85000}
+
+
+class Person(BaseModel):
+    role: str = f("`first`: the one who asked. The others joined them.", "co_applicant", ..., values="first co_applicant guarantor")
+    kyc_verified: bool | None = f("Ficium checked who they are.", True)
+    age: float | None = f("Age in years.", 34)
+    employment_status: str | None = f("Employed, self-employed and so on.", "employed")
+    employment_type: str | None = f("Permanent, contract and so on.", "permanent")
+    years_employed: float | None = f("Years in the present job.", 6)
+    gross_monthly_income: float | None = f("Income a month before tax.", 65000)
+    income_currency: str | None = f("Currency they are paid in.", "MUR")
+    income_amount: float | None = f("The income in that currency, if it isn't your market's.", None)
+    income_basis: str | None = f("Who vouches for the income, as in `facts`.", "told")
+    has_existing_loans: bool | None = f("They have other loans.", False)
+    existing_monthly_repayment: float | None = f("What those cost a month.", 0)
+    existing_loan_balance: float | None = f("What is left to pay on them.", None)
+    risk_tier: str | None = f("Ficium's tier for them alone, A is best.", "A")
+
+
+PEOPLE: Any = Field(default_factory=list, description="Everyone on a joint request with their own figures, the one who asked first. Empty when one person asks. "
+               "A loan two of them declared is counted twice in the totals.",
+               examples=[[{"role": "first", "gross_monthly_income": 85000}, {"role": "co_applicant", "gross_monthly_income": 65000}]])
 
 
 TIER: dict[str, Any] = {"source": "bank", "code": "B", "name": "Strong"}
@@ -125,6 +149,7 @@ class OpenRequest(Answer):
     client_tier: ClientTier | None = f("The client's tier for your bank.", TIER)
     section: RequestSection | None = f("Where it went inside your bank, if you use sections.", SECTION)
     facts: Facts = Field(..., description="The client's figures. A fact we do not have is left out.", examples=[_FACTS])
+    people: list[Person] = PEOPLE
     already_bid: bool = f("Your bank has a bid on it.", False, False)
 
 
@@ -183,6 +208,16 @@ class BidAnswer(Answer):
 
 # ── Clients ──────────────────────────────────────────────────────────────────
 
+class CoApplicant(BaseModel):
+    role: str = f("Borrows with the client, or stands surety.", "co_applicant", ..., values="co_applicant guarantor")
+    full_name: str | None = f("Name.", "Dev Ramdin")
+    email: str | None = f("Email.", "dev@example.com")
+    phone: str | None = f("Phone.", "+230 5555 0102")
+    address: str | None = f("Address.", "1 Royal Road, Curepipe")
+    date_of_birth: dt.date | None = f("Date of birth.", "1992-03-04")
+    document_number: str | None = f("ID number.", "R0403921234567")
+
+
 class Client(Answer):
     bid_id: uuid.UUID = f("Your accepted bid.", BID, ...)
     request_id: uuid.UUID = f("The client's request.", REQUEST, ...)
@@ -196,6 +231,9 @@ class Client(Answer):
     document_label: str | None = f("What the ID number is.", "NIC")
     document_number: str | None = f("ID number.", "R1204881234567")
     facts: Facts = Field(default_factory=Facts, description="The figures given with the request, named as in `GET /v1/requests`.", examples=[_FACTS])
+    co_applicants: list[CoApplicant] = Field(default_factory=list, description="Who else is on the deal. Empty when one person asked.",
+                                             examples=[[{"role": "co_applicant", "full_name": "Dev Ramdin", "email": "dev@example.com"}]])
+    people: list[Person] = PEOPLE
 
 
 # ── Deals ────────────────────────────────────────────────────────────────────

@@ -486,6 +486,11 @@ MERGE_FIELDS: list[dict] = [
     {"key": "borrower_address",         "label": "Borrower address",          "example": "12 Royal Rd, Rose Hill"},
     {"key": "borrower_date_of_birth",   "label": "Borrower date of birth",    "example": "1990-04-12"},
     {"key": "borrower_document_number", "label": "Borrower ID / passport no.", "example": "A123456"},
+    {"key": "borrower_names",           "label": "Everyone who borrows",      "example": "Jane R. Doe and Dev Doe"},
+    {"key": "co_borrower_full_name",    "label": "Second borrower: name",     "example": "Dev Doe"},
+    {"key": "co_borrower_address",      "label": "Second borrower: address",  "example": "12 Royal Rd, Rose Hill"},
+    {"key": "co_borrower_date_of_birth", "label": "Second borrower: date of birth", "example": "1992-03-04"},
+    {"key": "co_borrower_document_number", "label": "Second borrower: ID / passport no.", "example": "B654321"},
     {"key": "consumer_ref",             "label": "Ficium borrower reference", "example": "8f2a1c3d"},
     {"key": "deal_amount",              "label": "Deal amount (number)",      "example": "1500000"},
     {"key": "deal_amount_formatted",    "label": "Deal amount (formatted)",   "example": "MUR 1,500,000"},
@@ -520,7 +525,8 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
                        r.term_months AS request_term_months,
                        cp.label AS product_label,
                        ba.full_name, ba.email, ba.phone, ba.address,
-                       ba.date_of_birth, ba.document_number,
+                       ba.date_of_birth, ba.document_number, ba.co_applicants,
+                       marketplace.client_names(ba.full_name, ba.co_applicants) AS names,
                        ii.name AS institution_name
                 FROM marketplace.loan_pipeline lp
                 JOIN marketplace.request r ON r.id = lp.request_id
@@ -538,6 +544,7 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
 
         currency = row.get("currency") or "MUR"
         amount = row.get("deal_amount") or row.get("request_amount") or 0
+        second = (row.get("co_applicants") or [{}])[0]     # one person asks: all of it is empty
         return {
             "borrower_full_name":       row.get("full_name") or "",
             "borrower_email":           row.get("email") or "",
@@ -545,6 +552,11 @@ def _resolve_entity_snapshot(conn: Session, entity_type: str, entity_id: UUID, i
             "borrower_address":         row.get("address") or "",
             "borrower_date_of_birth":   str(row.get("date_of_birth") or ""),
             "borrower_document_number": row.get("document_number") or "",
+            "borrower_names":           row.get("names") or "",
+            "co_borrower_full_name":    second.get("full_name") or "",
+            "co_borrower_address":      second.get("address") or "",
+            "co_borrower_date_of_birth": second.get("date_of_birth") or "",
+            "co_borrower_document_number": second.get("document_number") or "",
             "consumer_ref":             row.get("consumer_ref") or "",
             "deal_amount":              amount,
             "deal_amount_formatted":    f"{currency} {float(amount):,.0f}" if amount else "",
