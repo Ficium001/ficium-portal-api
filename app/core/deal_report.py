@@ -294,7 +294,7 @@ def standing(r: Record) -> Standing:
         said = f"under way since {begun}. Nothing is missing, so it can be finished now."
     when = "" if stage["due_at"] is None else (
         f" It was due on {day(stage['due_at'], year)}." if late else f" Due on {day(stage['due_at'], year)}.")
-    holding += [f"{s['label']} runs at the same time{f', with {w}' if (w := _who(r, s)) else ''}."
+    holding += [f"{s['label']} runs at the same time{f', with {w}' if (w := _who(r, s)) else ''}{', and is late' if s['due_at'] and s['due_at'] < d['now'] else ''}."
                 for s in needed[at + 1:] if s["status"] in ("active", "awaiting_approval")]
     following = next((s["label"] for s in needed[at + 1:] if s["status"] == "pending"), None)
     return Standing(

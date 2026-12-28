@@ -1,4 +1,4 @@
-"""Emails to bank staff about clients and new requests (db/135).
+"""Emails to bank staff about clients, new requests (db/135) and the steps of deals (db/143).
 
 The database decides who gets what and when; this writes the words and sends. No client detail,
 rate or amount is ever in an email: it says that something happened and links to the portal.
@@ -84,6 +84,37 @@ def compose(e: dict[str, Any]) -> tuple[str, list[str], str, str]:
                 [f"A client asked for a {product}, and your bank can make an offer."],
                 "See the request",
                 "/marketplace",
+            )
+        case "step_given":
+            return (
+                f"A step for you: {product}",
+                [f"A deal for a {product} has reached your department, and a step is yours."],
+                "See your steps",
+                "/tasks",
+            )
+        case "step_to_check":
+            return (
+                f"A step to check: {product}",
+                [f"A colleague finished a step of a deal for a {product}. It has to be checked."],
+                "See what to check",
+                "/tasks",
+            )
+        case "step_back":
+            return (
+                f"Sent back to you: {product}",
+                [
+                    f"A step of a deal for a {product} was sent back, with the reason. "
+                    "It has to be done again."
+                ],
+                "See your steps",
+                "/tasks",
+            )
+        case "step_late":
+            return (
+                f"A step is late: {product}",
+                [f"A step of a deal for a {product} is past its time. You have it, or lead it."],
+                "See the deals",
+                "/deals",
             )
         case _:
             n = e["how_many"] or 0

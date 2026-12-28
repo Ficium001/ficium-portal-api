@@ -1315,7 +1315,7 @@ GRANT EXECUTE ON FUNCTION marketplace.advance_pipeline_stage(uuid, uuid, uuid, t
 
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname || '.' || p.proname IN ('institution.live_departments', 'institution.department_of', 'institution.department_people', 'institution.in_department', 'institution.can_work_on', 'institution.is_away', 'institution.step_fields', 'marketplace.deal_facts', 'marketplace.not_needed', 'marketplace.holds_condition', 'marketplace.left_out', 'governance.condition_words', 'marketplace.step_note', 'marketplace.tell_step', 'marketplace.next_for_step', 'marketplace.settle_step', 'marketplace.move_on', 'marketplace.step_doer', 'marketplace.step_history', 'marketplace.step_work', 'marketplace.step_act', 'marketplace.send_back', 'marketplace.run_steps', 'institution.deals_are_theirs', 'institution.works_on_deal', 'institution.department_too_small', 'institution.departments_problem', 'governance.department_words', 'governance.describe_departments', 'institution.apply_departments', 'institution.steps_problem', 'governance.stage_facts') LOOP
+            WHERE n.nspname || '.' || p.proname IN ('institution.live_departments', 'institution.department_of', 'institution.department_people', 'institution.in_department', 'institution.can_work_on', 'institution.is_away', 'institution.step_fields', 'marketplace.deal_facts', 'marketplace.not_needed', 'marketplace.holds_condition', 'marketplace.left_out', 'governance.condition_words', 'marketplace.step_note', 'marketplace.tell_step', 'marketplace.next_for_step', 'marketplace.settle_step', 'marketplace.move_on', 'marketplace.step_doer', 'marketplace.step_history', 'marketplace.step_work', 'marketplace.step_act', 'marketplace.send_back', 'marketplace.run_steps', 'institution.deals_are_theirs', 'institution.works_on_deal', 'institution.department_too_small', 'institution.departments_problem', 'governance.department_words', 'governance.describe_departments', 'institution.apply_departments', 'institution.steps_problem', 'governance.stage_facts', 'public.queue_step_email') LOOP
     EXECUTE format('DROP FUNCTION %s CASCADE', f);
   END LOOP;
 END $$;
@@ -1323,6 +1323,9 @@ DELETE FROM governance.four_eyes_policy WHERE category = 'departments.policy_set
 DELETE FROM governance.four_eyes_bank_lock WHERE category = 'departments.policy_set';
 DELETE FROM governance.four_eyes_catalog WHERE category = 'departments.policy_set';
 DELETE FROM public.portal_notifications WHERE kind IN ('step_given', 'step_to_check', 'step_back', 'step_late');
+DELETE FROM public.portal_email WHERE alert IN ('step_given', 'step_to_check', 'step_back', 'step_late');
+ALTER TABLE public.portal_email DROP CONSTRAINT portal_email_alert_check;
+ALTER TABLE public.portal_email ADD CONSTRAINT portal_email_alert_check CHECK (alert IN ('accepted', 'answer_due', 'answer_late', 'client_update', 'new_request', 'new_requests'));
 ALTER TABLE public.portal_notifications DROP CONSTRAINT portal_notifications_kind_check;
 ALTER TABLE public.portal_notifications ADD CONSTRAINT portal_notifications_kind_check CHECK (kind IN (
   'bid_accepted', 'bid_rejected', 'bid_expired', 'request_closed', 'pipeline_advanced', 'pipeline_approved', 'approval_needed',

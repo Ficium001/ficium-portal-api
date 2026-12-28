@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from app import maintenance
 from app.api import deal_documents, departments, pipeline_templates
-from app.core import deal_report, offer_gate
+from app.core import bank_emails, deal_report, offer_gate
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
 from tests.test_deals_db import _win, d  # noqa: F401
@@ -362,6 +362,33 @@ def test_putting_back_being_away_and_leaving(loan: tuple[Flow, str]) -> None:
     assert maintenance._run_steps()["shared"] >= 1
     assert _at(x, pid)["Offer letter"] == ("active", None) and "Nobody has this yet in Legal" in _notices(x, "head")
     assert maintenance._run_steps()["shared"] == 0, "told once"
+
+
+def test_people_get_an_email_that_names_no_client(loan: tuple[Flow, str]) -> None:
+    x, pid = loan
+    w = x.w
+    _ok(_do(x, "sam", pid, "Client file", "advance"))
+    _ok(_credit(x, pid))
+    _ok(_do(x, _at(x, pid)["Offer letter"][1].lower(), pid, "Offer letter", "advance"))
+    w.q("RESET ROLE")
+    got = w.q("SELECT array_agg(DISTINCT e.alert || ' ' || m.full_name ORDER BY e.alert || ' ' || m.full_name) FROM public.portal_email e JOIN institution.member m ON m.id = e.member_id WHERE e.alert LIKE 'step%%'")
+    assert "step_given Sam" in got and "step_to_check Head" in got
+    for alert in ("step_given", "step_to_check", "step_back", "step_late"):
+        subject, words, _, page = bank_emails.compose({"alert": alert, "product": "Home Loan", "answer_due_at": None, "bid_id": None})
+        assert "home loan" in subject and words and page in ("/tasks", "/deals")
+
+
+def test_credit_itself_can_be_asked_again(loan: tuple[Flow, str]) -> None:
+    x, pid = loan
+    _ok(_do(x, "sam", pid, "Client file", "advance"))
+    _ok(_credit(x, pid))
+    has = _at(x, pid)["Offer letter"][1].lower()
+    _ok(_do(x, has, pid, "Offer letter", "send-back", to=_id(x, pid, "Credit decision"), reason="The rate changed"))
+    at = _at(x, pid)
+    assert at["Credit decision"][0] == "active" and at["Client file"][0] == "completed" and at["Offer letter"][0] == "pending"
+    _refused(_do(x, "head", pid, "Offer letter", "owner", what="give", member_id=x.w.rita), 409, "not open")
+    _ok(_credit(x, pid, "CR-2"))
+    assert _at(x, pid)["Offer letter"][0] == "active"
 
 
 def test_a_late_step_is_told_once(loan: tuple[Flow, str]) -> None:

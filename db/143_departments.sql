@@ -89,6 +89,26 @@ ALTER TABLE public.portal_notifications ADD CONSTRAINT portal_notifications_kind
   'compliance_expiring', 'system', 'deal_booked', 'deal_closed', 'booking_closed', 'client_message', 'task_assigned', 'task_done',
   'task_late', 'answer_due', 'client_update', 'request_given', 'request_late', 'step_given', 'step_to_check', 'step_back', 'step_late'));
 
+-- A person hears of a step by email too: that there is one, for which product, never whose.
+ALTER TABLE public.portal_email DROP CONSTRAINT portal_email_alert_check;
+ALTER TABLE public.portal_email ADD CONSTRAINT portal_email_alert_check CHECK (alert IN (
+  'accepted', 'answer_due', 'answer_late', 'client_update', 'new_request', 'new_requests', 'step_given', 'step_to_check', 'step_back', 'step_late'));
+CREATE FUNCTION public.queue_step_email() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+BEGIN
+  INSERT INTO public.portal_email (institution_id, member_id, alert, ref, product)
+  SELECT NEW.institution_id, NEW.member_id, NEW.kind, NEW.id::text, p.label
+    FROM marketplace.loan_pipeline l JOIN marketplace.request r ON r.id = l.request_id JOIN catalog.product p ON p.id = r.product_id
+   WHERE l.id = (NEW.metadata ->> 'pipeline_id')::uuid AND l.institution_id = NEW.institution_id
+  ON CONFLICT DO NOTHING;
+  RETURN NEW;
+EXCEPTION WHEN OTHERS THEN
+  RAISE WARNING 'step email not queued: %', SQLERRM;  -- an email never stops a deal
+  RETURN NEW;
+END $$;
+CREATE TRIGGER portal_notifications_step_email AFTER INSERT ON public.portal_notifications FOR EACH ROW
+  WHEN (NEW.member_id IS NOT NULL AND NEW.kind IN ('step_given', 'step_to_check', 'step_back', 'step_late')) EXECUTE FUNCTION public.queue_step_email();
+
 -- 2. Departments ---------------------------------------------------------------------
 CREATE FUNCTION institution.live_departments(p_institution uuid) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
@@ -330,14 +350,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
   SELECT jsonb_build_object('department_key', x.key, 'department', x.dept ->> 'name', 'owner_id', x.owner_id, 'owner', coalesce(nullif(btrim(o.full_name), ''), o.email),
            'mine', x.owner_id IS NOT NULL AND x.owner_id = p_member, 'reason', x.rejection_reason,
            'can_take', x.able AND x.status = 'active' AND x.owner_id IS NULL AND (x.dept IS NULL OR x.inside),
-           'can_give', x.able AND x.open AND x.lead,
-           'can_put_back', x.able AND x.open AND x.owner_id IS NOT NULL AND (x.lead OR x.owner_id = p_member),
+           'can_give', x.able AND x.status = 'active' AND x.lead,
+           'can_put_back', x.able AND x.status = 'active' AND x.owner_id IS NOT NULL AND (x.lead OR x.owner_id = p_member),
            'can_do', x.able AND x.status = 'active' AND (x.dept IS NULL OR x.owner_id = p_member OR (x.owner_id IS NULL AND x.inside)),
            'checker', x.able AND x.status = 'awaiting_approval' AND NOT x.approval_route AND (x.dept IS NULL OR x.checks),
            'worked', x.worked,
            'can_send_back', x.able AND (x.status = 'active' OR (x.status = 'awaiting_approval' AND NOT x.approval_route))
               AND (x.dept IS NULL OR x.checks OR x.owner_id = p_member OR (x.owner_id IS NULL AND x.inside)))
-    FROM (SELECT s.*, d.approval_route, y.dept, y.dept ->> 'key' AS key, s.status IN ('active', 'awaiting_approval') AS open,
+    FROM (SELECT s.*, d.approval_route, y.dept, y.dept ->> 'key' AS key,
                  institution.in_department(y.dept, p_member) AS inside, institution.can_work_on(p_member, l.id) AND l.status = 'active' AS able,
                  coalesce((y.dept -> 'checkers') ? p_member::text OR (y.dept -> 'heads') ? p_member::text, false) AS checks,
                  (y.dept IS NULL OR coalesce((y.dept -> 'heads') ? p_member::text, false) OR me.admin
@@ -352,7 +372,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
     LEFT JOIN institution.member o ON o.id = x.owner_id
 $$;
 
-/** Take, give or put back one open step. */
+/** Take, give or put back a step that is being worked on. */
 CREATE FUNCTION marketplace.step_act(p_member uuid, p_stage uuid, p_what text, p_to uuid DEFAULT NULL, p_reason text DEFAULT NULL) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE w jsonb; s record; dept jsonb; v_reason text := nullif(btrim(p_reason), '');
@@ -362,7 +382,7 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'STEP_NOT_FOUND'; END IF;
   w := marketplace.step_work(p_member, p_stage);
   dept := institution.department_of(institution.live_departments(s.institution_id), s.department_key);
-  IF s.status NOT IN ('active', 'awaiting_approval') THEN RAISE EXCEPTION 'STEP_REFUSED: This step is not open.'; END IF;
+  IF s.status <> 'active' THEN RAISE EXCEPTION 'STEP_REFUSED: %', CASE s.status WHEN 'awaiting_approval' THEN 'It waits to be checked. Send it back first.' ELSE 'This step is not open.' END; END IF;
   IF length(v_reason) > 300 THEN RAISE EXCEPTION 'STEP_REFUSED: Keep the reason under 300 characters.'; END IF;
   IF p_what = 'take' THEN
     IF NOT (w ->> 'can_take')::boolean THEN RAISE EXCEPTION 'STEP_REFUSED: %', CASE WHEN s.owner_id = p_member THEN 'You already have it.' WHEN s.owner_id IS NOT NULL THEN (w ->> 'owner') || ' already has it.'
@@ -772,7 +792,7 @@ DO $$ DECLARE f regprocedure; BEGIN
               'institution.step_fields', 'marketplace.deal_facts', 'marketplace.not_needed', 'marketplace.holds_condition', 'marketplace.left_out', 'governance.condition_words', 'marketplace.step_note', 'marketplace.tell_step', 'marketplace.next_for_step', 'marketplace.settle_step',
               'marketplace.move_on', 'marketplace.step_doer', 'marketplace.step_history', 'marketplace.step_work', 'marketplace.step_act', 'marketplace.send_back', 'marketplace.run_steps', 'institution.deals_are_theirs',
               'institution.works_on_deal', 'institution.department_too_small', 'institution.departments_problem', 'governance.department_words', 'governance.describe_departments', 'institution.apply_departments',
-              'institution.steps_problem', 'governance.stage_facts') LOOP
+              'institution.steps_problem', 'governance.stage_facts', 'public.queue_step_email') LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated; GRANT EXECUTE ON FUNCTION %s TO portal_service', f, f);
   END LOOP;
 END $$;

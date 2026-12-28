@@ -74,6 +74,13 @@ def badges(
             raise HTTPException(status_code=403)
         return pipeline.list_pipelines(status=status, claims=claims, conn=conn)
 
+    seen: dict[str, list[dict]] = {}
+
+    def active_deals() -> list[dict]:      # counted twice below, read once
+        if "active" not in seen:
+            seen["active"] = deals("active")
+        return seen["active"]
+
     def tasks() -> list[dict]:
         if not has_pipeline or not may(claims, "inst:pipeline"):
             raise HTTPException(status_code=403)
@@ -100,7 +107,7 @@ def badges(
             conn, "live_bids",
             lambda: marketplace.list_my_bids(status=None, claims=claims, conn=conn),
             submitted),
-        "active_deals": _count(conn, "active_deals", lambda: deals("active"), lambda r: True),
+        "active_deals": _count(conn, "active_deals", active_deals, lambda r: True),
         "awaiting_booking": _count(
             conn, "awaiting_booking", lambda: deals("completed"), lambda r: not r.get("booked")),
         "awaiting_signature": _count(
@@ -120,4 +127,8 @@ def badges(
             lambda: approval_engine.my_inbox(conn=conn, claims=claims),
             lambda r: not r.get("my_vote")),
         "my_tasks": _count(conn, "my_tasks", tasks, lambda r: True),
+        # Deals with a step for me to do or to check (db/143).
+        "my_steps": _count(
+            conn, "my_steps", active_deals,
+            lambda r: any(s["for_me"] for s in r["open_stages"])),
     }
