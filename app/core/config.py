@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     db_ssl_root_cert:    str = Field(default="", description="Supabase CA: PEM text or path")
     db_sslmode:          str = Field(default="", description="TLS mode override")
 
+    # Public holidays online (core/public_holidays.py): a Calendarific key. Empty = only by hand.
+    holidays_api_key: str = ""
+
     # ── Cross-project: Ficium App database (marketplace pool) ──
     @field_validator("database_url", mode="before")
     @classmethod

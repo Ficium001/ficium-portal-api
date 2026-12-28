@@ -80,6 +80,7 @@ FOUR_EYES_OPS = frozenset({
     "api_channel.resume",
     "doc_type.set",
     "market.set",
+    "holidays.set",
 })
 MAX_WAIVER_DAYS = 180
 
@@ -1112,6 +1113,40 @@ def _c_market_set(conn: Session, args: dict, ctx: dict) -> dict:
     return {"country": country, **after}
 
 
+def _q_holidays_list(conn: Session, args: dict, actor: str) -> list[dict]:
+    """The public holidays of every country, from this year on (db/145). online: what the source says, where it differs."""
+    return [dict(r) for r in conn.execute(text("""
+        SELECT c.code || ':' || y.year AS id, c.code AS country, c.name, y.year, y.days, y.source, y.checked, y.online, y.online_at, y.updated_at,
+               (SELECT count(*) FROM institution.institution i
+                 WHERE (i.work_hours ->> 'public')::boolean AND institution.home_market(i.id) = c.code)::int AS banks
+          FROM catalog.public_holiday_year y JOIN catalog.country c ON c.code = y.country
+         WHERE y.year >= extract(year FROM now()) ORDER BY c.name, y.year
+    """)).mappings().all()]
+
+
+def _c_holidays_set(conn: Session, args: dict, ctx: dict) -> dict:
+    """The public holidays of one country and year, checked by Ficium. Four-eyes. Every bank there gets them."""
+    country, year, days = str(args.get("country") or ""), args.get("year"), args.get("days")
+    if not re.fullmatch(r"[A-Z]{2}", country) or not isinstance(year, int) or isinstance(year, bool) or not isinstance(days, dict):
+        raise ChannelError(422, "invalid_field", "country (2 letters), year and days are required")
+    reason = _reason(args.get("reason"))
+    if conn.execute(text("SELECT 1 FROM catalog.country WHERE code = :c"), {"c": country}).first() is None:
+        raise ChannelError(404, "not_found", "Country not found.")
+    problem = conn.execute(text("SELECT catalog.public_holidays_problem(:y, CAST(:d AS jsonb))"), {"y": year, "d": json.dumps(days)}).scalar()
+    if problem:
+        raise ChannelError(422, "invalid_field", problem)
+    before = conn.execute(text("SELECT days, checked FROM catalog.public_holiday_year WHERE country = :c AND year = :y FOR UPDATE"),
+                          {"c": country, "y": year}).mappings().first()
+    if before and before["checked"] and before["days"] == days:
+        raise ChannelError(409, "unchanged", "Nothing would change.")
+    conn.execute(text("SELECT catalog.set_public_holidays(:c, :y, CAST(:d AS jsonb), 'Checked by Ficium', true, CAST(:by AS uuid))"),
+                 {"c": country, "y": year, "d": json.dumps(days), "by": ctx["checker"]})
+    _audit(conn, ctx["checker"], "holidays.changed", "public_holiday_year", None, None,
+           {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason, "country": country, "year": year,
+            "before": before["days"] if before else None, "after": days})
+    return {"country": country, "year": year, "days": len(days)}
+
+
 def _lockable(conn: Session, category: Any) -> dict:
     cat = str(category or "")
     if not re.fullmatch(r"[a-z_]+\.[a-z_]+", cat) or cat.startswith("four_eyes."):
@@ -1395,6 +1430,7 @@ SYNC_QUERIES["commission.preview"] = _q_commission_preview
 SYNC_QUERIES["four_eyes.controls"] = _q_four_eyes_controls
 SYNC_QUERIES["marketplace.settings"] = _q_marketplace_settings
 SYNC_QUERIES["markets.list"] = _q_markets_list
+SYNC_QUERIES["holidays.list"] = _q_holidays_list
 SYNC_QUERIES["institution.products"] = _q_institution_products
 
 
@@ -1815,6 +1851,7 @@ COMMANDS: dict[str, Callable[[Session, dict, dict], dict]] = {
     "document.register": _c_document_register,
     "doc_type.set": _c_doc_type_set,
     "market.set": _c_market_set,
+    "holidays.set": _c_holidays_set,
     "waiver.grant": _c_waiver_grant,
     "waiver.revoke": _c_waiver_revoke,
     "institution.approve": _c_institution_approve,

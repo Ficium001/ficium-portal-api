@@ -57,7 +57,7 @@ class Policy(BaseModel):
     admins: bool = True
     pass_on: str = "heads"
     deals: str = "all"
-    hours: dict[str, Any] | None = None
+    hours: Literal[True] | None = None      # in the bank's working hours (db/145), or day and night
 
 
 class PreviewBody(BaseModel):
@@ -205,7 +205,7 @@ def starter(people: list[dict[str, Any]], me: str, fields: list[dict[str, Any]],
             {"section": "private", "when": [{"field": "net_worth", "op": "gte", "value": next((x for x in limits if x >= 10_000_000), limits[-1])}]},
         ],
         "default": "retail", "others": "all", "admins": True, "pass_on": "heads", "deals": "all",
-        "hours": {"days": [1, 2, 3, 4, 5], "from": "08:30", "to": "16:30", "closed": []},
+        "hours": True,
     }
 
 

@@ -75,7 +75,7 @@ _STAGES = text("""
     SELECT psi.id, psi.stage_def_id, psi.position, psi.status::text AS status, psi.notes, psi.rejection_reason,
            d.label, d.approval_route, d.decision_source, d.sla_hours,
            timezone(i.timezone, psi.started_at) AS started_at, timezone(i.timezone, psi.submitted_at) AS submitted_at,
-           timezone(i.timezone, psi.completed_at) AS completed_at, timezone(i.timezone, marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused)) AS due_at,
+           timezone(i.timezone, psi.completed_at) AS completed_at, timezone(i.timezone, marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused, i.id)) AS due_at,
            psi.client_since IS NOT NULL AND psi.client_paused AS clock_stopped,
            psi.approval_instance_id, coalesce(nullif(btrim(o.full_name), ''), o.email) AS owner, marketplace.left_out(psi.id) IS NOT NULL AS left_out,
            institution.department_of(institution.live_departments(i.id), coalesce(psi.department_key, d.department_key)) ->> 'name' AS department,
