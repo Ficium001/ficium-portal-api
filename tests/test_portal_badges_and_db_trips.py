@@ -1,6 +1,8 @@
 """Nav badges in one request; fewer DB round trips per request."""
 from __future__ import annotations
 
+import ast
+import inspect
 import os
 from contextlib import contextmanager
 from typing import Any
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
 
 from app import deps  # noqa: E402
+from app.api import portal_badges  # noqa: E402
 from app.deps import current_claims, tenant_conn  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -159,3 +162,22 @@ def test_own_pending_items_do_not_count_as_needing_me() -> None:
     with client(["pipeline"], pending=queues) as (c, _):
         body = c.get("/portal/badges").json()
     assert body["pending_bid_actions"] == 2 and body["pending_internal"] == 0
+
+
+def test_every_list_gets_all_it_needs() -> None:
+    """Called in-process, a list gets no value from FastAPI: what a badge leaves out arrives as a
+    `Depends` or `Query` object, the count fails, and the badge is empty (the open requests, db/140)."""
+    seen, missing = 0, []
+    for call in ast.walk(ast.parse(inspect.getsource(portal_badges))):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)):
+            continue
+        module = getattr(portal_badges, call.func.value.id, None)
+        if not (inspect.ismodule(module) and module.__name__.startswith("app.api.")):
+            continue
+        seen += 1
+        params = list(inspect.signature(getattr(module, call.func.attr)).parameters.values())
+        given = {p.name for p in params[:len(call.args)]} | {k.arg for k in call.keywords}
+        missing += [f"{call.func.attr}({p.name})" for p in params if p.name not in given
+                    and type(p.default).__module__.startswith("fastapi")]
+    assert seen >= 8 and missing == []
