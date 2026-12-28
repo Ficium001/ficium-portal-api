@@ -25,6 +25,7 @@ from .api.booking import router as booking_router
 from .api.catalog import router as catalog_router
 from .api.client_contact import router as client_contact_router
 from .api.client_tiers import router as client_tiers_router
+from .api.client_wait import router as client_wait_router
 from .api.controls import router as controls_router
 from .api.deal_document_uploads import router as deal_document_uploads_router
 from .api.deal_documents import router as deal_documents_router
@@ -268,6 +269,7 @@ app.include_router(client_contact_router)  # how soon the bank contacts a client
 app.include_router(reference_rates_router)
 app.include_router(sections_router)    # who inside the bank gets which request (db/141)
 app.include_router(departments_router) # who inside the bank works on a deal (db/143)
+app.include_router(client_wait_router) # while a deal waits for the client (db/144)
 app.include_router(net_worth_router)    # the bank's own net worth ranges (db/142)
 app.include_router(client_tiers_router)    # the bank's own client tiers (db/140)
 app.include_router(portal_badges_router)

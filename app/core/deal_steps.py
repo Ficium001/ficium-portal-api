@@ -86,12 +86,13 @@ def steps_of(conn: Session, institution_id: str, member_id: str | None, deals: l
     return {str(r.id): {"stages_total": r.total, "open_stages": r.open} for r in conn.execute(text("""
         SELECT l.id, (SELECT count(*) FROM marketplace.pipeline_stage_instance x WHERE x.pipeline_id = l.id AND marketplace.left_out(x.id) IS NULL)::int AS total,
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                    'id', x.id, 'label', d.label, 'status', x.status, 'due_at', x.sla_due_at, 'late', COALESCE(x.sla_due_at < now(), false),
+                    'id', x.id, 'label', d.label, 'status', x.status, 'due_at', t.due, 'late', COALESCE(t.due < now(), false), 'waiting', marketplace.step_waiting(x.id),
                     'department_key', w.work -> 'department_key', 'department', w.work -> 'department', 'owner', w.work -> 'owner',
                     'for_me', CASE WHEN x.status = 'active' THEN w.work -> 'mine'
                                    ELSE to_jsonb(w.work ->> 'department_key' IS NOT NULL AND w.work @> '{"checker": true, "worked": false}') END) ORDER BY x.position)
                    FROM marketplace.pipeline_stage_instance x JOIN institution.pipeline_stage_def d ON d.id = x.stage_def_id
                    CROSS JOIN LATERAL (SELECT marketplace.step_work(CAST(:me AS uuid), x.id) AS work) w
+                   CROSS JOIN LATERAL (SELECT marketplace.due_now(x.sla_due_at, x.client_since, x.client_paused) AS due) t
                   WHERE x.pipeline_id = l.id AND l.status = 'active' AND x.status IN ('active', 'awaiting_approval')), '[]'::jsonb) AS open
           FROM marketplace.loan_pipeline l WHERE l.id = ANY (CAST(:ids AS uuid[])) AND l.institution_id = CAST(:iid AS uuid)
     """), {"ids": deals, "iid": institution_id, "me": member_id}).fetchall()} if deals else {}

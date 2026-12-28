@@ -127,8 +127,8 @@ def badges(
             lambda: approval_engine.my_inbox(conn=conn, claims=claims),
             lambda r: not r.get("my_vote")),
         "my_tasks": _count(conn, "my_tasks", tasks, lambda r: True),
-        # Deals with a step for me to do or to check (db/143).
+        # Deals with a step for me to do or to check (db/143), not those that wait for the client.
         "my_steps": _count(
             conn, "my_steps", active_deals,
-            lambda r: any(s["for_me"] for s in r["open_stages"])),
+            lambda r: any(s["for_me"] and not (s["waiting"] or {}).get("client") for s in r["open_stages"])),
     }

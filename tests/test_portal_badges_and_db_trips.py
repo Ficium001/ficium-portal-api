@@ -51,7 +51,8 @@ def client(modules: list[str], **lists: Any):
     defaults = {
         "requests": [{"id": 1}, {"id": 2}],
         "bids": [{"status": "submitted"}, {"status": "accepted"}],
-        "pipelines": {"active": [{"open_stages": [{"for_me": m}]} for m in (True, False, False)],
+        "pipelines": {"active": [{"open_stages": [{"for_me": m, "waiting": None}]}
+                                 for m in (True, False, False)],
                       "completed": [{"booked": True}, {"booked": False}]},
         "envelopes": [{"status": "sent"}, {"status": "completed"}],
         "pending": {"bids": [{"action_status": "pending"}], "internal": []},

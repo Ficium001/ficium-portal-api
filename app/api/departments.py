@@ -194,7 +194,7 @@ def my_departments(claims: dict[str, Any] = Depends(current_claims)) -> dict[str
                 people = svc.execute(text("""
                     SELECT m.id::text AS id, coalesce(m.full_name, m.email) AS name, institution.is_away(m.id) AS away, a.until,
                            count(s.id) FILTER (WHERE s.status = 'active')::int AS waiting,
-                           count(s.id) FILTER (WHERE s.sla_due_at < now())::int AS late
+                           count(s.id) FILTER (WHERE marketplace.due_now(s.sla_due_at, s.client_since, s.client_paused) < now())::int AS late
                       FROM institution.member m LEFT JOIN institution.member_away a ON a.member_id = m.id
                       LEFT JOIN (marketplace.pipeline_stage_instance s JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id AND l.status = 'active')
                              ON s.owner_id = m.id AND s.department_key = :k AND s.status IN ('active', 'awaiting_approval')
@@ -212,9 +212,10 @@ def my_departments(claims: dict[str, Any] = Depends(current_claims)) -> dict[str
 _RESULT = """
            count(*)::int AS started, count(*) FILTER (WHERE s.status = 'completed')::int AS done,
            count(*) FILTER (WHERE s.status IN ('active', 'awaiting_approval'))::int AS open,
-           count(*) FILTER (WHERE coalesce(s.completed_at, now()) > s.sla_due_at)::int AS late,
+           count(*) FILTER (WHERE coalesce(s.completed_at, now()) > marketplace.due_now(s.sla_due_at, s.client_since, s.client_paused))::int AS late,
            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM marketplace.step_event e WHERE e.stage_id = s.id AND e.what IN ('refused', 'reopened')))::int AS sent_back,
-           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM s.completed_at - s.started_at)) FILTER (WHERE s.status = 'completed') / 3600)::numeric, 1) AS hours
+           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM s.completed_at - s.started_at - s.client_time)) FILTER (WHERE s.status = 'completed') / 3600)::numeric, 1) AS hours,
+           round((avg(extract(epoch FROM s.client_time + coalesce(now() - s.client_since, '0'))) / 3600)::numeric, 1) AS client_hours
       FROM marketplace.pipeline_stage_instance s JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id
       LEFT JOIN institution.member m ON m.id = s.owner_id
      WHERE l.institution_id = CAST(:iid AS uuid) AND s.department_key = ANY (:k) AND s.started_at > now() - make_interval(days => :d)
@@ -241,6 +242,6 @@ def department_results(
         total = {r["key"]: dict(r) for r in svc.execute(text("SELECT s.department_key AS key, " + _RESULT + " GROUP BY 1"), of).mappings()}
         # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  (constant SQL; values are bound)
         people = [dict(r) for r in svc.execute(text("SELECT s.department_key AS key, coalesce(m.full_name, m.email) AS name, " + _RESULT + " GROUP BY 1, 2 ORDER BY 2 NULLS LAST"), of).mappings()]
-    empty = {"started": 0, "done": 0, "open": 0, "late": 0, "sent_back": 0, "hours": None}
+    empty = {"started": 0, "done": 0, "open": 0, "late": 0, "sent_back": 0, "hours": None, "client_hours": None}
     return {"days": days, "departments": [{**empty, **total.get(d["key"], {}), "key": d["key"], "name": d["name"],
                                            "people": [p for p in people if p["key"] == d["key"]]} for d in mine]}

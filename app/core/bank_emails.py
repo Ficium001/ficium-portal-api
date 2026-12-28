@@ -109,6 +109,20 @@ def compose(e: dict[str, Any]) -> tuple[str, list[str], str, str]:
                 "See your steps",
                 "/tasks",
             )
+        case "client_done":
+            return (
+                f"A client sent everything: {product}",
+                [f"A client sent the last paper you need for a {product}. It has to be checked."],
+                "See your steps",
+                "/tasks",
+            )
+        case "client_slow":
+            return (
+                f"A client is slow: {product}",
+                [f"A deal for a {product} has waited for papers from the client for some days."],
+                "See your steps",
+                "/tasks",
+            )
         case "step_late":
             return (
                 f"A step is late: {product}",

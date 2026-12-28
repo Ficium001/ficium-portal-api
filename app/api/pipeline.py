@@ -10,6 +10,7 @@
 #   GET  /pipelines/{id}/stages/{stage_id}/people    — who in its department can be given a stage   inst:pipeline
 #   POST /pipelines/{id}/stages/{stage_id}/owner     — take, give or put back a stage              inst:pipeline
 #   POST /pipelines/{id}/stages/{stage_id}/send-back — to who did it, or to an earlier stage       inst:pipeline
+#   POST /pipelines/{id}/stages/{stage_id}/remind    — remind the client of the papers to send      inst:pipeline
 #   POST /pipelines/{id}/close                         — decline (bank) or withdraw (borrower), with reason   inst:pipeline
 #   POST /pipelines/{id}/credit-decision               — record a decision made in the bank's own system   inst:approvals
 # Every POST also refuses view-only members.
@@ -157,13 +158,13 @@ def list_pipelines(
             psd.stage_key                                   AS current_stage_key,
             psi_cur.status                                  AS current_stage_status,
             psi_cur.id                                      AS current_stage_instance_id,
-            psi_cur.sla_due_at                              AS current_sla_due_at,
+            marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused) AS current_sla_due_at,
             -- progress counts
             (SELECT COUNT(*) FROM marketplace.pipeline_stage_instance x
              WHERE x.pipeline_id = lp.id AND x.status = 'completed')::int AS stages_completed,
             -- SLA breached if active and past due
             (psi_cur.sla_due_at IS NOT NULL
-             AND psi_cur.sla_due_at < now()
+             AND marketplace.due_now(psi_cur.sla_due_at, psi_cur.client_since, psi_cur.client_paused) < now()
              AND psi_cur.status NOT IN ('completed','skipped'))            AS sla_breached,
             -- booked in the bank's core system (db/025)
             EXISTS (SELECT 1 FROM marketplace.loan_booking b
@@ -263,7 +264,8 @@ def get_pipeline(
             psi.approved_at,
             psi.started_at,
             psi.completed_at,
-            psi.sla_due_at,
+            marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused) AS sla_due_at,
+            marketplace.step_waiting(psi.id) AS waiting,
             psi.updated_at,
             -- from stage def
             psd.stage_key,
@@ -290,7 +292,7 @@ def get_pipeline(
             psd.sla_hours,
             -- SLA breach flag
             (psi.sla_due_at IS NOT NULL
-             AND psi.sla_due_at < now()
+             AND marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused) < now()
              AND psi.status NOT IN ('completed','skipped'))  AS sla_breached,
             psd.alongside,
             marketplace.left_out(psi.id) AS left_out,
@@ -718,6 +720,26 @@ def send_stage_back(pipeline_id: UUID, stage_id: UUID, body: SendBackBody, claim
         queue_stage_changed(conn, iid, pid, back["stage_id"], "active", next_stage_id=back["stage_id"], note=body.reason.strip())
         conn.commit()
     return {"stage_id": back["stage_id"], "again": len(back["again"])}
+
+
+@router.post("/{pipeline_id}/stages/{stage_id}/remind", dependencies=_WRITES)
+def remind_client(pipeline_id: UUID, stage_id: UUID, claims: dict = Depends(current_claims)) -> dict:
+    """A message from the bank to the client, naming the papers still to come (db/144). Once a day at most."""
+    with service_session() as conn:
+        _own_deal(conn, claims.get("institution_id"), str(pipeline_id), str(stage_id))
+        mine = work(conn, claims.get("member_id"), str(stage_id))
+        if not (mine.get("can_do") or mine.get("can_give")):
+            raise HTTPException(status_code=403, detail="Only the person who has this step, or the head, can remind the client.")
+        try:
+            conn.execute(text("SELECT marketplace.remind_client(CAST(:sid AS uuid), CAST(:me AS uuid))"),
+                         {"sid": str(stage_id), "me": claims.get("member_id")})
+        except DBAPIError as exc:
+            conn.rollback()
+            if "CHAT_" in str(exc):
+                raise HTTPException(status_code=409, detail="The conversation with this client is closed.") from exc
+            raise refusal(exc) from exc
+        conn.commit()
+    return {"ok": True}
 
 
 # ── POST /pipelines/{id}/close ────────────────────────────────────────────────
