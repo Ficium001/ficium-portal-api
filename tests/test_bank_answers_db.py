@@ -26,7 +26,7 @@ class Accepted:
         self.bid = str(w.place())
         w.q("RESET ROLE")
         self.rival_bank, self.rival = str(uuid.uuid4()), str(uuid.uuid4())
-        w.raw("INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved) VALUES (%s,'Rival','Rival','commercial_bank','MUS',true)", self.rival_bank)
+        w.raw("INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved, timezone) VALUES (%s,'Rival','Rival','commercial_bank','MUS',true,'Indian/Mauritius')", self.rival_bank)
         w.q("SELECT institution.ensure_workflow(%s,%s)", self.rival_bank, w.product)
         w.raw("""INSERT INTO marketplace.bid (id, request_id, institution_id, rate, rate_type, amount_offered, term_months, status, submitted_via)
                  VALUES (%s,%s,%s,0.09,'fixed',1000000,240,'submitted','portal')""", self.rival, w.request, self.rival_bank)

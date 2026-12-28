@@ -66,8 +66,8 @@ class World:
             for pid, code, label in ((self.home, "home_loan", "Home Loan"), (self.savings, "savings_plan", "Savings Plan")):
                 self.q("INSERT INTO catalog.product (id, family_id, code, label) VALUES (%s,%s,%s,%s)", pid, self.family, code, label)
             for bank, label in ((self.a, "Bank A"), (self.b, "Bank B")):
-                self.q("""INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved)
-                          VALUES (%s,%s,%s,'commercial_bank','MUS',true)""", bank, label, label)
+                self.q("""INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved, timezone)
+                          VALUES (%s,%s,%s,'commercial_bank','MUS',true,'Indian/Mauritius')""", bank, label, label)
             for who, bank in (("asha", self.a), ("ben", self.a), ("eve", self.b)):
                 self.q("INSERT INTO institution.member (institution_id, auth_user_id, email, full_name) VALUES (%s,%s,%s,%s)",
                        bank, self.sub[who], f"{who}-{uuid.uuid4().hex[:6]}@bank.test", who.title())
@@ -408,7 +408,9 @@ def test_client_details_are_read_only_for_banks_and_closed_to_ci(w: World) -> No
     _details(w, full_name="Sam Sample")
     visible = "SELECT (SELECT count(*) FROM marketplace.request) AS r, (SELECT count(*) FROM marketplace.request_client) AS c"
     w.offer(w.a)
-    # A bank that may see the request (db/111: it bid, or offers the product) sees the details; another sees neither.
+    # A bank that may see the request (db/111: it is open in its country, or it bid) sees the details; one in another
+    # country sees neither. (Without the countries' 3-letter codes no bank here had a country, until db/147.)
+    w.q("UPDATE institution.institution SET country = 'KEN' WHERE id = %s", w.b)
     assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
     assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
     # Bidding closed, the client still choosing: only a bank with a live offer keeps them.

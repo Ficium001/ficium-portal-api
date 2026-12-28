@@ -151,8 +151,8 @@ def test_dates_are_the_banks_own(r: Flow) -> None:
 def test_another_bank_and_a_deal_that_does_not_exist(r: Flow) -> None:
     w, pid = r.w, _win(r)
     w.q("SET LOCAL session_replication_role = replica")
-    other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved) "
-                "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true) RETURNING id::text")
+    other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved, timezone) "
+                "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true, 'Indian/Mauritius') RETURNING id::text")
     w.q("SET LOCAL session_replication_role = origin")
     w.q("UPDATE institution.member SET institution_id = %s WHERE id = %s", other, w.outsider)
     for keys, status, words in (([DEALS], 404, "Deal not found"), ([CREDIT], 403, "You need access to Deals")):

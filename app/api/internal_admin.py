@@ -259,7 +259,7 @@ UPLOAD_TYPES = DOC_UPLOAD_TYPES
 
 def _q_doc_types_list(conn: Session, args: dict, actor: str) -> list[dict]:
     rows = conn.execute(text("""
-        SELECT id, code, label, description, is_mandatory, applies_to, sort_order,
+        SELECT id, code, label, description, is_mandatory, applies_to, countries, sort_order,
                retired_at, updated_at, updated_by,
                (SELECT count(*) FROM institution.doc d WHERE d.doc_type_id = dt.id) AS documents
           FROM institution.doc_type dt
@@ -731,6 +731,13 @@ def _c_doc_type_set(conn: Session, args: dict, ctx: dict) -> dict:
                 or any(a not in INSTITUTION_TYPES for a in applies) or len(set(applies)) != len(applies)):
             raise ChannelError(422, "invalid_field",
                                f"applies_to must be null or a list of {', '.join(INSTITUTION_TYPES)}")
+    countries = args.get("countries")
+    if countries is not None:
+        if (not isinstance(countries, list) or not countries or len(set(map(str, countries))) != len(countries)
+                or conn.execute(text("SELECT count(*) FROM catalog.country WHERE code = ANY (CAST(:c AS text[]))"),
+                                {"c": [str(x) for x in countries]}).scalar() != len(countries)):
+            raise ChannelError(422, "invalid_field", "countries must be null or a list of 2-letter country codes")
+        countries = sorted(countries)
     order = args.get("sort_order", 0)
     if not isinstance(order, int) or isinstance(order, bool) or not 0 <= order <= 1000:
         raise ChannelError(422, "invalid_field", "sort_order must be 0-1000")
@@ -742,14 +749,14 @@ def _c_doc_type_set(conn: Session, args: dict, ctx: dict) -> dict:
         "SELECT id, retired_at FROM institution.doc_type WHERE code = :c FOR UPDATE"
     ), {"c": code}).fetchone()
     params = {"c": code, "l": label, "d": description, "m": mandatory, "a": applies,
-              "o": order, "by": ctx["checker"]}
+              "cs": countries, "o": order, "by": ctx["checker"]}
     if existing is None:
         if retired:
             raise ChannelError(422, "invalid_field", "A new document type cannot start retired.")
         row = conn.execute(text("""
             INSERT INTO institution.doc_type
-                (code, label, description, is_mandatory, applies_to, sort_order, updated_by)
-            VALUES (:c, :l, :d, :m, CAST(:a AS text[]), :o, CAST(:by AS uuid))
+                (code, label, description, is_mandatory, applies_to, countries, sort_order, updated_by)
+            VALUES (:c, :l, :d, :m, CAST(:a AS text[]), CAST(:cs AS text[]), :o, CAST(:by AS uuid))
             RETURNING *
         """), params).fetchone()
         action = "created"
@@ -757,7 +764,7 @@ def _c_doc_type_set(conn: Session, args: dict, ctx: dict) -> dict:
         row = conn.execute(text("""
             UPDATE institution.doc_type
                SET label = :l, description = :d, is_mandatory = :m,
-                   applies_to = CAST(:a AS text[]), sort_order = :o,
+                   applies_to = CAST(:a AS text[]), countries = CAST(:cs AS text[]), sort_order = :o,
                    retired_at = CASE WHEN :r THEN coalesce(retired_at, now()) ELSE NULL END,
                    updated_at = now(), updated_by = CAST(:by AS uuid)
              WHERE code = :c
@@ -774,7 +781,7 @@ def _c_doc_type_set(conn: Session, args: dict, ctx: dict) -> dict:
     """), {"c": code}).scalar()
     _audit(conn, ctx["checker"], f"compliance.doc_type_{action}", "doc_type", str(out["id"]), None,
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "code": code,
-            "label": label, "is_mandatory": mandatory, "applies_to": applies, "retired": retired})
+            "label": label, "is_mandatory": mandatory, "applies_to": applies, "countries": countries, "retired": retired})
     return out
 
 
@@ -1064,52 +1071,108 @@ APR_METHODS = ("nominal", "effective")
 
 
 def _q_markets_list(conn: Session, args: dict, actor: str) -> list[dict]:
-    """Every country's bidding rules (catalog.market_rule, db/111)."""
+    """Every country with its rules (catalog.market_rule, db/111; every country since db/147)."""
     return [dict(r) for r in conn.execute(text("""
-        SELECT c.code AS country, c.name, c.currency, m.status, m.apr_label, m.apr_note, m.apr_method,
+        SELECT c.code AS country, c.name, c.currency, c.timezone, m.status, m.apr_label, m.apr_note, m.apr_method,
+               m.acceptance_days, m.max_improvements, m.default_validity_days, m.max_validity_days,
+               m.disclosure, m.late_charges_required, m.reference_required, m.locale, m.id_document_label,
                m.reviewed_by, m.reviewed_at, m.updated_at,
                (SELECT count(*) FROM marketplace.bid b JOIN marketplace.request r ON r.id = b.request_id
-                 WHERE r.country = c.code AND b.status IN ('submitted', 'under_review')) AS live_offers
+                 WHERE r.country = c.code AND b.status IN ('submitted', 'under_review')) AS live_offers,
+               (SELECT count(*) FROM institution.institution i
+                 WHERE upper(btrim(i.country)) IN (c.code::text, c.iso3::text)) AS banks
           FROM catalog.market_rule m JOIN catalog.country c ON c.code = m.country
          ORDER BY (m.status = 'live') DESC, c.name
     """)).mappings().all()]
 
 
+# What one country's rules are made of. (kind, lowest or shortest, highest or longest) or the words allowed.
+MARKET_FIELDS: dict[str, tuple[str, int, int] | tuple[str, ...] | type[bool]] = {
+    "status": ("draft", "live"),
+    "apr_label": ("text", 2, 30), "apr_note": ("text", 0, 300), "apr_method": APR_METHODS,
+    "acceptance_days": ("number", 0, 60), "max_improvements": ("number", 0, 10),
+    "default_validity_days": ("number", 1, 365), "max_validity_days": ("number", 1, 365),
+    "disclosure": ("bank_choice", "named_only"),
+    "late_charges_required": bool, "reference_required": bool,
+    "locale": ("text", 2, 35), "id_document_label": ("text", 2, 40), "timezone": ("text", 3, 60),
+}
+_LOCALE = re.compile(r"[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?")
+
+
+def _market_value(key: str, v: Any) -> Any:
+    rule = MARKET_FIELDS[key]
+    if rule is bool:
+        if not isinstance(v, bool):
+            raise ChannelError(422, "invalid_field", f"{key} must be true or false")
+        return v
+    assert isinstance(rule, tuple)
+    if rule[0] == "number":
+        low, high = int(rule[1]), int(rule[2])
+        if not isinstance(v, int) or isinstance(v, bool) or not low <= v <= high:
+            raise ChannelError(422, "invalid_field", f"{key} must be a whole number from {low} to {high}")
+        return v
+    if rule[0] == "text":
+        low, high = int(rule[1]), int(rule[2])
+        v = str(v or "").strip()
+        if not low <= len(v) <= high or not v.isprintable():
+            raise ChannelError(422, "invalid_field", f"{key} must be {low}-{high} characters on one line")
+        if key == "locale" and not _LOCALE.fullmatch(v):
+            raise ChannelError(422, "invalid_field", "locale must look like en-MU")
+        return v
+    if v not in rule:
+        raise ChannelError(422, "invalid_field", f"{key} must be {' or '.join(map(str, rule))}")
+    return v
+
+
 def _c_market_set(conn: Session, args: dict, ctx: dict) -> dict:
-    """How one country names, explains and works out the yearly cost of a loan. Four-eyes.
+    """The rules of one country: only the fields sent change. Four-eyes.
 
     Offers already made keep the name and figure they were made with (both are stored in the
-    offer), so this never changes what a borrower was shown. It cannot open a country.
+    offer), so this never changes what a borrower was shown. Opening a country (status live)
+    needs who reviewed it, which is kept with the date. Closing it stops new offers there; the
+    ones made stand. The time zone is what new banks start with; a bank keeps its own.
     """
     country = str(args.get("country") or "")
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise ChannelError(422, "invalid_field", "country must be a 2-letter code")
-    label, note = (str(args.get(k) or "").strip() for k in ("apr_label", "apr_note"))
-    if not 2 <= len(label) <= 30 or not label.isprintable():
-        raise ChannelError(422, "invalid_field", "apr_label must be 2-30 characters on one line")
-    if len(note) > 300 or not note.isprintable():
-        raise ChannelError(422, "invalid_field", "apr_note must be at most 300 characters on one line")
-    method = args.get("apr_method")
-    if method not in APR_METHODS:
-        raise ChannelError(422, "invalid_field", "apr_method must be nominal or effective")
+    after = {k: _market_value(k, args[k]) for k in MARKET_FIELDS if k in args}
     reason = _reason(args.get("reason"))
-    before = conn.execute(text("""
-        SELECT apr_label, apr_note, apr_method FROM catalog.market_rule WHERE country = :c FOR UPDATE
+    row = conn.execute(text("""
+        SELECT m.*, c.timezone FROM catalog.market_rule m JOIN catalog.country c ON c.code = m.country
+         WHERE m.country = :c FOR UPDATE
     """), {"c": country}).mappings().first()
-    if before is None:
+    if row is None:
         raise ChannelError(404, "not_found", "Country not found.")
-    after = {"apr_label": label, "apr_note": note, "apr_method": method}
-    if dict(before) == after:
+    before = {k: row[k] for k in after}
+    if before == after:
         raise ChannelError(409, "unchanged", "Nothing would change.")
+    whole = {**{k: row[k] for k in MARKET_FIELDS}, **after}
+    if whole["default_validity_days"] > whole["max_validity_days"]:
+        raise ChannelError(422, "invalid_field", "An offer's usual validity cannot be longer than the longest one.")
+    if "timezone" in after and conn.execute(
+            text("SELECT 1 FROM pg_timezone_names WHERE name = :z"), {"z": after["timezone"]}).first() is None:
+        raise ChannelError(422, "invalid_field", "That time zone does not exist.")
+    reviewer = str(args.get("reviewed_by") or "").strip()
+    opens = after.get("status") == "live" and row["status"] != "live"
+    if opens and not (3 <= len(reviewer) <= 120 and reviewer.isprintable()):
+        raise ChannelError(422, "invalid_field", "To open a country, say who reviewed its rules (3-120 characters).")
     conn.execute(text("""
         UPDATE catalog.market_rule
-           SET apr_label = :apr_label, apr_note = :apr_note, apr_method = :apr_method,
+           SET status = :status, apr_label = :apr_label, apr_note = :apr_note, apr_method = :apr_method,
+               acceptance_days = :acceptance_days, max_improvements = :max_improvements,
+               default_validity_days = :default_validity_days, max_validity_days = :max_validity_days,
+               disclosure = :disclosure, late_charges_required = :late_charges_required,
+               reference_required = :reference_required, locale = :locale, id_document_label = :id_document_label,
+               reviewed_by = CASE WHEN :opens THEN :reviewer ELSE reviewed_by END,
+               reviewed_at = CASE WHEN :opens THEN now() ELSE reviewed_at END,
                updated_at = now(), updated_by = CAST(:by AS uuid)
          WHERE country = :c
-    """), {**after, "by": ctx["checker"], "c": country})
+    """), {**whole, "opens": opens, "reviewer": reviewer, "by": ctx["checker"], "c": country})
+    if "timezone" in after:
+        conn.execute(text("UPDATE catalog.country SET timezone = :z WHERE code = :c"), {"z": after["timezone"], "c": country})
     _audit(conn, ctx["checker"], "market.changed", "market_rule", None, None,
            {"command_id": ctx["command_id"], "maker_sub": ctx["maker"], "reason": reason,
-            "country": country, "before": dict(before), "after": after})
+            "country": country, "before": before, "after": after, **({"reviewed_by": reviewer} if opens else {})})
     return {"country": country, **after}
 
 
