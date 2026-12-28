@@ -4,11 +4,14 @@ now() can't be moved, so what depends on today is compared with the calendar's o
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 
 import pytest
 
 from app.api import work_calendar
+from app.api.internal_admin import ChannelError, _c_holidays_set, _q_holidays_list
+from app.core import public_holidays
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
 from tests.test_deals_db import _win, d  # noqa: F401
@@ -20,7 +23,7 @@ from tests.test_waiting_db import _review, _sent, c  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 URL = "/institution/work-calendar"
-WEEK: dict[str, Any] = {"days": [1, 2, 3, 4, 5], "from": "08:30", "to": "16:30", "closed": {"2027-02-06": "Chinese New Year", "2027-03-12": "National Day", "12-25": "Christmas"}}
+WEEK: dict[str, Any] = {"days": [1, 2, 3, 4, 5], "from": "08:30", "to": "16:30", "public": False, "changes": {}, "closed": {"2027-02-06": "Chinese New Year", "2027-03-12": "National Day", "12-25": "Christmas"}}
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +94,7 @@ def test_a_year_in_a_bank_open_one_day_a_week_is_counted_to_the_end(x: Flow) -> 
 
 
 def test_a_second_person_approves_and_reads_what_changes(x: Flow) -> None:
-    assert _ok(x.as_(x.w.maker).http.get(URL)) == {"calendar": None, "timezone": "Indian/Mauritius", "pending": None}
+    assert _ok(x.as_(x.w.maker).http.get(URL)) | {"holidays": None} == {"calendar": None, "timezone": "Indian/Mauritius", "country": "Mauritius", "holidays": None, "pending": None}
     action = _ask(x, WEEK)
     now = _ok(x.as_(x.w.maker).http.get(URL))
     assert now["calendar"] is None and now["pending"] == {"calendar": WEEK}
@@ -103,7 +106,7 @@ def test_a_second_person_approves_and_reads_what_changes(x: Flow) -> None:
     _refused(x.as_(x.w.maker).http.put(URL, json={"calendar": WEEK}), 409, "Nothing changed")
     x.w.q("RESET ROLE")
     rows = json.dumps(x.w.q("SELECT governance.describe_change('bank.work_calendar', %s, %s) -> 'rows'", x.w.bank, json.dumps({"calendar": {**WEEK, "closed": {"12-25": "Christmas"}}})))
-    assert "Days off removed" in rows and "National Day" in rows and "Christmas" not in rows and "When deadlines count" not in rows
+    assert "Your own days off removed" in rows and "National Day" in rows and "Christmas" not in rows and "When deadlines count" not in rows
 
 
 def test_only_an_administrator_sets_it_and_everyone_reads_it(x: Flow) -> None:
@@ -113,7 +116,7 @@ def test_only_an_administrator_sets_it_and_everyone_reads_it(x: Flow) -> None:
 
 @pytest.mark.parametrize(("change", "why"), [
     ({"days": []}, "days you work"), ({"days": [8]}, "days you work"), ({"from": "8h30"}, "look like 08:30"), ({"from": "16:00", "to": "08:00"}, "an hour or more"),
-    ({"closed": {"2027-02-30": "x"}}, "not a date"), ({"closed": {"13-01": "x"}}, "not a date"), ({"closed": {"Christmas": "x"}}, "Days off look like"), ({"closed": {"12-25": " "}}, "a name"),
+    ({"closed": {"2027-02-30": "x"}}, "not a date"), ({"closed": {"13-01": "x"}}, "not a date"), ({"closed": {"Christmas": "x"}}, "Days off look like"), ({"changes": {"2027-03-10": "soon"}}, "needs a date"), ({"closed": {"12-25": " "}}, "a name"),
 ])
 def test_a_calendar_that_cannot_work_is_refused_in_words(x: Flow, change: dict[str, Any], why: str) -> None:
     _refused(x.as_(x.w.maker).http.put(URL, json={"calendar": {**WEEK, **change}}), 422, why)
@@ -208,3 +211,132 @@ def test_the_stages_of_a_credit_approval_count_in_it(x: Flow) -> None:
     _set(x, WEEK)
     w.q("SELECT institution.approvals_advance(%s, 0)", asked)     # how the next stage starts
     assert w.q(counted, 16, json.dumps(WEEK), asked)
+
+
+# ── Public holidays ──────────────────────────────────────────────────────────
+
+Y = 2031     # a year nothing else has
+LIST = {f"{Y}-01-01": "New Year", f"{Y}-03-12": "National Day", f"{Y}-04-08": "Eid-Ul-Fitr"}
+
+
+def _online(x: Flow, days: dict[str, str]) -> str:
+    x.w.q("RESET ROLE")
+    return str(x.w.q("SELECT catalog.public_holidays_online('MU', %s, %s)", Y, json.dumps(days)))
+
+
+def _closed(x: Flow) -> dict[str, str]:
+    x.w.q("RESET ROLE")
+    got = x.w.q("SELECT work_calendar -> 'closed' FROM institution.institution WHERE id = %s", x.w.bank)
+    return {k: v for k, v in got.items() if k.startswith(str(Y))}
+
+
+def _heard(x: Flow) -> list[str]:
+    x.w.q("RESET ROLE")
+    return x.w.q("SELECT coalesce(array_agg(title || ': ' || body), '{}') FROM public.portal_notifications WHERE institution_id = %s AND title LIKE 'Public holidays%%'", x.w.bank)
+
+
+def _staff(x: Flow, days: dict[str, str]) -> None:
+    ctx = {"checker": str(uuid.uuid4()), "maker": str(uuid.uuid4()), "command_id": str(uuid.uuid4())}
+    with x.role("portal_service", None) as s:
+        _c_holidays_set(s, {"country": "MU", "year": Y, "days": days, "reason": "Official notice of the year"}, ctx)
+        s.commit()
+
+
+def test_holidays_found_online_reach_the_bank_by_themselves(x: Flow) -> None:
+    _set(x, {**WEEK, "public": True, "closed": {f"{Y}-08-13": "Staff day"}})
+    assert _online(x, LIST) == "new"
+    assert _closed(x) == {**LIST, f"{Y}-08-13": "Staff day"}
+    assert _online(x, {**LIST, f"{Y}-01-01": "New Year's Day"}) == "same", "another name is not another day"
+    moved = {k: v for k, v in LIST.items() if "Eid" not in v} | {f"{Y}-04-09": "Eid-Ul-Fitr"}
+    assert _online(x, moved) == "updated" and f"{Y}-04-09" in _closed(x) and f"{Y}-04-08" not in _closed(x)
+    second, first = sorted(_heard(x), key=lambda s: "are in your" in s)   # the same moment: in any order
+    assert first == f"Public holidays {Y} are in your calendar: Deadlines skip them. You can change them in Setup › Working hours."
+    assert second == f"Public holidays {Y} changed: Added: Eid-Ul-Fitr, 9 Apr {Y}. Removed: Eid-Ul-Fitr, 8 Apr {Y}"
+
+
+def test_what_ficium_checked_is_not_overwritten(x: Flow) -> None:
+    _set(x, {**WEEK, "public": True, "closed": {}})
+    _online(x, LIST)
+    right = {k: v for k, v in LIST.items() if "Eid" not in v} | {f"{Y}-04-09": "Eid-Ul-Fitr"}
+    _staff(x, right)
+    assert _closed(x) == right
+    assert _online(x, LIST) == "differs" and _closed(x) == right
+    with x.role("portal_service", None) as s:
+        row = next(r for r in _q_holidays_list(s, {}, "x") if r["year"] == Y)
+    assert row["online"] == LIST and row["checked"] and row["banks"] == 1
+    with pytest.raises(ChannelError, match="Nothing would change"):
+        _staff(x, right)
+    assert _online(x, right) == "same"
+    x.w.q("RESET ROLE")
+    assert x.w.q("SELECT online FROM catalog.public_holiday_year WHERE country = 'MU' AND year = %s", Y) is None
+    for bad in ({}, {**LIST, f"{Y}-02-30": "x"}, {**LIST, "2030-01-01": "x"}, {**LIST, f"{Y}-05-01": " "}):
+        with pytest.raises(ChannelError):
+            _staff(x, bad)
+
+
+def test_the_bank_changes_the_holidays_it_wants(x: Flow) -> None:
+    _online(x, LIST)
+    eid, national = f"{Y}-04-08", f"{Y}-03-12"
+    _set(x, {**WEEK, "public": True, "closed": {}, "changes": {eid: f"{Y}-04-10", national: None}})
+    assert _closed(x) == {f"{Y}-01-01": "New Year", f"{Y}-04-10": "Eid-Ul-Fitr"}
+    x.w.q("RESET ROLE")
+    rows = json.dumps(x.w.q("SELECT governance.describe_change('bank.work_calendar', %s, %s) -> 'rows'", x.w.bank, json.dumps({"calendar": {**WEEK, "public": False, "closed": {}}})))
+    assert f"Eid-Ul-Fitr, 8 Apr {Y}: taken on 10 Apr {Y}" in rows and f"National Day, 12 Mar {Y}: we work" in rows and "Worked like any other day" in rows
+    _set(x, {**WEEK, "public": False, "closed": {}})
+    assert _closed(x) == {}
+
+
+def test_a_holiday_found_later_moves_the_deals_under_way(x: Flow) -> None:
+    _live(x, _policy(x))
+    _steps(x, [_s("File", "sales", sla_hours=48), _s("Pay out", "operations")])
+    _set(x, {**WEEK, "days": [1, 2, 3, 4, 5, 6, 7], "public": True, "closed": {}})
+    pid = _win(x)
+    was = _due(x, pid)
+    year = x.w.q("SELECT extract(year FROM now())::int")
+    days = x.w.q("SELECT jsonb_object_agg(to_char(now() AT TIME ZONE 'Indian/Mauritius' + make_interval(days => n), 'YYYY-MM-DD'), 'Day ' || n) FROM generate_series(0, 7) n")
+    x.w.q("DELETE FROM catalog.public_holiday_year WHERE country = 'MU'")
+    for y in {int(k[:4]) for k in days} | {year}:
+        some = {k: v for k, v in days.items() if k.startswith(str(y))}
+        some |= {f"{y}-06-0{n}": "x" for n in range(1, 4)}
+        x.w.q("SELECT catalog.public_holidays_online('MU', %s, %s)", y, json.dumps(some))
+    assert _due(x, pid) > was
+    assert (_due(x, pid) - was).days in (7, 8)
+
+
+def test_what_the_source_answers_is_read_with_care() -> None:
+    def h(day: str, name: str, kind: Any = None, where: str = "All") -> dict[str, Any]:
+        return {"name": name, "date": {"iso": day}, "type": kind or ["National holiday"], "locations": where}
+    got = public_holidays.read({"response": {"holidays": [
+        h("2026-02-01", "Abolition of Slavery"), h("2026-02-01", "Thaipoosam Cavadee"), h("2026-03-20T18:46:00+04:00", "March Equinox", ["Season"]),
+        h("2026-03-21T00:00:00+04:00", "Eid"), h("2026-05-05", "One town", where="Port Louis")]}})
+    assert got == {"2026-02-01": "Abolition of Slavery, Thaipoosam Cavadee", "2026-03-21": "Eid"}
+    for bad in ({}, {"response": []}, {"response": {"holidays": [{"name": "x"}]}}, {"response": {"holidays": [h("soon", "x")]}}):
+        with pytest.raises(public_holidays.SourceError):
+            public_holidays.read(bad)
+
+
+def test_it_asks_once_a_day_and_never_writes_the_key(x: Flow, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from datetime import date
+
+    from app.api import bids
+    monkeypatch.setattr(public_holidays, "service_session", bids.service_session)
+    asked: list[tuple[str, int]] = []
+
+    def fetch(country: str, year: int, key: str) -> dict[str, str]:
+        asked.append((country, year))
+        if year == Y + 1:
+            raise public_holidays.SourceError("it answered 503")
+        return LIST
+    monkeypatch.setattr(public_holidays, "fetch", fetch)
+    assert not any(public_holidays.load(date(Y, 1, 5)).values()) and not asked, "off without a key"
+    monkeypatch.setattr(public_holidays.settings, "holidays_api_key", "s3cret-key")
+    done = public_holidays.load(date(Y, 1, 5))
+    assert (done["new"], done["failed"]) == (1, 1) and asked == [("MU", Y), ("MU", Y + 1)]
+    asked.clear()
+    public_holidays.load(date(Y, 1, 5))
+    assert asked == [("MU", Y + 1)], "only what is missing"
+    monkeypatch.undo()
+    monkeypatch.setattr(public_holidays, "URL", "https://127.0.0.1:1/x")
+    with pytest.raises(public_holidays.SourceError) as e:
+        public_holidays.fetch("MU", Y, "s3cret-key")
+    assert "s3cret" not in str(e.value) and e.value.__cause__ is None and "s3cret" not in capsys.readouterr().out

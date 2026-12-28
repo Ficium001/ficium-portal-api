@@ -17,7 +17,7 @@ import structlog
 from sqlalchemy import text
 
 from .api.marketplace import close_expired_once
-from .core import autobid_engine
+from .core import autobid_engine, public_holidays
 from .core.config import settings
 from .core.db import service_session
 
@@ -125,6 +125,27 @@ async def clients_once() -> dict[str, int] | None:
     return done
 
 
+HOLIDAYS_EVERY_S = 6 * 3600      # each year at most once in 20 hours (core/public_holidays.py)
+_last_holidays = 0.0
+
+
+async def holidays_if_due(now: float | None = None) -> dict[str, int] | None:
+    """The public holidays banks don't work, from the online source (db/145)."""
+    global _last_holidays
+    now = time.monotonic() if now is None else now
+    if _last_holidays and now - _last_holidays < HOLIDAYS_EVERY_S:
+        return None
+    _last_holidays = now
+    try:
+        done = await asyncio.to_thread(public_holidays.load)
+    except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+        log.exception("maintenance_holidays_error")
+        return None
+    if any(done.values()):
+        log.info("maintenance_holidays", **done)
+    return done
+
+
 async def run_forever(stop: asyncio.Event) -> None:
     log.info("maintenance_started", interval_s=settings.maintenance_interval_s)
     while not stop.is_set():
@@ -134,6 +155,7 @@ async def run_forever(stop: asyncio.Event) -> None:
         await autobid_sweep()
         await steps_once()
         await clients_once()
+        await holidays_if_due()
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.maintenance_interval_s)
         except TimeoutError:

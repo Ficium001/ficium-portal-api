@@ -1,4 +1,4 @@
--- Undo 145. Deadlines count day and night again; a bank's working hours and days off are lost, except what its sections used.
+-- Undo 145. Deadlines count day and night again; a bank's working hours, its days off and the public holidays are lost, except what its sections used.
 -- First bring the API back to the version before it. Deadlines already set stay as they are.
 DO $do$
 DECLARE e record; d text;
@@ -20,7 +20,7 @@ BEGIN
     ('institution.settle_request(uuid,uuid,boolean,uuid)', 'SELECT timezone INTO zone FROM', 'SELECT timezone, CASE WHEN pol -> ''hours'' = ''true'' THEN work_calendar END INTO zone, cal FROM', 1, 12),
     ('institution.settle_request(uuid,uuid,boolean,uuid)', 'pol -> ''hours'', zone)', 'cal, zone)', 2, 13),
     ('governance.execute(uuid)', E'  elsif a.category = ''benefit.delete'' then\n',
-     E'  elsif a.category = ''bank.work_calendar'' then\n    perform institution.set_work_calendar(a.institution_id, a.payload -> ''calendar'');\n\n  elsif a.category = ''benefit.delete'' then\n', 1, 14),
+     E'  elsif a.category = ''bank.work_calendar'' then\n    perform institution.set_work_hours(a.institution_id, a.payload -> ''calendar'');\n\n  elsif a.category = ''benefit.delete'' then\n', 1, 14),
     ('governance.describe_change(text,uuid,jsonb)', E'  when ''sla.client_contact'' then\n',
      E'  when ''bank.work_calendar'' then\n    v_before := governance.describe_work_calendar(p_institution, p);\n    v_label := v_before ->> ''label'';\n    v_rows := v_before -> ''rows'';\n    v_before := v_before -> ''before'';\n\n  when ''sla.client_contact'' then\n', 1, 15)
   ) x(fn, was, becomes, times, n) ORDER BY n DESC LOOP
@@ -73,20 +73,22 @@ LANGUAGE sql IMMUTABLE SET search_path TO 'pg_catalog' AS $$
     || coalesce(', closed on ' || (SELECT string_agg(d, ', ' ORDER BY d) FROM jsonb_array_elements_text(pol -> 'hours' -> 'closed') d), '') END
 $$;
 UPDATE institution.section_policy p
-   SET policy = jsonb_set(p.policy, '{hours}', coalesce((SELECT i.work_calendar || jsonb_build_object('closed', coalesce((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(i.work_calendar -> 'closed') k WHERE length(k) = 10), '[]'))
+   SET policy = jsonb_set(p.policy, '{hours}', coalesce((SELECT (i.work_hours - 'public' - 'changes') || jsonb_build_object('closed', coalesce((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(i.work_hours -> 'closed') k WHERE length(k) = 10), '[]'))
                                                   FROM institution.institution i WHERE i.id = p.institution_id), 'null'))
  WHERE p.policy -> 'hours' = 'true';
 DROP FUNCTION marketplace.due_now(timestamptz, timestamptz, boolean, uuid);
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname || '.' || p.proname IN ('institution.is_open_on', 'institution.day_hours', 'institution.allowed_hours', 'institution.work_due', 'institution.work_between', 'institution.work_calendar_problem',
-              'governance.calendar_words', 'governance.days_off_words', 'governance.describe_work_calendar', 'institution.set_work_calendar') LOOP
+            WHERE n.nspname || '.' || p.proname IN ('institution.is_open_on', 'institution.day_hours', 'institution.allowed_hours', 'institution.work_due', 'institution.work_between', 'institution.is_date', 'institution.work_hours_problem',
+              'institution.calendar_from', 'institution.refresh_calendar', 'institution.set_work_hours', 'catalog.public_holidays_problem', 'catalog.same_days', 'catalog.set_public_holidays', 'catalog.public_holidays_online',
+              'governance.calendar_words', 'governance.days_off_words', 'governance.holidays_kept', 'governance.holiday_changes_words', 'governance.describe_work_calendar') LOOP
     EXECUTE format('DROP FUNCTION %s', f);
   END LOOP;
 END $$;
 DELETE FROM governance.four_eyes_policy WHERE category = 'bank.work_calendar';
 DELETE FROM governance.four_eyes_bank_lock WHERE category = 'bank.work_calendar';
 DELETE FROM governance.four_eyes_catalog WHERE category = 'bank.work_calendar';
-ALTER TABLE institution.institution DROP COLUMN work_calendar;
+ALTER TABLE institution.institution DROP COLUMN work_calendar, DROP COLUMN work_hours;
+DROP TABLE catalog.public_holiday_year;
 COMMENT ON COLUMN marketplace.pipeline_stage_instance.client_time IS 'Time it was with the client before, since the step started.';
 DELETE FROM ops.schema_migration WHERE filename = '145_work_calendar.sql';
