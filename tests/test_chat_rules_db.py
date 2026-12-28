@@ -408,7 +408,9 @@ def test_client_details_are_read_only_for_banks_and_closed_to_ci(w: World) -> No
     _details(w, full_name="Sam Sample")
     visible = "SELECT (SELECT count(*) FROM marketplace.request) AS r, (SELECT count(*) FROM marketplace.request_client) AS c"
     w.offer(w.a)
-    # A bank that may see the request (db/111: it bid, or offers the product) sees the details; another sees neither.
+    # A bank that may see the request (db/111: it is open in its country, or it bid) sees the details; one in another
+    # country sees neither. (Without the countries' 3-letter codes no bank here had a country, until db/147.)
+    w.q("UPDATE institution.institution SET country = 'KEN' WHERE id = %s", w.b)
     assert _as_bank(w, "asha", visible) == [{"r": 1, "c": 1}]
     assert _as_bank(w, "eve", visible) == [{"r": 0, "c": 0}]
     # Bidding closed, the client still choosing: only a bank with a live offer keeps them.
