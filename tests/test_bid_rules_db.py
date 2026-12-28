@@ -67,8 +67,8 @@ class World:
                 m,
             )
         q(
-            """INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved)
-             VALUES (%s,'Test Bank','Test Bank Ltd','commercial_bank','MUS',true)""",
+            """INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved, timezone)
+             VALUES (%s,'Test Bank','Test Bank Ltd','commercial_bank','MUS',true,'Indian/Mauritius')""",
             self.bank,
         )
         groups = {

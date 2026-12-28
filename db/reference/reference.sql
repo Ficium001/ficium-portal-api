@@ -168,14 +168,14 @@ SELECT id, slug, label, description, user_type, module_permissions, is_system, '
 {"id": "e17ae42a-7ccb-4bfc-a4b5-917554e8b743", "slug": "super_admin", "label": "Super Admin", "is_system": true, "user_type": "admin", "description": "Full platform access — all modules", "module_permissions": ["*"]}
 ]$j$) ON CONFLICT DO NOTHING;
 
-INSERT INTO institution.doc_type (id, code, label, description, is_mandatory, applies_to, sort_order, retired_at)
-SELECT id, code, label, description, is_mandatory, applies_to, sort_order, retired_at FROM jsonb_populate_recordset(NULL::institution.doc_type, $j$[
+INSERT INTO institution.doc_type (id, code, label, description, is_mandatory, applies_to, countries, sort_order, retired_at)
+SELECT id, code, label, description, is_mandatory, applies_to, countries, sort_order, retired_at FROM jsonb_populate_recordset(NULL::institution.doc_type, $j$[
 {"id": "51c3203d-a78f-46cb-8df5-e53ae549f680", "code": "data_protection", "label": "Data Protection Certificate", "applies_to": null, "retired_at": null, "sort_order": 6, "description": "Data Protection Office registration certificate", "is_mandatory": false},
 {"id": "82f77a33-b880-49d2-a3f5-b8986349c823", "code": "cert_incorporation", "label": "Certificate of Incorporation", "applies_to": null, "retired_at": null, "sort_order": 1, "description": "Issued by the Registrar of Companies, Mauritius", "is_mandatory": true},
 {"id": "95ba6c90-46dd-4d0c-b000-6bde9aa6dc3c", "code": "aml_policy", "label": "AML/CFT Policy", "applies_to": null, "retired_at": null, "sort_order": 5, "description": "Anti-money laundering and counter-terrorism financing policy", "is_mandatory": true},
 {"id": "cf04541f-c594-43e0-bedb-6d629a3f797c", "code": "auth_signatory", "label": "Authorised Signatory List", "applies_to": null, "retired_at": null, "sort_order": 4, "description": "Board-certified list of authorised signatories", "is_mandatory": true},
-{"id": "f1d169e0-6e3f-47de-bc1e-15c009481d9b", "code": "bom_approval", "label": "Bank of Mauritius Approval", "applies_to": ["commercial_bank"], "retired_at": null, "sort_order": 3, "description": "BOM banking licence or approval letter", "is_mandatory": true},
-{"id": "fe4ccfb0-a4c7-4c06-bd15-c0595128eb9f", "code": "fsc_license", "label": "FSC Licence", "applies_to": ["micro_credit", "leasing", "insurance", "fintech"], "retired_at": null, "sort_order": 2, "description": "Financial Services Commission operating licence", "is_mandatory": true}
+{"id": "f1d169e0-6e3f-47de-bc1e-15c009481d9b", "code": "bom_approval", "countries": ["MU"], "label": "Bank of Mauritius Approval", "applies_to": ["commercial_bank"], "retired_at": null, "sort_order": 3, "description": "BOM banking licence or approval letter", "is_mandatory": true},
+{"id": "fe4ccfb0-a4c7-4c06-bd15-c0595128eb9f", "code": "fsc_license", "countries": ["MU"], "label": "FSC Licence", "applies_to": ["micro_credit", "leasing", "insurance", "fintech"], "retired_at": null, "sort_order": 2, "description": "Financial Services Commission operating licence", "is_mandatory": true}
 ]$j$) ON CONFLICT DO NOTHING;
 
 INSERT INTO institution.benefit_cat (id, code, label, icon_key, sort_order)

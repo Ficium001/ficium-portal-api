@@ -66,8 +66,8 @@ class World:
             for pid, code, label in ((self.home, "home_loan", "Home Loan"), (self.savings, "savings_plan", "Savings Plan")):
                 self.q("INSERT INTO catalog.product (id, family_id, code, label) VALUES (%s,%s,%s,%s)", pid, self.family, code, label)
             for bank, label in ((self.a, "Bank A"), (self.b, "Bank B")):
-                self.q("""INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved)
-                          VALUES (%s,%s,%s,'commercial_bank','MUS',true)""", bank, label, label)
+                self.q("""INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved, timezone)
+                          VALUES (%s,%s,%s,'commercial_bank','MUS',true,'Indian/Mauritius')""", bank, label, label)
             for who, bank in (("asha", self.a), ("ben", self.a), ("eve", self.b)):
                 self.q("INSERT INTO institution.member (institution_id, auth_user_id, email, full_name) VALUES (%s,%s,%s,%s)",
                        bank, self.sub[who], f"{who}-{uuid.uuid4().hex[:6]}@bank.test", who.title())

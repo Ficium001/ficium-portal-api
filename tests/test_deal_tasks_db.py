@@ -147,8 +147,8 @@ def test_another_bank_sees_and_touches_nothing(t: Any) -> None:
     [task] = _ok(_ask(t, w.maker, [w.checker]))
     # The same person, now at another bank.
     w.q("SET LOCAL session_replication_role = replica")
-    other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved) "
-                "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true) RETURNING id::text")
+    other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved, timezone) "
+                "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true, 'Indian/Mauritius') RETURNING id::text")
     w.q("SET LOCAL session_replication_role = origin")
     w.q("UPDATE institution.member SET institution_id = %s, is_primary_admin = true WHERE id = %s", other, w.outsider)
     http = t.as_(w.outsider).http
