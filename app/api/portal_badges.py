@@ -97,7 +97,7 @@ def badges(
     return {
         "open_requests": _count(
             conn, "open_requests",
-            lambda: marketplace.list_requests(product_type=None, conn=conn),
+            lambda: marketplace.list_requests(product_type=None, claims=claims, conn=conn),
             lambda r: True),  # the list already keeps open, in-window requests
         "client_messages": _count(
             conn, "client_messages",
