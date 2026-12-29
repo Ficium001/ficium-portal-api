@@ -81,6 +81,8 @@ _ELIGIBLE_SQL = """
            (SELECT r.country FROM marketplace.request r WHERE r.id = CAST(:rid AS uuid)
              -- A test request is its own bank's only (db/129).
              AND (r.test_for IS NULL OR r.test_for = c.institution_id)
+             -- The client does not want this bank to see it (db/149).
+             AND NOT integration.kept_from(c.institution_id, r.id)
              -- Rules, rate grids and daily amounts are priced for the bank's own currency.
              -- A request in another one is for a person (db/138).
              AND r.home_rate = 1)
@@ -675,6 +677,7 @@ _SWEEP_SQL = """
           WHERE c.enabled
             AND institution.is_live(c.institution_id)
             AND (r.test_for IS NULL OR r.test_for = c.institution_id)
+            AND NOT integration.kept_from(c.institution_id, r.id)
             AND NOT EXISTS (SELECT 1 FROM autobid.claim k
                              WHERE k.institution_id = c.institution_id AND k.request_id = r.id))
      ORDER BY r.created_at

@@ -140,12 +140,17 @@ class _Rec:
         self.is_new = is_new
 
     def execute(self, stmt, params=None):
-        self.calls.append((" ".join(str(stmt).split()), params or {}))
+        sql = " ".join(str(stmt).split())
+        if "SELECT unnest(excluded_institutions)" not in sql:       # read before and after (db/149)
+            self.calls.append((sql, params or {}))
         rec = self
 
         class _R:
             def scalar_one(self):  # noqa: ANN201
                 return rec.is_new
+
+            def scalars(self):  # noqa: ANN201
+                return []
 
         return _R()
 

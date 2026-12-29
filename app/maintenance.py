@@ -2,7 +2,8 @@
 
 Every `maintenance_interval_s` seconds: close expired bid windows (each closed app request emits
 request.window_closed to the borrower side). At most hourly: publish market.intelligence (skipped by
-the database when nothing changed). Both go through the contract outbox: no direct call to the
+the database when nothing changed), and market.institutions when a bank came, went or changed
+products. All go through the contract outbox: no direct call to the
 borrower app. Safe with several replicas: closing takes a transaction-scoped advisory lock (see
 marketplace.close_expired_once); a duplicate market snapshot is skipped as unchanged.
 OFF unless MAINTENANCE_CLOSE_EXPIRED_ENABLED=true.
@@ -59,6 +60,23 @@ async def publish_market_if_due(now: float | None = None) -> bool | None:
         return None
     if published:
         log.info("maintenance_market_intelligence_published")
+    return published
+
+
+def _publish_institutions() -> bool:
+    with service_session() as conn:
+        return bool(conn.execute(text("SELECT integration.publish_institutions()")).scalar_one())
+
+
+async def institutions_once() -> bool | None:
+    """The banks a client can choose from, when they changed (market.institutions, db/149)."""
+    try:
+        published = await asyncio.to_thread(_publish_institutions)
+    except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+        log.exception("maintenance_institutions_error")
+        return None
+    if published:
+        log.info("maintenance_institutions_published")
     return published
 
 
@@ -151,6 +169,7 @@ async def run_forever(stop: asyncio.Event) -> None:
     while not stop.is_set():
         await run_once()
         await publish_market_if_due()
+        await institutions_once()
         await sections_once()    # before automatic offers, which read the section
         await autobid_sweep()
         await steps_once()

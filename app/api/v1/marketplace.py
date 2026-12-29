@@ -83,6 +83,7 @@ def list_requests(
         WHERE r.status = 'bidding' AND r.bid_window_closes_at > now()
           AND r.country = institution.home_market(CAST(:iid AS uuid))
           AND (r.test_for IS NULL OR r.test_for = CAST(:iid AS uuid))
+          AND NOT integration.kept_from(CAST(:iid AS uuid), r.id)
           AND EXISTS (SELECT 1 FROM institution.product_config pc
                        WHERE pc.institution_id = CAST(:iid AS uuid)
                          AND pc.product_id = r.product_id AND pc.enabled = true)

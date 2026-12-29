@@ -176,9 +176,10 @@ def create(conn: Session, institution_id: str, body: TestRequestInput, actor: di
     return rid
 
 
-def announce(conn: Session, request_id: str) -> None:
+def announce(conn: Session, request_id: str, only: list[str] | None = None) -> None:
     """request.new for every live bank that can bid on it: licensed for the product, and in the
-    request's own market. The same rule as GET /v1/requests. A test only for its own bank."""
+    request's own market. The same rule as GET /v1/requests. A test only for its own bank, and
+    never a bank the client left out. only: the banks a client let in later."""
     conn.execute(text("""
         SELECT institution.queue_webhook_event(pc.institution_id, 'request.new', jsonb_build_object(
                  'request_id', r.id, 'product_type', r.params ->> 'app_product_type', 'amount', r.amount,
@@ -188,7 +189,9 @@ def announce(conn: Session, request_id: str) -> None:
          WHERE r.id = CAST(:r AS uuid) AND institution.is_live(pc.institution_id)
            AND (r.test_for IS NULL OR r.test_for = pc.institution_id)
            AND institution.home_market(pc.institution_id) = r.country
-    """), {"r": request_id})
+           AND NOT integration.kept_from(pc.institution_id, r.id)
+           AND (CAST(:only AS uuid[]) IS NULL OR pc.institution_id = ANY (CAST(:only AS uuid[])))
+    """), {"r": request_id, "only": only})
 
 
 def answer(conn: Session, institution_id: str, request_id: uuid.UUID, how: Answer, actor: dict[str, Any]
