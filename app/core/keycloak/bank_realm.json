@@ -40,6 +40,7 @@
   "loginTheme": "ficium",
   "emailTheme": "ficium",
   "browserFlow": "bank browser",
+  "resetCredentialsFlow": "bank reset password",
   "clients": [
     {
       "clientId": "ficium-portal",
@@ -113,6 +114,37 @@
     }
   ],
   "authenticationFlows": [
+    {
+      "alias": "bank reset password",
+      "description": "Forgot password: a new password only. The second factor stays, and signing in asks for it.",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {
+          "authenticator": "reset-credentials-choose-user",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 10,
+          "userSetupAllowed": false
+        },
+        {
+          "authenticator": "reset-credential-email",
+          "authenticatorConfig": "bank-reset-sign-in-again",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 20,
+          "userSetupAllowed": false
+        },
+        {
+          "authenticator": "reset-password",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 30,
+          "userSetupAllowed": false
+        }
+      ]
+    },
     {
       "alias": "bank browser",
       "description": "Password, then an authenticator-app code (both required).",
@@ -283,6 +315,12 @@
     }
   ],
   "authenticatorConfig": [
+    {
+      "alias": "bank-reset-sign-in-again",
+      "config": {
+        "force-login": "true"
+      }
+    },
     {
       "alias": "bank-amr-pwd",
       "config": {

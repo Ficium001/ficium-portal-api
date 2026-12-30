@@ -208,6 +208,9 @@ def password_policy_string(p: SecurityPolicy) -> str:
     return " and ".join(parts)
 
 
+# Forgot password: a new password and nothing else. Keycloak's own flow also has the person set up a
+# new authenticator, so whoever could read their email could replace both factors (30 Dec 2026).
+RESET_FLOW = "bank reset password"
 _FLOW = {"otp": "bank browser", "passkey": "bank browser passkey", "either": "bank browser either"}
 
 
@@ -220,6 +223,7 @@ def realm_settings(p: SecurityPolicy) -> dict[str, Any]:
         "ssoSessionIdleTimeout": p.idle_timeout_minutes * 60,
         "ssoSessionMaxLifespan": p.max_session_hours * 3600,
         "browserFlow": _FLOW[p.second_factor],
+        "resetCredentialsFlow": RESET_FLOW,
     }
 
 
@@ -372,7 +376,49 @@ class RealmAdmin:
             raise IdentityError(502, "identity_error",
                                 "Could not put the provisioner's roles in its token.")
 
+    def _have_reset_flow(self, realm: str) -> None:
+        """A realm from before RESET_FLOW was in the template gets it, built from the template."""
+        template = json.loads(_TEMPLATE.read_text())
+        flow = next(f for f in template["authenticationFlows"] if f["alias"] == RESET_FLOW)
+        configs = {c["alias"]: c for c in template["authenticatorConfig"]}
+        want = [(e["authenticator"], e["requirement"], "authenticatorConfig" in e)
+                for e in flow["authenticationExecutions"]]
+        steps = f"/{realm}/authentication/flows/{RESET_FLOW}/executions"
+
+        def have() -> list[dict[str, Any]]:
+            r = self._call("GET", steps)
+            return list(r.json()) if r.status_code == 200 else []
+
+        def done(rows: list[dict[str, Any]]) -> bool:
+            return want == [(e.get("providerId"), e.get("requirement"),
+                             bool(e.get("authenticationConfig"))) for e in rows]
+
+        def do(method: str, path: str, body: dict[str, Any] | None = None) -> None:
+            r = self._call(method, path, json=body)
+            if r.status_code >= 300:
+                raise IdentityError(502, "identity_error",
+                                    f"Keycloak refused the reset flow ({r.status_code}).")
+
+        if done(have()):
+            return
+        flows = self._call("GET", f"/{realm}/authentication/flows")
+        for f in flows.json() if flows.status_code == 200 else []:
+            if f["alias"] == RESET_FLOW:                    # left half-made by an earlier try
+                do("DELETE", f"/{realm}/authentication/flows/{f['id']}")
+        do("POST", f"/{realm}/authentication/flows",
+           {k: flow[k] for k in ("alias", "description", "providerId", "topLevel", "builtIn")})
+        for e in flow["authenticationExecutions"]:
+            do("POST", f"{steps}/execution", {"provider": e["authenticator"]})
+        for e, made in zip(flow["authenticationExecutions"], have(), strict=True):
+            do("PUT", steps, {**made, "requirement": e["requirement"], "priority": e["priority"]})
+            if "authenticatorConfig" in e:
+                do("POST", f"/{realm}/authentication/executions/{made['id']}/config",
+                   configs[e["authenticatorConfig"]])
+        if not done(have()):
+            raise IdentityError(502, "identity_error", "The reset flow is not as it should be.")
+
     def apply_policy(self, realm: str, policy: SecurityPolicy) -> None:
+        self._have_reset_flow(realm)
         r = self._call("PUT", f"/{realm}", json=realm_settings(policy))
         if r.status_code not in (200, 204):
             raise IdentityError(502, "identity_error",
