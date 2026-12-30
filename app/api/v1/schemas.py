@@ -89,6 +89,8 @@ class Facts(BaseModel):
     risk_appetite: str | None = f("Savings and investments: how much risk the client accepts.", "moderate")
     investment_horizon: str | None = f("Savings and investments: for how long.", "5_10_years")
     liquidity_pref: str | None = f("Savings and investments: how soon the money may be needed.", "within_a_year")
+    interest_payment: str | None = f("Deposits: when the client wants the interest: `quarterly`, `half_yearly`, `yearly` "
+                                     "or `at_maturity`.", "at_maturity")
     target_amount: float | None = f("Savings and investments: the amount aimed for.", 1000000)
     monthly_contribution: float | None = f("Savings and investments: what goes in a month.", 5000)
 

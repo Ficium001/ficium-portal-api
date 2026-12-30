@@ -64,7 +64,7 @@ means Ficium does not know it. Possible keys: `product`, `amount`, `term_months`
 `gross_monthly_income`, `dsr_current_pct`, `dsr_post_pct`, `has_existing_loans`,
 `existing_monthly_repayment`, `net_worth_band`, `affordability_score`, `age`,
 `collateral_type`, `ltv_pct`, `risk_appetite`, `investment_horizon`,
-`liquidity_pref`, `target_amount`, `monthly_contribution`.
+`liquidity_pref`, `interest_payment` (deposits: `quarterly`, `half_yearly`, `yearly` or `at_maturity`), `target_amount`, `monthly_contribution`.
 
 `net_worth_band` is one of your bank's own ranges (Setup › Client tiers), such as `10M-25M`, `> 50M` or `negative`. The
 figure itself is never sent.

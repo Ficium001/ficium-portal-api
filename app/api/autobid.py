@@ -59,9 +59,8 @@ from ..core.autobid_rules import (
     matches,
     price_explained,
     rule_products,
-    validate_action,
     validate_guardrails,
-    validate_predicate,
+    validate_rule,
     vocabulary,
 )
 from ..core.autobid_templates import TemplateError, starter_rule
@@ -247,8 +246,7 @@ def _check_product_limits(institution_id: str, predicate: dict[str, Any],
 
 def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
     try:
-        validate_predicate(predicate)
-        validate_action(action)
+        validate_rule(predicate, action)
         validate_guardrails(guardrails)
     except RuleValidationError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
@@ -677,8 +675,7 @@ def preview_rule(
     """How this rule would have bid on the requests this bank saw recently. Nothing is placed."""
     m = _member(conn, claims)
     try:
-        validate_predicate(body.predicate)
-        validate_action(body.action)
+        validate_rule(body.predicate, body.action)
     except RuleValidationError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     seen = recent_requests(conn, body.days, 500)

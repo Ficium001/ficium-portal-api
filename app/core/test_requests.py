@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from .acceptance_effects import after_acceptance
+from .autobid_rules import INTEREST_PRODUCTS
 from .config import settings
 from .problems import Problem
 
@@ -46,6 +47,7 @@ class TestRequestInput(BaseModel):
     amount: float | None = Field(default=None, gt=0, le=1e10, allow_inf_nan=False, description="What the client asks for. Left out: a usual amount.", examples=[250000])
     term_months: int | None = Field(default=None, ge=1, le=480, description="Term in months. Left out: a usual one.", examples=[60])
     joint: bool = Field(default=False, description="Two people ask together. The profile is of both: each earns part of the income.", examples=[False])
+    interest_payment: Literal["quarterly", "half_yearly", "yearly", "at_maturity"] | None = Field(default=None, description="Deposits: when the client wants the interest. Left out: at maturity.", examples=["quarterly"])
     open_hours: int = Field(default=72, ge=1, le=168, description="How long you can bid on it.", examples=[72])
 
 
@@ -164,6 +166,9 @@ def create(conn: Session, institution_id: str, body: TestRequestInput, actor: di
         "SELECT pricing <> 'pays_customer' FROM catalog.product WHERE id = catalog.product_id_for_app_type(:p)"),
         {"p": body.product_type}).scalar()
     facts = facts_for(body.profile, amount, months, bool(borrows))
+    if body.product_type in INTEREST_PRODUCTS:
+        paid = (body.interest_payment or "at_maturity").replace("half_yearly", "half-yearly").replace("_", " ").capitalize()
+        facts["investment_product_answers"] = {"interest_payment": paid}    # in the client app's own words
     try:
         rid = str(conn.execute(text("""
             SELECT marketplace.create_test_request(CAST(:i AS uuid), :p, :a, :t, :h, CAST(:f AS jsonb))
