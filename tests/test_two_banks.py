@@ -137,3 +137,46 @@ def test_bidding_closed_is_said_once_with_the_total(all_: Everybody) -> None:
     said = until("told", lambda: client.told(rid, "bidding_closed"))
     assert said == ["Bidding closed: 2 offers to compare"]
     assert client.told(rid, "bid_expired") == [], "Old Bank had no offer: that is not 'no offers'"
+
+
+def test_a_client_leaves_out_a_bank(all_: Everybody) -> None:
+    """Contract 1.21.0. The client's own app posts it; no bank's copy learns that anybody was left out."""
+    client, shared, harbour, reef = all_.borrower, all_.shared, all_.harbour, all_.reef
+    db = client.db
+    for b in all_.banks.values():
+        b.db.q("SELECT integration.publish_institutions()")
+    until("the client's side knows the banks", lambda: db.q("SELECT count(*) FROM integration.institution_directory WHERE institution_id = ANY (%s::uuid[])", [b.id for b in all_.banks.values()]) == 3)
+    db.q("UPDATE admin.platform_config SET value = CASE key WHEN 'banks.choice_on' THEN 'true'::jsonb ELSE '1'::jsonb END WHERE key LIKE 'banks.%%'")
+    db.q("INSERT INTO public.client_dossier (client_id, employment_status, monthly_income, income_amount, income_currency, income_confirmed_at) VALUES (%s, 'employed', 90000, 90000, 'MUR', now()) "
+         "ON CONFLICT (client_id) DO UPDATE SET employment_status = 'employed', monthly_income = 90000, income_amount = 90000, income_currency = 'MUR', income_confirmed_at = now()", client.me)
+    said = client.call("GET", "v1/bank-choices?product=mortgage").json()["data"]
+    assert said["on"] and [b["name"] for b in said["banks"]] == ["Harbour Bank", "Old Bank", "Reef Bank"], said
+
+    def post(left_out: list[Any]) -> str:
+        r = client.call("POST", "v1/requests", json={"productType": "mortgage", "amount": 1_000_000, "purpose": "A house", "preferredTermMonths": 240,
+                                                    "decisionDeadline": "2099-01-01T00:00:00Z", "excludedBanks": [str(b.id) for b in left_out]})
+        assert r.status_code == 200, r.text
+        client.dispatch()
+        return str(r.json()["data"]["id"])
+
+    no_harbour = post([harbour])
+    assert (shared.has(no_harbour), harbour.has(no_harbour), reef.has(no_harbour)) == ("bidding", None, "bidding")
+    assert no_harbour not in harbour.everything(), "Harbour's copy never hears of it"
+    assert str(harbour.id) not in reef.everything(), "and Reef's never learns who was left out"
+    assert harbour.call("POST", "/bids", 404, 409, 422, json={"request_id": no_harbour, "rate": 0.07, "rate_type": "fixed", "amount_offered": 1_000_000, "term_months": 240})
+
+    # The bank on the shared API: the request is in that database, and hidden from it.
+    no_shared = post([shared])
+    listed = lambda b: {r["request_id"] for r in b.call("GET", "/requests")["requests"]}  # noqa: E731
+    assert shared.has(no_shared) == "bidding" and no_shared not in listed(shared) and no_shared in listed(reef)
+    refused = shared.call("POST", "/bids", 404, 409, 422, json={"request_id": no_shared, "rate": 0.07, "rate_type": "fixed", "amount_offered": 1_000_000, "term_months": 240})
+    assert "not found" in json.dumps(refused).lower() and "left" not in json.dumps(refused).lower()
+
+    # Let in afterwards, each the way it gets its requests.
+    for rid, b in ((no_harbour, harbour), (no_shared, shared)):
+        r = client.call("POST", f"v1/requests/{rid}/banks/{b.id}")
+        assert r.status_code == 200 and r.json()["data"]["left_out"] == [], r.text
+    client.dispatch()
+    assert no_harbour in listed(harbour) and no_shared in listed(shared)
+    harbour.bid(no_harbour, 0.07)
+    until("its offer arrives", lambda: client.offers(no_harbour) == {"Harbour Bank": 0.07})

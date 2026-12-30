@@ -48,6 +48,7 @@ def _live(session: Session, envelope: dict[str, Any]) -> bool:
 
 def _handle_request_published(session: Session, envelope: dict[str, Any]) -> bool:
     """A borrower request, new or changed: shadow first, then the live marketplace."""
+    left_out = _left_out(session, envelope["aggregate_id"])
     session.execute(
         text("SELECT integration.apply_request_published(CAST(:e AS jsonb))"),
         {"e": json.dumps(envelope)},
@@ -66,7 +67,17 @@ def _handle_request_published(session: Session, envelope: dict[str, Any]) -> boo
         text("SELECT marketplace.set_request_client(CAST(:r AS uuid), CAST(:d AS jsonb))"),
         {"r": envelope["aggregate_id"], "d": json.dumps(envelope["data"].get("client_details") or {})},
     )
+    if not is_new and (let_in := left_out - _left_out(session, envelope["aggregate_id"])):
+        # The client changed their mind about a bank: to that bank the request is new.
+        announce(session, envelope["aggregate_id"], only=sorted(let_in))
     return is_new
+
+
+def _left_out(session: Session, request_id: str) -> set[str]:
+    """The banks the client keeps the request from (contract 1.21.0, db/149)."""
+    return {str(i) for i in session.execute(
+        text("SELECT unnest(excluded_institutions) FROM integration.request_shadow WHERE request_id = CAST(:r AS uuid)"),
+        {"r": request_id}).scalars()}
 
 
 def _handle_identity_disclosed(session: Session, envelope: dict[str, Any]) -> None:

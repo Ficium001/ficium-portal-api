@@ -108,7 +108,7 @@ class Bank:
         for c in ("bid.submit", "bid.improve"):
             w.q("INSERT INTO governance.four_eyes_policy (institution_id, category, enabled) VALUES (%s, %s, false) ON CONFLICT (institution_id, category) DO UPDATE SET enabled = false", w.bank, c)
         w.q("INSERT INTO institution.api_key (institution_id, label, key_prefix, key_hash, scopes, active, mc_status, requested_by, expires_at) "
-            "VALUES (%s, 'LOS', %s, encode(sha256(%s::bytea), 'hex'), '{bids:read,bids:write,requests:read}', true, 'approved', %s, now() + interval '90 days')",
+            "VALUES (%s, 'LOS', %s, encode(sha256(%s::bytea), 'hex'), '{bids:read,bids:write,requests:read,marketplace:read}', true, 'approved', %s, now() + interval '90 days')",
             w.bank, self.key[:17], self.key, w.uid[w.maker])
         conn.commit()
         conn.close()
