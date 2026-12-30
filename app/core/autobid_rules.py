@@ -67,6 +67,10 @@ RISK_TIERS = ("A", "B", "C", "D")
 TIER_LETTERS = ("A", "B", "C", "D", "E", "F")
 """Every letter a tier can have. That the bank has the tier is checked where a rule is saved."""
 
+INTEREST_PAYMENTS = ("quarterly", "half_yearly", "yearly", "at_maturity")
+INTEREST_PRODUCTS = frozenset({"fixed_deposit"})
+"""The products whose clients are asked when they want their interest."""
+
 FIELDS: dict[str, str] = {
     # the request
     "product": "str",
@@ -107,6 +111,8 @@ FIELDS: dict[str, str] = {
     "risk_appetite": "str",
     "investment_horizon": "str",
     "liquidity_pref": "str",
+    # When a deposit's interest is paid: one of INTEREST_PAYMENTS.
+    "interest_payment": "str",
     "target_amount": "num",
     "monthly_contribution": "num",
 }
@@ -149,6 +155,8 @@ def _check_value(kind: str, field: str, v: Any, path: str) -> None:
             raise RuleValidationError(f"{path}: {field} needs text of 1-{MAX_STR_LEN} characters")
         if field == "product" and v not in PRODUCT_TYPES:
             raise RuleValidationError(f"{path}: unknown product {v!r}")
+        if field == "interest_payment" and v not in INTEREST_PAYMENTS:
+            raise RuleValidationError(f"{path}: interest is paid {', '.join(INTEREST_PAYMENTS)}")
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +249,8 @@ def action_values_pct(action: dict[str, Any]) -> list[float]:
     if grid:
         for rows in grid["rates"].values():
             out += [float(v) for row in rows for v in row if v is not None]
+    if moves := action.get("interest_adjust"):
+        out = [round(v + float(m), 4) for v in out for m in moves.values()]
     return out
 
 
@@ -303,6 +313,9 @@ def _mentions(node: dict[str, Any], field: str) -> bool:
 #                                             #   MARGIN (percentage points, may be
 #                                             #   negative) over the bank's current
 #                                             #   reference rate (db/108)
+#     "interest_adjust": {"quarterly": -0.4,  # optional, deposits only: points added to the
+#                         "at_maturity": 0},  #   rate for when interest is paid. One left out =
+#                                             #   don't bid
 #     "rate_type": "fixed" | "variable",
 #     "amount": {"mode": "requested" | "fixed" | "pct_of_requested" | "qualified",
 #                "value": n},                 # qualified: the most the client qualifies
@@ -323,6 +336,7 @@ _ACTION_KEYS = {
     "rate_by_tier",
     "grid",
     "reference",
+    "interest_adjust",
     "rate_type",
     "amount",
     "term",
@@ -432,6 +446,17 @@ def validate_action(action: Any) -> None:
             raise RuleValidationError(f"rate_by_tier keys must be {', '.join(TIER_LETTERS)}")
         if not all(ok(v) for v in tiers.values()):
             raise RuleValidationError(f"every rate_by_tier value must be {what}")
+    moves = action.get("interest_adjust")
+    if moves is not None:
+        if not isinstance(moves, dict) or not moves or set(moves) - set(INTEREST_PAYMENTS):
+            raise RuleValidationError(
+                f"interest_adjust keys must be {', '.join(INTEREST_PAYMENTS)}")
+        if not all(_margin_ok(v) for v in moves.values()):
+            raise RuleValidationError("every interest_adjust value must be from -50 to +50 points")
+        # Over a reference rate the sum is checked when it is priced, as any margin.
+        if ref is None and not all(_rate_ok(v) for v in action_values_pct(action)):
+            raise RuleValidationError(
+                "a rate with its interest_adjust must stay above 0 and at most 100")
     if action["rate_type"] not in ("fixed", "variable"):
         raise RuleValidationError("rate_type must be fixed or variable")
 
@@ -474,6 +499,16 @@ def validate_action(action: Any) -> None:
             read_late_charges(action["late_charges"])
     except ValueError as e:
         raise RuleValidationError(str(e)) from e
+
+
+def validate_rule(predicate: Any, action: Any) -> None:
+    """Both parts, and that they fit together."""
+    validate_predicate(predicate)
+    validate_action(action)
+    if action.get("interest_adjust") and rule_products(predicate) - INTEREST_PRODUCTS:
+        raise RuleValidationError(
+            "rates by when interest is paid only work on a rule for deposits alone: "
+            "other clients aren't asked")
 
 
 # ---------------------------------------------------------------------------
@@ -768,6 +803,18 @@ def _price_at(
         else:
             value, trace = float(action["rate_pct"]), {"source": "base"}
 
+    if moves := action.get("interest_adjust"):
+        paid = facts.get("interest_payment")
+        if paid is None:
+            return Pricing(None, "the request doesn't say when interest is paid", trace=trace)
+        trace = {**trace, "interest_payment": paid}
+        if paid not in moves:
+            how = paid.replace("_", " ")
+            return Pricing(None, f"the rule doesn't bid when interest is paid {how}",
+                           declined=True, trace=trace)
+        value = round(value + float(moves[paid]), 4)
+        trace["interest_adjust_pct"] = float(moves[paid])
+
     rate = value
     ref = action.get("reference")
     if ref:
@@ -848,4 +895,6 @@ def vocabulary(
         "net_worth_limits": list(net_worth_limits),
         "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
         "margin_pct": {"min": -50, "max": 50},
+        "interest_payments": list(INTEREST_PAYMENTS),
+        "interest_products": sorted(INTEREST_PRODUCTS),
     }

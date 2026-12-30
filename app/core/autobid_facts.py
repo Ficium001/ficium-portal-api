@@ -20,7 +20,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .autobid_rules import FIELDS, RISK_TIERS, TIER_LETTERS
+from .autobid_rules import FIELDS, INTEREST_PAYMENTS, RISK_TIERS, TIER_LETTERS
 from .sections import for_bank
 
 # Columns of the projection; the SQL below and build_facts() must agree.
@@ -77,6 +77,13 @@ def _str(v: Any) -> str | None:
     return None
 
 
+def _interest_payment(meta: dict[str, Any]) -> str | None:
+    """The client's answer ("Half-yearly") as rules name it. Words we don't know are left out."""
+    said = _str((meta.get("investment_product_answers") or {}).get("interest_payment")) or ""
+    key = said.lower().replace("-", "_").replace(" ", "_")
+    return key if key in INTEREST_PAYMENTS else None
+
+
 def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     """Request row (REQUEST_SQL) -> flat facts keyed by the rule vocabulary.
 
@@ -101,6 +108,7 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
         "collateral_type": params.get("collateral_type"),
         "ltv_pct": params.get("ltv_pct"),
         "net_worth": row.get("net_worth"),
+        "interest_payment": _interest_payment(meta),
     }
     for key in FIELDS:
         if key not in raw:
