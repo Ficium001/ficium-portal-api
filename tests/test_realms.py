@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """One Keycloak realm per bank (ADR 0009): names, derived secrets, the policy floor, the
 realm template, and realm creation with clean-up. No network: Keycloak is a fake."""
 from __future__ import annotations
@@ -132,6 +133,27 @@ class FakeKeycloak:
                                         for k, v in (existing or {}).items()}
         self.fail_roles = fail_roles
         self.calls: list[tuple[str, str]] = []
+        self.reset_flow: list[dict] | None = None       # the steps of RESET_FLOW
+
+    def _flows(self, m: str, rest: list[str], req: httpx.Request) -> httpx.Response:
+        steps, body = self.reset_flow, json.loads(req.content or b"{}")
+        if rest == ["flows"] and m == "GET":
+            return httpx.Response(200, json=[{"id": "f1", "alias": realms.RESET_FLOW}] if steps is not None else [])
+        if rest == ["flows"] and m == "POST":
+            self.reset_flow = []
+        elif m == "DELETE":
+            self.reset_flow = None
+        elif steps is None:
+            return httpx.Response(404)
+        elif rest[-1] == "execution":
+            steps.append({"id": f"e{len(steps)}", "providerId": body["provider"], "requirement": "DISABLED"})
+        elif rest[-1] == "config":
+            next(e for e in steps if e["id"] == rest[-2])["authenticationConfig"] = body["config"]
+        elif m == "PUT":
+            next(e for e in steps if e["id"] == body["id"]).update(body)
+        else:
+            return httpx.Response(200, json=steps)
+        return httpx.Response(204)
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, m = req.url.path, req.method
@@ -157,6 +179,8 @@ class FakeKeycloak:
             return httpx.Response(403)
         if realm not in self.realms:
             return httpx.Response(404)
+        if parts[1:2] == ["authentication"] and parts[2] in ("flows", "executions"):
+            return self._flows(m, parts[2:], req)
         if m == "GET" and len(parts) == 1:
             return httpx.Response(200, json=self.realms[realm])
         if m == "GET" and parts[1:] == ["clients"]:
@@ -239,6 +263,35 @@ def test_apply_policy_sets_the_realm() -> None:
     assert fake.realms["bank-absa"]["passwordPolicy"].startswith("length(14)")
     assert fake.realms["bank-absa"]["browserFlow"] == "bank browser either"
     assert fake.realms["bank-absa"]["ssoSessionIdleTimeout"] == 900
+
+
+def test_a_forgotten_password_leaves_the_second_factor_alone() -> None:
+    # 30 Dec 2026: Keycloak's own flow had the person set up a new authenticator from the email alone.
+    rep = realms.realm_representation("absa", "ABSA", "iid-1")
+    flow = next(f for f in rep["authenticationFlows"] if f["alias"] == rep["resetCredentialsFlow"])
+    assert [(e["authenticator"], e["requirement"]) for e in flow["authenticationExecutions"]] == [
+        ("reset-credentials-choose-user", "REQUIRED"), ("reset-credential-email", "REQUIRED"),
+        ("reset-password", "REQUIRED")]
+    config = {c["alias"]: c["config"] for c in rep["authenticatorConfig"]}
+    # and signing in after it takes the password and the second factor, as always
+    assert config[flow["authenticationExecutions"][1]["authenticatorConfig"]] == {"force-login": "true"}
+
+
+@pytest.mark.parametrize("left", [None, [], [{"id": "e0", "providerId": "reset-otp", "requirement": "REQUIRED"}]])
+def test_a_bank_from_before_gets_the_same_reset(left: list[dict] | None) -> None:
+    fake = FakeKeycloak(existing={"bank-absa": "iid-1"})
+    fake.reset_flow = left                              # none, or half-made by an earlier try
+    admin = _admin(fake)
+    admin.apply_policy("bank-absa", SecurityPolicy())
+    assert fake.realms["bank-absa"]["resetCredentialsFlow"] == realms.RESET_FLOW
+    assert [(e["providerId"], e["requirement"], e.get("authenticationConfig")) for e in fake.reset_flow or []] == [
+        ("reset-credentials-choose-user", "REQUIRED", None),
+        ("reset-credential-email", "REQUIRED", {"force-login": "true"}),
+        ("reset-password", "REQUIRED", None)]
+    assert admin.current_settings("bank-absa") == realms.realm_settings(SecurityPolicy())
+    fake.calls.clear()
+    admin.apply_policy("bank-absa", SecurityPolicy())
+    assert not [c for c in fake.calls if "flows" in c[1] and c[0] != "GET"], "nothing to build twice"
 
 
 def test_only_bank_realms_can_be_deleted() -> None:
