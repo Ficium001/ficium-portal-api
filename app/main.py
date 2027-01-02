@@ -36,7 +36,6 @@ from .api.doc_templates.router import router as doc_templates_router
 from .api.documents import router as documents_router
 from .api.entitlements import router as entitlements_router
 from .api.esign import router as esign_router
-from .api.groups import router as groups_router
 from .api.institutions import router as institutions_router
 from .api.integration import router as integration_router
 from .api.internal_admin import router as internal_admin_router
@@ -54,7 +53,6 @@ from .api.portal_badges import router as portal_badges_router
 from .api.product_limits import router as product_limits_router
 from .api.reference_rates import router as reference_rates_router
 from .api.request_chat import router as request_chat_router
-from .api.sections import router as sections_router
 from .api.security_settings import router as security_settings_router
 from .api.session import router as session_router
 from .api.test_requests import router as test_requests_router
@@ -62,6 +60,7 @@ from .api.v1.docs import router as v1_docs_router
 from .api.v1.marketplace import router as v1_marketplace_router
 from .api.v1.unknown import router as v1_unknown_router
 from .api.webhooks import router as webhooks_router
+from .api.work import router as work_router
 from .api.work_calendar import router as work_calendar_router
 from .core import api_traffic, approval_outbox, call_log, cell, problems, sealed, webhooks
 from .core.config import settings
@@ -248,7 +247,6 @@ app.include_router(members_router)
 app.include_router(session_router)      # resolved caller context (any login service)
 app.include_router(approvals_router)
 app.include_router(approval_engine_router)  # configurable chains (inst:approvals)
-app.include_router(groups_router)
 app.include_router(marketplace_router)
 app.include_router(bids_router)
 app.include_router(request_chat_router)  # per-lender request chat (proxies App DB)
@@ -269,8 +267,8 @@ app.include_router(notifications_router)
 app.include_router(product_limits_router)
 app.include_router(client_contact_router)  # how soon the bank contacts a client (db/117)
 app.include_router(reference_rates_router)
-app.include_router(sections_router)    # who inside the bank gets which request (db/141)
-app.include_router(departments_router) # who inside the bank works on a deal (db/143)
+app.include_router(departments_router) # people, what they open, who does what (db/150)
+app.include_router(work_router)        # which department gets a new request (db/150)
 app.include_router(joint_requests_router) # whose figures count on a joint request (db/148)
 app.include_router(client_wait_router) # while a deal waits for the client (db/144)
 app.include_router(work_calendar_router) # when the bank works (db/145)

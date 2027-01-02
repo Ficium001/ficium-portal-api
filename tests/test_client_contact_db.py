@@ -7,8 +7,6 @@ from typing import Any
 
 import pytest
 
-from app import deps
-from app.main import app
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
 
@@ -17,19 +15,12 @@ URL = "/institution/client-contact"
 
 
 def _admin(f: Flow, member: str) -> Flow:
-    f.as_(member)
-    claims = {**f.claims(member), "user_role": "institution_admin"}
-
-    async def who() -> dict[str, Any]:
-        return claims
-
-    app.dependency_overrides[deps.current_claims] = who
-    return f
+    return f.as_(member)
 
 
 @pytest.fixture
 def b(f: Flow) -> Flow:  # noqa: F811
-    f.w.q("""UPDATE institution."group" SET module_permissions = array_append(module_permissions, 'inst:settings')""")
+    f.w.admin(f.w.maker, f.w.checker)
     return f
 
 
@@ -79,7 +70,8 @@ def test_only_whole_days_from_1_to_30(b: Flow, body: dict[str, Any]) -> None:
 
 
 def test_only_an_administrator_can_ask(b: Flow) -> None:
-    assert b.as_(b.w.maker).http.put(URL, json={"days": 3}).status_code == 403
+    b.w.opens(b.w.outsider, "inst:settings")
+    assert b.as_(b.w.outsider).http.put(URL, json={"days": 3}).status_code == 403
 
 
 def test_a_bank_user_cannot_write_it_directly(b: Flow) -> None:

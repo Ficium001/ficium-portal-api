@@ -53,8 +53,8 @@ from .client_tiers import UNCLASSIFIED, unclassified
 from .config import settings
 from .counter_offer import BankLimits
 from .db import service_session
+from .departments import for_bank, no_automatic_offers
 from .entitlements import record_usage
-from .sections import for_bank, no_automatic_offers
 
 log = structlog.get_logger(__name__)
 
@@ -357,9 +357,9 @@ def decide_for_bank(cfg: dict[str, Any], req: dict[str, Any], now: datetime) -> 
         "config_version": cfg["version"],
         "product": facts.get("product"),
         "client_tier": obj["client_tier"],
-        "section": obj["section"],
+        "department": obj["department"],
     }
-    if why := no_automatic_offers(req["section"]):
+    if why := no_automatic_offers(req["department"]):
         return Outcome(iid, "no_match", detail={**base, "reason": why})
     if unclassified(req["client_tier"]):
         return Outcome(iid, "no_match", detail={**base, "reason": UNCLASSIFIED})

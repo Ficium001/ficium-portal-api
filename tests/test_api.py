@@ -286,34 +286,26 @@ class TestMembersEndpoints:
         r = auth_client.get("/members/me")
         assert r.status_code in (200, 404)
 
-    def test_my_group_returns_null_when_no_db_rows(self, auth_client):
-        r = auth_client.get("/members/my-group")
-        assert r.status_code == 200
-        assert r.json() is None or isinstance(r.json(), dict)
+    @pytest.fixture(autouse=True)
+    def _nobody(self, monkeypatch):
+        monkeypatch.setattr("app.api.members.service_session", _mock_service_session)
+
+    def test_a_login_that_is_in_no_bank_opens_nothing(self, auth_client):
+        for path in ("/members/my-access", "/members/my-group"):
+            r = auth_client.get(path)
+            assert r.status_code == 200 and r.json() is None
 
     def test_list_returns_empty_list_with_mock_db(self, auth_client):
         r = auth_client.get("/members")
         assert r.status_code == 200
         assert isinstance(r.json(), list)
 
-    def test_admin_my_group_path_taken(self):
-        """Admin role hits the admin code path; returns None from empty mock."""
-        claims = admin_claims()
-        app.dependency_overrides[current_claims] = _claims_override(claims)
-        app.dependency_overrides[tenant_conn] = _conn_override()
-        try:
-            r = TestClient(app, raise_server_exceptions=False).get("/members/my-group")
-            assert r.status_code == 200
-        finally:
-            app.dependency_overrides.clear()
-
-    def test_no_sub_in_claims_returns_null_for_my_group(self):
-        """my-group returns None gracefully when sub is missing."""
+    def test_a_login_without_a_sub_opens_nothing(self):
         claims = institution_claims(sub="")
         app.dependency_overrides[current_claims] = _claims_override(claims)
         app.dependency_overrides[tenant_conn] = _conn_override()
         try:
-            r = TestClient(app, raise_server_exceptions=False).get("/members/my-group")
+            r = TestClient(app, raise_server_exceptions=False).get("/members/my-access")
             assert r.status_code == 200
             assert r.json() is None
         finally:
@@ -429,11 +421,11 @@ class TestApprovalsEndpoints:
         assert r.status_code == 422
 
     def test_submit_missing_resource_type_returns_422(self, auth_client):
-        r = auth_client.post("/approvals/submit", json={"action_category": "group.create"})
+        r = auth_client.post("/approvals/submit", json={"action_category": "benefit.create"})
         assert r.status_code == 422
 
     def test_submit_missing_action_category_returns_422(self, auth_client):
-        r = auth_client.post("/approvals/submit", json={"resource_type": "group"})
+        r = auth_client.post("/approvals/submit", json={"resource_type": "benefit"})
         assert r.status_code == 422
 
     def test_submit_missing_body_returns_422(self, auth_client):

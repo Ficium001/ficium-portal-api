@@ -90,9 +90,8 @@ def badges(
         return r.get("status") == "submitted"
 
     def pending(r: dict) -> bool:
-        # Only what THIS user may decide: four-eyes bars approving your own, so
-        # your own submissions are waiting on someone else, not on you.
-        return r.get("action_status") == "pending" and not r.get("is_mine")
+        # Only what THIS user may decide: not their own, nor another department's.
+        return r.get("action_status") == "pending" and bool(r.get("can_decide"))
 
     return {
         "open_requests": _count(

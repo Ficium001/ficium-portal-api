@@ -16,9 +16,9 @@ from sqlalchemy import text
 from ..core import autobid_engine, test_requests
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.departments import for_bank
 from ..core.integration_access import integration_admin
 from ..core.live import require_live
-from ..core.sections import for_bank
 from ..deps import current_claims
 
 router = APIRouter(prefix="/test-requests", tags=["test-requests"], dependencies=[Depends(integration_admin)])

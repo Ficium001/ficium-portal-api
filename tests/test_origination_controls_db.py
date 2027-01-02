@@ -24,7 +24,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app import deps
 from app.api import approvals, booking, esign, offer_setup
-from app.core import member_context
+from app.core import member_context, offer_gate
 from app.main import app
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
@@ -39,19 +39,19 @@ DEALS, CREDIT, SIGN, LETTERS = "inst:pipeline", "inst:approvals", "inst:esign", 
 def o(d: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:
     from app.api import bids
 
-    for m in (member_context, booking, esign, offer_setup):
+    for m in (member_context, booking, esign, offer_gate, offer_setup):
         monkeypatch.setattr(m, "service_session", bids.service_session)
     monkeypatch.setattr(d, "claims", lambda who: member_context.member_claims({"sub": d.w.uid[who]}))
     d.w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from) "
           "VALUES (%s, 'DOC_TEMPLATES', now() - interval '1 day')", d.w.bank)
-    _access(d, maker=[DEALS, CREDIT, "inst:marketplace", "inst:bids"], checker=[DEALS, "inst:bid_approval"])
+    _access(d, maker=[DEALS, CREDIT, "inst:marketplace", "inst:bids"], checker=[DEALS, "inst:bids"])
     return d
 
 
-def _access(o: Flow, **groups: list[str]) -> None:
-    for who, keys in groups.items():
-        o.w.q('UPDATE institution."group" g SET module_permissions = %s FROM institution.member m '
-              "WHERE m.id = %s AND g.id = m.custom_group_id", keys, getattr(o.w, who))
+def _access(o: Flow, **people: list[str]) -> None:
+    """What each opens, through the department they have to themselves. The checker checks in theirs."""
+    for who, keys in people.items():
+        o.w.opens(getattr(o.w, who), *keys)
 
 
 def _admins(o: Flow, *people: str) -> None:
@@ -95,11 +95,11 @@ def _decide(o: Flow, pid: str, outcome: str, **more: Any) -> dict[str, Any]:
 # ── 1. A deal goes to the approvers its risk and security call for ───────────
 
 def _chain(o: Flow, name: str, *, status: str = "active", entity_type: str = "facility") -> str:
-    """One approver, any role."""
+    """One approver: a checker of the checker's own department."""
     tid = o.w.q("INSERT INTO institution.approval_template (institution_id, name, entity_type, status, created_by) "
                 "VALUES (%s, %s, %s, %s, %s) RETURNING id::text", o.w.bank, name, entity_type, status, o.w.uid[o.w.maker])
-    o.w.q("INSERT INTO institution.approval_stage_def (template_id, seq, name, stage_type, approver_role) "
-          "VALUES (%s, 1, 'Decide', 'single', 'checker')", tid)
+    o.w.q("INSERT INTO institution.approval_stage_def (template_id, seq, name, stage_type, department_key, department_role) "
+          "VALUES (%s, 1, 'Decide', 'single', %s, 'checks')", tid, o.w.key[o.w.checker])
     return str(tid)
 
 
@@ -120,7 +120,6 @@ def _rule(o: Flow, priority: int, when: str, chain: str, entity_type: str = "fac
 def test_a_deal_goes_where_the_simulator_says(o: Flow, product: str, says: dict, tier: str | None, goes_to: str) -> None:
     w = o.w
     w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
     for priority, name, when in ((10, "Weak risk", '{"risk_tiers": ["C", "D"]}'), (20, "Secured", '{"secured": true}'),
                                  (30, "Unsecured", '{"secured": false}'), (9999, "Everything else", "{}")):
         _rule(o, priority, when, _chain(o, name))
@@ -211,13 +210,13 @@ def test_a_login_without_deals_reads_and_changes_nothing(o: Flow, ids: dict[str,
 
 def test_a_view_only_member_reads_and_changes_nothing(o: Flow, ids: dict[str, str]) -> None:
     _access(o, outsider=[DEALS, CREDIT, SIGN, LETTERS, "inst:booking", "inst:bids"])
-    o.w.q("UPDATE institution.member SET member_role = 'viewer' WHERE id = %s", o.w.outsider)
+    o.w.role(o.w.outsider, "looks")
     before = _state(o, ids["deal"])
     o.as_(o.w.outsider)
     for path in READS:      # 404: nothing uploaded, booked or generated yet, and that is what they are told
         assert _call(o, ids, "get", path).status_code in (200, 404), path
     for method, path, body in WRITES:
-        _refused(_call(o, ids, method, path, body), 403, "view only")
+        _refused(_call(o, ids, method, path, body), 403, "only look")
     assert _state(o, ids["deal"]) == before
 
 
@@ -245,22 +244,21 @@ class _Directory:
         pass
 
 
-def test_people_a_bank_adds_have_what_their_group_opens_and_no_more(bank: Any, api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_one_form_and_one_approval_add_a_person(bank: Any, api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     kc = _Directory()
     for name in ("directory", "directory_for"):
         monkeypatch.setattr(approvals, name, lambda *_: kc)
     monkeypatch.setattr(approvals, "realm_of_institution", lambda *_: None)
-    group = bank.q("INSERT INTO institution.\"group\" (institution_id, slug, label, module_permissions, created_by) "
-                   "SELECT institution_id, 'reading', 'Reading', '{inst:dashboard}', id FROM institution.member WHERE auth_user_id = %s "
-                   "RETURNING id::text", bank.uid["ann"])
-    sent = _ok(api("ann").post("/approvals/submit", json={
-        "action_category": "user.create", "resource_type": "institution_members",
-        "payload": {"first_name": "Nia", "last_name": "New", "email": "nia@bank.test", "username": "nia",
-                    "custom_group_id": group, "member_role": "viewer"}}))
+    bank.department("reading", ["inst:dashboard"])
+    nia = {"first_name": "Nia", "last_name": "New", "email": "Nia@bank.test"}
+    old = {"action_category": "user.create", "resource_type": "institution_members", "payload": {**nia, "departments": [{"key": "reading", "role": "looks"}]}}
+    _refused(api("ann").post("/approvals/submit", json=old), 422, "/members for this")
+    sent = _ok(api("ann").post("/members", json={**nia, "departments": [{"key": "reading", "role": "looks"}]}))
+    assert sent["pending"] is True
     _ok(api("bob").post(f"/approvals/{sent['action_id']}/approve", json={}))
     _ok(api("bob").post(f"/approvals/{sent['action_id']}/provision-user"))
     nia = member_context.member_claims({"sub": kc.uid})
-    assert nia["user_role"] == "member", "she was an administrator, whatever group the bank chose"
+    assert nia["user_role"] == "member", "she was an administrator, whatever the bank chose"
     assert nia["module_permissions"] == ["inst:dashboard"] and nia["member_role"] == "viewer"
 
 
@@ -584,7 +582,6 @@ def test_nothing_is_sent_for_a_deal_that_fell_through(o: Flow, send: Any) -> Non
 def test_an_approval_in_ficium_still_opens_it(o: Flow, send: Any) -> None:
     w = o.w
     w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
     _rule(o, 9999, "{}", _chain(o, "One checker"))
     pid = _win(o)
     credit = _to(o, pid, "board_approval")

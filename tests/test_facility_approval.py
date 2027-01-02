@@ -160,8 +160,8 @@ def test_no_matching_rule_is_a_clear_409() -> None:
 
 NO_APPROVER = _PgError(
     "ERROR: APPROVALS_NO_APPROVER",
-    'Step 1 "Credit approval" needs 1 approver(s) other than the submitter with the '
-    "checker role; 0 can act.",
+    'Step 1 "Credit approval" needs 1 person other than the submitter: a checker of '
+    "Credit risk. 0 can act.",
 )
 
 
@@ -172,8 +172,8 @@ def test_credit_stage_nobody_can_approve_is_a_clear_409() -> None:
         r = c.post(f"/pipelines/{DEAL}/stages/s1/advance", json={})
     assert r.status_code == 409, r.text
     detail = r.json()["detail"]
-    assert 'Step 1 "Credit approval" needs 1 approver(s)' in detail
-    assert "checker role" in detail and "Setup > Team" in detail
+    assert 'Step 1 "Credit approval" needs 1 person' in detail
+    assert "a checker of Credit risk" in detail and "under Setup, then submit again" in detail
     assert not any("awaiting_approval" in q for q in s.sql)  # the stage did not move
     assert not s.committed
 
@@ -188,7 +188,7 @@ def test_engine_route_maps_no_approver() -> None:
         _engine_call(s, "SELECT institution.approvals_route(...)", {})  # type: ignore[arg-type]
     except HTTPException as e:
         assert e.status_code == 409
-        assert "needs 1 approver(s)" in e.detail and "Setup > Team" in e.detail
+        assert "needs 1 person" in e.detail and "under Setup, then submit again" in e.detail
     else:
         raise AssertionError("APPROVALS_NO_APPROVER was not mapped")
 

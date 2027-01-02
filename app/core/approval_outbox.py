@@ -129,7 +129,8 @@ def render(event: str, payload: dict[str, Any], ctx: dict[str, Any]) -> Notice |
 
 _APPROVAL_CTX = text("""
     SELECT i.entity_type, i.entity_id::text AS entity_id, i.status,
-           t.name AS template, sd.name AS stage, sd.approver_role AS approver
+           t.name AS template, sd.name AS stage,
+           institution.signer_words(sd, i.institution_id, i.entity_id) AS approver
       FROM institution.approval_instance i
       JOIN institution.approval_template t ON t.id = i.template_id
       LEFT JOIN institution.approval_stage_instance si

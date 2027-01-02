@@ -1,5 +1,5 @@
-"""The Users and Groups screens list pending four-eyes changes from governance.action,
-where governance.submit puts them, not from the retired institution.pending_actions."""
+"""The people screen lists pending four-eyes changes from governance.action, where
+governance.submit puts them, not from the retired institution.pending_actions."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import uuid
 from types import SimpleNamespace
 from typing import Any
 
-from app.api import groups, members
+from app.api import members
 from app.core.pending import pending_actions
 
 
@@ -40,11 +40,10 @@ def test_reads_governance_action_pending_institution_changes_only() -> None:
     assert out[0]["payload"] == {"email": "a@b.mu"}
 
 
-def test_users_and_groups_screens_use_it() -> None:
-    cu, cg = Conn([ROW]), Conn([])
+def test_the_people_screen_uses_it() -> None:
+    cu = Conn([ROW])
     assert len(members.list_pending_member_actions(conn=cu)) == 1  # type: ignore[arg-type]
-    assert groups.list_pending_group_actions(conn=cg) == []  # type: ignore[arg-type]
-    assert cu.params[0] == {"prefix": "user.%"} and cg.params[0] == {"prefix": "group.%"}
+    assert cu.params[0] == {"prefix": "user.%"}
 
 
 def test_only_known_prefixes() -> None:

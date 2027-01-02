@@ -85,7 +85,7 @@ def list_notifications(
             SELECT id, kind, title, body, link, read_at, created_at, metadata
             FROM public.portal_notifications
             WHERE institution_id = :iid AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
-                   -- About a request of another section: not for this person (db/141).
+                   -- About a request of another department: not for this person (db/150).
                    AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
             ORDER BY created_at DESC
             LIMIT :lim
@@ -108,7 +108,7 @@ def unread_count(claims: dict = Depends(current_claims)) -> dict:
             FROM public.portal_notifications
             WHERE institution_id = :iid AND read_at IS NULL
               AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
-                   -- About a request of another section: not for this person (db/141).
+                   -- About a request of another department: not for this person (db/150).
                    AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
         """), {"iid": institution_id, "me": claims.get("member_id")}).fetchone()
         return {"unread": row.n if row else 0}
@@ -132,7 +132,7 @@ def mark_read(
             SET read_at = now()
             WHERE id = :id AND institution_id = :iid AND read_at IS NULL
               AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
-                   -- About a request of another section: not for this person (db/141).
+                   -- About a request of another department: not for this person (db/150).
                    AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
         """), {"id": notification_id, "iid": institution_id, "me": claims.get("member_id")})
         conn.commit()
@@ -154,7 +154,7 @@ def mark_all_read(claims: dict = Depends(current_claims)) -> dict:
             SET read_at = now()
             WHERE institution_id = :iid AND read_at IS NULL
               AND (member_id = CAST(:me AS uuid) OR (member_id IS NULL
-                   -- About a request of another section: not for this person (db/141).
+                   -- About a request of another department: not for this person (db/150).
                    AND institution.member_sees_notice(CAST(:me AS uuid), metadata)))
             RETURNING id
         """), {"iid": institution_id, "me": claims.get("member_id")}).fetchall()

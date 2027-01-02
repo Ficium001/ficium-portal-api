@@ -1,6 +1,6 @@
 # ruff: noqa: E501, F811 — SQL reads better on one line; `t` is the shared fixture
 """A bank's own net worth ranges (db/142), on a real database: the figure arrives, no bank can read it, and
-each bank's tiers, sections and automatic offers go by its own limits."""
+each bank's tiers, departments and automatic offers go by its own limits."""
 from __future__ import annotations
 
 import json
@@ -15,12 +15,12 @@ from fastapi import HTTPException
 from app.api import autobid, bids, net_worth
 from app.core.autobid_facts import build_facts, load_request, request_object
 from app.core.autobid_rules import RuleValidationError, evaluate, validate_predicate
+from tests.one_bank import URL as DEPARTMENTS
+from tests.one_bank import WORK, _new, live, rules, selling, set_up, t  # noqa: F401
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
 from tests.test_deals_db import d  # noqa: F401
 from tests.test_origination_controls_db import _approve, _ok, _refused, a, o  # noqa: F401
-from tests.test_sections_db import URL as SECTIONS
-from tests.test_sections_db import _live, _new, _policy, _section, t  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 URL = "/institution/net-worth-ranges"
@@ -37,6 +37,11 @@ def n(t: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:
 
 def _w(op: str, value: Any) -> dict[str, Any]:
     return {"field": "net_worth", "op": op, "value": value}
+
+
+def _sent(when: dict[str, Any]) -> dict[str, Any]:
+    """New requests this fits go to Private banking, the rest to Retail."""
+    return {"rules": [{"department": "private", "when": [when]}], "default": "retail", "hours": False}
 
 
 def _set(n: Flow, limits: list[int] | None) -> None:
@@ -73,15 +78,15 @@ def test_the_figure_is_taken_out_of_the_request_and_nobody_can_read_it(n: Flow) 
 
 def test_no_answer_to_a_bank_holds_the_figure(n: Flow) -> None:
     w, rid = n.w, _new(n, net_worth=SECRET)
-    _live(n, _policy(n, others="all", admins=True, rules=[{"section": "private", "when": [_w("gte", 25_000_000)]}]))
+    live(n, admins=True, requests=_sent(_w("gte", 25_000_000)))
     rid = _new(n, net_worth=SECRET)
-    for path in ("/marketplace/requests", "/marketplace/workspace", f"{SECTIONS}/requests/{rid}", URL, SECTIONS):
+    for path in ("/marketplace/requests", "/marketplace/workspace", f"{DEPARTMENTS}/requests/{rid}", URL, DEPARTMENTS, WORK):
         said = n.as_(w.maker).http.get(path).text
         assert str(SECRET) not in said, path
         w.q("RESET ROLE")
     row = next(r for r in _ok(n.as_(w.maker).http.get("/marketplace/requests")) if r["id"] == rid)
     assert row["metadata"]["net_worth_band"] == "25M-50M"
-    assert row["section"]["key"] == "private" and row["section"]["met"][0]["actual"] == "25M-50M"
+    assert row["department"]["key"] == "private" and row["department"]["met"][0]["actual"] == "25M-50M"
 
 
 def test_each_bank_reads_its_own_range(n: Flow) -> None:
@@ -102,7 +107,7 @@ def test_each_bank_reads_its_own_range(n: Flow) -> None:
     (3_000_000, "lte", 3_000_000, False), (9_999_999, "between", [3_000_000, 10_000_000], True),
     (10_000_000, "between", [3_000_000, 10_000_000], False), (-1, "lte", 0, True), (5, "lte", 0, False), (5, "gte", 0, True)])
 def test_a_rule_is_exact_on_the_banks_own_limits(n: Flow, worth: int, op: str, value: Any, want: bool) -> None:
-    """The database (tiers, sections) and the automatic offers give the same answer."""
+    """The database (tiers, departments) and the automatic offers give the same answer."""
     w = n.w
     _set(n, [3_000_000, 10_000_000])
     rid = _new(n, net_worth=worth)
@@ -132,8 +137,9 @@ def test_rules_take_the_banks_limits_only(n: Flow) -> None:
     w.q("RESET ROLE")
     _refused(n.as_(w.maker).http.post(f"{TIERS}/preview", json={"policy": _tiers(27_000_000)}), 422, "own limits")
     w.q("RESET ROLE")
-    bad = _policy(n, rules=[{"section": "private", "when": [_w("between", [3_000_000, 27_000_000])]}])
-    _refused(n.as_(w.maker).http.put(SECTIONS, json={"policy": bad}), 422, "own limits")
+    set_up(n, *selling(n))
+    bad = rules(requests=_sent(_w("between", [3_000_000, 27_000_000])))
+    _refused(n.as_(w.maker).http.put(WORK, json={"policy": bad}), 422, "own limits")
     w.q("RESET ROLE")
     with pytest.raises(RuleValidationError, match="operator"):
         validate_predicate({"all": [ANY, _w("eq", 3_000_000)]})
@@ -194,8 +200,7 @@ def test_it_comes_in_with_the_request_and_again_when_it_is_listed_again(n: Flow)
     assert _band(n, again)["net_worth_band"] == "10M-25M"
 
 
-def test_sections_start_from_the_banks_limits(n: Flow) -> None:
+def test_a_limit_that_sends_requests_cannot_be_taken_away(n: Flow) -> None:
     _set(n, [4_000_000, 60_000_000])
-    start = _ok(n.as_(n.w.maker).http.get(SECTIONS))["starter"]
-    assert start["rules"][-1] == {"section": "private", "when": [_w("gte", 60_000_000)]}
-    assert _section("a", "A", [], [])["auto"]
+    live(n, requests=_sent(_w("gte", 60_000_000)))
+    _refused(n.as_(n.w.maker).http.put(URL, json={"limits": [4_000_000]}), 422, "60M (New requests)")

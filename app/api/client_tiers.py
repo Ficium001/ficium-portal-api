@@ -27,6 +27,7 @@ from ..core import four_eyes
 from ..core.autobid_facts import recent_requests
 from ..core.client_tiers import CREDIT_PRODUCTS, bank_tiers, starter, tiers_named
 from ..core.db import service_session
+from ..core.departments import that_take_requests
 from ..core.net_worth import net_worth_limits, unknown_net_worth, with_limits
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, tenant_conn
@@ -111,12 +112,12 @@ def readers(svc: Session, iid: str) -> list[dict[str, Any]]:
     """), {"iid": iid}).mappings().all()
     for r in approvals:
         out[str(r["id"])] = {"kind": "approval", "name": f"#{r['priority']} {r['name']}", "live": True, "tiers": set(r["tiers"])}
-    # Which section a request goes to can depend on the tier too (db/141).
-    policy = svc.execute(text("SELECT institution.live_section_policy(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or {}
-    names = {s["key"]: s["name"] for s in policy.get("sections", [])}
-    for i, rule in enumerate(policy.get("rules", []), 1):
+    # Which department a request goes to can depend on the tier too (db/150).
+    rules = svc.execute(text("SELECT institution.work_rules(CAST(:iid AS uuid)) -> 'requests' -> 'rules'"), {"iid": iid}).scalar() or []
+    names = that_take_requests(svc, iid) if rules else {}
+    for i, rule in enumerate(rules, 1):
         if named := {t for c in rule["when"] if c["field"] == "tier" for t in c["value"]}:
-            out[f"rule{i}"] = {"kind": "routing", "name": f"#{i} to {names[rule['section']]}", "live": True, "tiers": named}
+            out[f"rule{i}"] = {"kind": "routing", "name": f"#{i} to {names.get(rule['department'], rule['department'])}", "live": True, "tiers": named}
     return [{**v, "tiers": sorted(v["tiers"])} for v in out.values()]
 
 

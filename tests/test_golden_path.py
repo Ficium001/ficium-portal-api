@@ -101,51 +101,57 @@ class Journey:
         return r
 
 
+OPENS = ["inst:analytics", "inst:bids", "inst:booking", "inst:dashboard", "inst:marketplace",
+         "inst:notifications", "inst:pipeline"]
+
+
 def _person(
-    j: Journey,
-    key: str,
-    slug: str,
-    *,
-    member_role: str = "maker",
-    member_id: str | None = None,
-    auth_uid: str | None = None,
+    j: Journey, key: str, role: str, *, member_id: str | None = None, auth_uid: str | None = None
 ) -> None:
-    """A portal user at the bank under test in the given group with the given maker/checker role
-    (created in-transaction unless ids given). member_role is what the approval
-    engine checks: a credit step with approver_role 'checker' needs a checker."""
+    """A portal user at the bank under test: an administrator ("admin"), or somebody in its sales
+    department, as what (works, checks, head). Created in the transaction unless ids are given.
+    What they open is read from the database, as at every request (core/member_context.py)."""
     if member_id is None:
         member_id, auth_uid = str(uuid.uuid4()), str(uuid.uuid4())
-        email = f"golden-{key}-{member_id[:6]}@zz.mu"
+        who = {"m": member_id, "i": j.bank}
         j.sql(
             """INSERT INTO institution.member (id, institution_id, auth_user_id, email, full_name,
-                 is_primary_admin, active, group_id, member_role)
+                 is_primary_admin, active, group_id)
                  VALUES (CAST(:m AS uuid), CAST(:i AS uuid), CAST(:a AS uuid), :e, :n, false, true,
-                         (SELECT id FROM institution.system_group WHERE slug = :g), :r)""",
-            {
-                "m": member_id,
-                "i": j.bank,
-                "a": auth_uid,
-                "e": email,
-                "n": f"Golden {key}",
-                "g": slug,
-                "r": member_role,
-            },
+                         (SELECT id FROM institution.system_group
+                           WHERE slug = 'institution_admin' AND :admin))""",
+            {**who, "a": auth_uid, "e": f"golden-{key}-{member_id[:6]}@zz.mu",
+             "n": f"Golden {key}", "admin": role == "admin"},
         )
-    else:
-        email = j.sql(
-            "SELECT email FROM institution.member WHERE id = CAST(:m AS uuid)", {"m": member_id}
-        )[0][0]
-    perms = j.sql(
-        "SELECT module_permissions FROM institution.system_group WHERE slug = :g", {"g": slug}
+        if role != "admin":
+            j.sql(
+                """INSERT INTO institution.department (institution_id, key, name, opens)
+                     VALUES (CAST(:i AS uuid), 'golden_sales', 'Golden sales', :o)
+                     ON CONFLICT DO NOTHING""",
+                {"i": j.bank, "o": OPENS},
+            )
+            j.sql(
+                """INSERT INTO institution.department_member
+                     (department_id, institution_id, member_id, role)
+                   SELECT id, institution_id, CAST(:m AS uuid), :r FROM institution.department
+                    WHERE institution_id = CAST(:i AS uuid) AND key = 'golden_sales'""",
+                {**who, "r": role},
+            )
+    [(email, member_role, admin, modules)] = j.sql(
+        """SELECT m.email, m.member_role, a.is_admin, a.modules
+             FROM institution.member m CROSS JOIN LATERAL institution.access_of(m.id) a
+            WHERE m.id = CAST(:m AS uuid)""",
+        {"m": member_id},
     )
     j.people[key] = {
         "sub": auth_uid,
         "member_id": member_id,
         "institution_id": j.bank,
         "email": email,
-        "user_role": slug,
+        "user_role": "institution_admin" if admin else "member",
+        "member_role": member_role,
         "role": "authenticated",
-        "module_permissions": list(perms[0][0]) if perms and perms[0][0] else [],
+        "module_permissions": list(modules),
     }
 
 
@@ -318,7 +324,7 @@ def _new_bank(j: Journey) -> tuple[str, str]:
 def _approve_credit_in_house(j: Journey) -> None:
     """The bank decides credit in its own committee (two people, both must agree) instead of
     its own credit system."""
-    _person(j, "chair", "bank_officer_approver", member_role="checker")
+    _person(j, "chair", "checks")
     # A seat holds the person's login (auth_user_id), as the portal saves it.
     j.sql(
         """UPDATE institution.pipeline_stage_def SET decision_source = 'internal'
@@ -370,9 +376,9 @@ def ok(r: httpx.Response, step: str, *codes: int) -> Any:
 @pytest.mark.parametrize("credit", ["own credit system", "own committee"])
 def test_golden_path(journey: Journey, credit: str) -> None:
     j = journey
-    _person(j, "officer", "bank_officer")
-    _person(j, "approver", "bank_officer_approver", member_role="checker")
-    _person(j, "admin", "institution_admin")
+    _person(j, "officer", "works")
+    _person(j, "approver", "checks")
+    _person(j, "admin", "admin")
     request_id, anon_id = str(uuid.uuid4()), str(uuid.uuid4())
     if not j.sql(
         "SELECT can_bid FROM institution.compliance WHERE institution_id = CAST(:i AS uuid)",
@@ -756,12 +762,11 @@ def _approve_stage(j: Journey, pipeline_id: str, stage_id: str, stage: dict[str,
     for _ in range(10):
         pending = j.sql(
             """
-            SELECT asi.id, m.id AS member_id, m.auth_user_id, g.slug, sd.name, m.member_role
+            SELECT asi.id, m.id AS member_id, m.auth_user_id, sd.name
               FROM institution.approval_stage_instance asi
               JOIN institution.approval_instance ai ON ai.id = asi.instance_id
               JOIN institution.approval_stage_def sd ON sd.id = asi.stage_def_id
               JOIN institution.member m ON m.institution_id = ai.institution_id AND m.active
-              LEFT JOIN institution.system_group g ON g.id = m.group_id
              WHERE asi.instance_id = CAST(:i AS uuid) AND asi.status = 'active'
                -- the engine's own rule, not a copy of it: whoever approvals_cast would accept
                AND m.auth_user_id IS DISTINCT FROM ai.entity_maker_id
@@ -780,17 +785,10 @@ def _approve_stage(j: Journey, pipeline_id: str, stage_id: str, stage: dict[str,
             if st == "approved":
                 return
             raise AssertionError(f"7: credit approval is '{st}' and nobody can act on it")
-        asi, member_id, auth_uid, slug, step, mrole = pending[0]
+        asi, member_id, auth_uid, step = pending[0]
         key = f"approver-{str(member_id)[:6]}"
         if key not in j.people:
-            _person(
-                j,
-                key,
-                slug or "institution_admin",
-                member_role=mrole or "maker",
-                member_id=str(member_id),
-                auth_uid=str(auth_uid),
-            )
+            _person(j, key, "", member_id=str(member_id), auth_uid=str(auth_uid))
         j.say(f"     credit approval '{step}': {key} approves")
         ok(
             j.call(

@@ -7,6 +7,7 @@ No database required: SQL is answered by a fake connection keyed on text.
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,42 +75,51 @@ def test_approved_returns_instance() -> None:
     assert s.approved and s.instance_id == "inst-1"
 
 
-def test_pending_names_step_and_people() -> None:
+@pytest.fixture
+def asks(monkeypatch: pytest.MonkeyPatch) -> Any:
+    def message(conn: FakeConn) -> Any:
+        monkeypatch.setattr(offer_gate, "service_session", lambda: nullcontext(conn))
+        return offer_gate.deal_approval(conn, IID, PID)
+
+    return message
+
+
+def test_pending_names_step_and_people(asks: Any) -> None:
     conn = FakeConn({
         "FROM institution.approval_instance": [
             {"id": "inst-1", "status": "in_progress", "resolved_at": None}],
         "FROM institution.approval_stage_instance": [
-            {"seq": 2, "due_at": datetime(2026, 11, 14, 9, 0, tzinfo=UTC),
-             "name": "Credit review", "approver_role": "checker", "committee_name": None}],
-        "FROM institution.member": [{"full_name": "Asha R"}, {"full_name": "Dev P"}],
+            {"id": "s", "seq": 2, "due_at": datetime(2026, 11, 14, 9, 0, tzinfo=UTC),
+             "name": "Credit review", "committee_id": None, "signer": "a checker of Credit risk"}],
+        "FROM institution.member": [{"name": "Asha R"}, {"name": "Dev P"}],
     })
-    s = offer_gate.deal_approval(conn, IID, PID)
+    s = asks(conn)
     assert s.state == "pending"
     assert 'step 2 "Credit review"' in s.message
-    assert "Asha R or Dev P ('checker' role)" in s.message
+    assert "is with Asha R or Dev P (a checker of Credit risk)" in s.message
     assert "14 Nov 2026 09:00 UTC" in s.message
 
 
-def test_pending_committee_named() -> None:
+def test_pending_committee_named(asks: Any) -> None:
     conn = FakeConn({
         "FROM institution.approval_instance": [
             {"id": "i", "status": "in_progress", "resolved_at": None}],
         "FROM institution.approval_stage_instance": [
-            {"seq": 1, "due_at": None, "name": "Committee", "approver_role": None,
-             "committee_name": "Retail Credit"}],
+            {"id": "s", "seq": 1, "due_at": None, "name": "Committee", "committee_id": "c",
+             "signer": "the Retail Credit committee"}],
     })
-    assert "the Retail Credit committee" in offer_gate.deal_approval(conn, IID, PID).message
+    assert "is with the Retail Credit committee." in asks(conn).message
 
 
-def test_pending_role_with_nobody_says_so() -> None:
+def test_pending_department_with_nobody_says_so(asks: Any) -> None:
     conn = FakeConn({
         "FROM institution.approval_instance": [
             {"id": "i", "status": "in_progress", "resolved_at": None}],
         "FROM institution.approval_stage_instance": [
-            {"seq": 1, "due_at": None, "name": "Credit", "approver_role": "checker",
-             "committee_name": None}],
+            {"id": "s", "seq": 1, "due_at": None, "name": "Credit", "committee_id": None,
+             "signer": "a checker of Credit risk"}],
     })
-    assert "nobody on your team has that role" in offer_gate.deal_approval(conn, IID, PID).message
+    assert "a checker of Credit risk, and there is none yet" in asks(conn).message
 
 
 def test_rejected_says_resubmit() -> None:
@@ -182,18 +192,19 @@ def test_setup_fresh_institution_offers_install() -> None:
     s = offer_setup.setup_status(FakeConn({}), IID)
     assert s["complete"] is False and s["can_install"] is True
     assert [i["key"] for i in s["items"]] == [
-        "second_person", "checker", "credit_chain", "offer_template"]
+        "second_person", "credit_department", "credit_chain", "offer_template"]
 
 
 def test_setup_waiting_on_second_admin() -> None:
     conn = FakeConn({
-        "FROM institution.member WHERE": [{"n": 2, "checkers": 1}],
+        "FROM institution.member WHERE": [{"n": 2}],
+        "FROM institution.department d": [{"key": "credit", "name": "Credit risk"}],
         "FROM institution.doa_rule r": [{"status": "pending_activation"}],
         "FROM institution.doc_template t": [{"live": False, "waiting": True}],
     })
     s = offer_setup.setup_status(conn, IID)
     states = {i["key"]: i["state"] for i in s["items"]}
-    assert states == {"second_person": "done", "checker": "done",
+    assert states == {"second_person": "done", "credit_department": "done",
                       "credit_chain": "waiting", "offer_template": "waiting"}
     assert s["can_install"] is False
 

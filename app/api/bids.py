@@ -30,13 +30,14 @@ from ..core.answers import AnswerBody, record_answer
 from ..core.bidding import refusal
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
+from ..core.departments import for_bank
 from ..core.fees import FeeStructure
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..core.sections import for_bank
-from ..deps import current_claims, tenant_conn
+from ..deps import OFFERS, current_claims, require_permission, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["bids"])
+_READS = [Depends(require_permission(*OFFERS))]
 
 PAGE = 25
 
@@ -231,7 +232,7 @@ _TO_PRICE_SQL = """
 _AWAITING_SQL = """
     SELECT a.id AS action_id, a.category, a.label, a.resource_label, a.change -> 'rows' AS changes,
            a.payload, a.created_at, a.expires_at, m.full_name AS maker_name, a.maker_role,
-           (m.auth_user_id = CAST(:sub AS uuid)) AS is_mine,
+           (m.auth_user_id = CAST(:sub AS uuid)) AS is_mine, governance.mine_to_decide(a) AS can_decide,
            r.id AS request_id, b.id AS bid_id, r.consumer_ref, rc.full_name AS client_name, p.label AS product_label, p.pricing,
            r.currency, least(a.expires_at, r.bid_window_closes_at) AS decide_by, r.bid_window_closes_at
       FROM governance.action a
@@ -255,7 +256,7 @@ MARKET_SQL = """
 """
 
 
-@router.get("/workspace")
+@router.get("/workspace", dependencies=_READS)
 def workspace(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -321,7 +322,7 @@ def workspace(
     }
 
 
-@router.get("/workspace/history")
+@router.get("/workspace/history", dependencies=_READS)
 def history(
     stage: Literal["won", "lost"] = Query(...),
     offset: int = Query(default=0, ge=0, le=100_000),
@@ -458,7 +459,7 @@ def timeline(bid: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
-@router.get("/bids/{bid_id}")
+@router.get("/bids/{bid_id}", dependencies=[Depends(require_permission(*OFFERS, "inst:pipeline"))])
 def get_bid(
     bid_id: str,
     claims: dict = Depends(current_claims),

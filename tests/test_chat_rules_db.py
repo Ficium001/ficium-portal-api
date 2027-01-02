@@ -266,12 +266,10 @@ def test_waiting_threads_come_first_longest_wait_first(w: World) -> None:
 def test_product_scope_applies_to_conversations(w: World) -> None:
     w.offer(w.a)
     w.client_says(w.a)
-    with w.triggers_off():
-        gid = str(uuid.uuid4())
-        w.q("""INSERT INTO institution."group" (id, institution_id, slug, label, module_permissions, product_scope, created_by)
-               VALUES (%s,%s,%s,'Savings desk',ARRAY['inst:marketplace'],ARRAY[%s]::uuid[],
-                       (SELECT id FROM institution.member WHERE auth_user_id = %s))""", gid, w.a, "g" + gid[:6], w.savings, w.sub["asha"])
-        w.q("UPDATE institution.member SET custom_group_id = %s WHERE auth_user_id = %s", gid, w.sub["ben"])
+    desk = w.q("""INSERT INTO institution.department (institution_id, key, name, opens, products)
+                  VALUES (%s,'savings','Savings desk','{inst:marketplace}',ARRAY[%s]::uuid[]) RETURNING id""", w.a, w.savings)
+    w.q("""INSERT INTO institution.department_member (department_id, institution_id, member_id, role)
+           SELECT %s, institution_id, id, 'works' FROM institution.member WHERE auth_user_id = %s""", desk, w.sub["ben"])
     assert w.threads("ben") == [] and len(w.threads("asha")) == 1
 
 

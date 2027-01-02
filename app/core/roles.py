@@ -14,12 +14,14 @@
 
 INSTITUTION_ADMIN_ROLES: tuple[str, ...] = ("admin", "institution_admin", "super_admin")
 
-# The names people see for the access keys below, as on the portal's Groups page
+# The names people see for the access keys below, as on the portal's own pages
 # (ficium-portal src/shared/lib/modules.ts), so that a refusal says what to ask for.
 MODULE_LABELS: dict[str, str] = {
+    "inst:marketplace": "Requests and messages",
     "inst:pipeline": "Deals",
     "inst:booking": "Booking",
     "inst:doctemplates": "Document templates",
     "inst:approvals": "Credit decisions",
     "inst:bids": "Bids",
+    "inst:team": "People and departments",
 }

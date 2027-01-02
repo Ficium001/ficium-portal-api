@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .autobid_rules import FIELDS, INTEREST_PAYMENTS, RISK_TIERS, TIER_LETTERS
-from .sections import for_bank
+from .departments import for_bank
 
 # Columns of the projection; the SQL below and build_facts() must agree.
 REQUEST_SQL = """
@@ -87,7 +87,7 @@ def _interest_payment(meta: dict[str, Any]) -> str | None:
 def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     """Request row (REQUEST_SQL) -> flat facts keyed by the rule vocabulary.
 
-    A row that went through sections.for_bank carries this bank's `client_tier`: a bank that
+    A row that went through departments.for_bank carries this bank's `client_tier`: a bank that
     sorts clients itself reads its own tier, and none when the client fits none."""
     # With others asking too, what this bank reads of them all goes over the first person's own
     # (db/148).
@@ -97,7 +97,7 @@ def build_facts(row: dict[str, Any]) -> dict[str, Any]:
     own = own if own and own["source"] == "bank" else None
     raw: dict[str, Any] = {
         "product": row.get("product_type"),
-        "section": (row.get("section") or {}).get("key"),
+        "department": (row.get("department") or {}).get("key"),
         "amount": row.get("amount"),
         "term_months": row.get("term_months"),
         "currency": row.get("currency"),
@@ -157,7 +157,8 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
     closes = row.get("bid_window_closes_at")
     created = row.get("created_at")
     tier = row.get("client_tier")
-    section = row.get("section")
+    went_to = row.get("department")
+    department = {k: went_to[k] for k in ("key", "name", "owner")} if went_to else None
     return {
         "request_id": str(row["id"]),
         "product_type": row.get("product_type"),
@@ -167,7 +168,8 @@ def request_object(row: dict[str, Any]) -> dict[str, Any]:
         "allocation_mode": row.get("allocation_mode"),
         "test": row.get("test_for") is not None,
         "client_tier": {k: tier[k] for k in ("source", "code", "name")} if tier else None,
-        "section": {k: section[k] for k in ("key", "name", "owner")} if section else None,
+        "department": department,
+        "section": department,      # its name until db/150: kept for systems that read it already
         # The range only: the number rules are tested on means nothing outside them.
         "facts": {k: v for k, v in build_facts(row).items() if k != "net_worth"},
         "people": people(row.get("metadata") or {}),

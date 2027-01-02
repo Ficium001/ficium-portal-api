@@ -43,8 +43,8 @@ from ..core import doa, four_eyes, offer_gate
 from ..core.approval_errors import NO_APPROVER_MESSAGE, pg_detail
 from ..core.client_tiers import FICIUM_TIERS, BankTiers, bank_tiers, unknown_tiers
 from ..core.db import service_session
+from ..core.departments import that_take_requests, unknown_departments
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..core.sections import section_names, unknown_sections
 from ..core.webhooks import queue_event
 from ..deps import current_claims as get_claims
 from ..deps import tenant_conn
@@ -342,31 +342,61 @@ def list_templates(
     conn: Session = Depends(tenant_conn), claims: dict = Depends(get_claims)
 ) -> list[dict]:
     _require_module(claims)
-    rows = conn.execute(text("""
+    # Who signs is read on the service's session: a bank's own may not ask for the words (db/150).
+    with service_session() as svc:
+        rows = svc.execute(text("""
         SELECT t.*, COALESCE(jsonb_agg(jsonb_build_object(
                  'seq', s.seq, 'name', s.name, 'stage_type', s.stage_type,
-                 'committee_id', s.committee_id, 'approver_role', s.approver_role,
+                 'committee_id', s.committee_id, 'department_key', s.department_key, 'department_role', s.department_role,
+                 'signers', institution.signer_words(s, t.institution_id),
                  'sla_hours', s.sla_hours, 'on_sla_breach', s.on_sla_breach)
                  ORDER BY s.seq) FILTER (WHERE s.id IS NOT NULL), '[]') AS stages
         FROM institution.approval_template t
         LEFT JOIN institution.approval_stage_def s ON s.template_id = t.id
+        WHERE t.institution_id = CAST(:iid AS uuid)
         GROUP BY t.id ORDER BY t.name, t.version DESC
-    """)).fetchall()
+    """), {"iid": _institution_id(claims)}).fetchall()
     return [_row(r) for r in rows]
+
+
+class ChainStage(BaseModel):
+    """Who signs: a committee, or the checkers or the head of one department ('@offer': of whoever made
+    the offer). Never a role in the whole bank: somebody who checks offers in Sales decided on credit."""
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=120)
+    stage_type: Literal["single", "dual", "committee", "checklist", "external_hold"]
+    committee_id: UUID | None = None
+    department_key: str | None = Field(default=None, max_length=40)
+    department_role: Literal["checks", "head"] | None = None
+    checklist: Any = None
+    sla_hours: int | None = None
+    on_sla_breach: str | None = None
+    escalate_to_template_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def _somebody_signs(self) -> ChainStage:
+        if self.stage_type in ("single", "dual") and not (self.department_key and self.department_role):
+            raise ValueError(f'Choose the department that signs "{self.name}", and whether its checkers or its head do.')
+        return self
+
+
+class Chain(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    entity_type: str
+    stages: list[ChainStage] = Field(min_length=1, max_length=20)
 
 
 @router.post("/templates")
 def create_template(
-    body: dict = Body(...),
+    body: Chain = Body(...),
     conn: Session = Depends(tenant_conn),
     claims: dict = Depends(get_claims),
 ) -> dict:
     _require_admin(claims)
-    stages = body.get("stages") or []
-    if not stages:
-        raise HTTPException(status_code=422, detail="At least one stage is required.")
-    seqs = sorted(s.get("seq", 0) for s in stages)
-    if seqs != list(range(1, len(seqs) + 1)):
+    stages = [s.model_dump(mode="json") for s in body.stages]
+    if sorted(s["seq"] for s in stages) != list(range(1, len(stages) + 1)):
         raise HTTPException(status_code=422, detail="Stage seq must be contiguous from 1.")
 
     tpl = _row_or_500(conn.execute(text("""
@@ -375,25 +405,25 @@ def create_template(
         VALUES (:iid, :name, :entity_type, :uid) RETURNING id
     """), {
         "iid": _institution_id(claims), "uid": claims["sub"],
-        "name": body["name"], "entity_type": body["entity_type"],
+        "name": body.name, "entity_type": body.entity_type,
     }).fetchone())
     for s in stages:
         conn.execute(text("""
             INSERT INTO institution.approval_stage_def
-              (template_id, seq, name, stage_type, committee_id, approver_role,
+              (template_id, seq, name, stage_type, committee_id, department_key, department_role,
                checklist, sla_hours, on_sla_breach, escalate_to_template_id)
-            VALUES (:tid, :seq, :name, :stage_type, :committee_id, :approver_role,
+            VALUES (:tid, :seq, :name, :stage_type, :committee_id, :department_key, :department_role,
                     CAST(:checklist AS jsonb), :sla_hours,
                     COALESCE(:on_sla_breach, 'notify'), :escalate_to_template_id)
         """), {
             "tid": tpl.id, "seq": s["seq"], "name": s["name"],
             "stage_type": s["stage_type"], "committee_id": s.get("committee_id"),
-            "approver_role": s.get("approver_role"),
+            "department_key": s.get("department_key"), "department_role": s.get("department_role"),
             "checklist": json.dumps(s["checklist"]) if s.get("checklist") else None,
             "sla_hours": s.get("sla_hours"), "on_sla_breach": s.get("on_sla_breach"),
             "escalate_to_template_id": s.get("escalate_to_template_id"),
         })
-    _record(conn, claims, "approval.template_created", "approval_template", tpl.id, body["name"])
+    _record(conn, claims, "approval.template_created", "approval_template", tpl.id, body.name)
     conn.commit()
     return {"id": str(tpl.id), "status": "draft"}
 
@@ -413,6 +443,10 @@ def activate_template(
     """), {"tid": template_id}).fetchone()
     if tpl is None:
         raise HTTPException(status_code=404, detail="Template not found.")
+    with service_session() as svc:
+        if why := svc.execute(text("SELECT institution.cannot_sign(CAST(:iid AS uuid), CAST(:tid AS uuid)) LIMIT 1"),
+                              {"iid": _institution_id(claims), "tid": template_id}).scalar():
+            raise HTTPException(status_code=409, detail=why)
     if tpl.status == "draft":
         conn.execute(text("""
             UPDATE institution.approval_template
@@ -454,8 +488,8 @@ class RuleConditions(BaseModel):
     amount_max: int | float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     risk_tiers: list[Literal["A", "B", "C", "D", "E", "F"]] | None = None
-    # The bank's own sections (db/141), by key.
-    sections: list[str] | None = None
+    # Who made the offer: the bank's own departments (db/150), by key.
+    departments: list[str] | None = None
     product_types: list[str] | None = None
     secured: bool | None = None
     tenor_months_max: int | None = Field(default=None, ge=1)
@@ -495,7 +529,7 @@ def _params_from(body: dict, tiers: BankTiers = FICIUM_TIERS) -> doa.EntityParam
     amount = body.get("amount")
     figures: dict[str, Any] = {
         "amount": Decimal(str(amount)) if amount is not None else None,
-        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"), "section": body.get("section"),
+        "currency": body.get("currency"), "risk_tier": body.get("risk_tier"), "department": body.get("department"),
         "product_type": body.get("product_type"), "secured": body.get("secured"),
         "tenor_months": body.get("tenor_months"),
     }
@@ -531,10 +565,9 @@ def create_doa_rule(
         with service_session() as svc:
             if why := unknown_tiers(bank_tiers(svc, _institution_id(claims)), named):
                 raise HTTPException(status_code=422, detail=why)
-    if in_sections := body.conditions.sections:
+    if named_departments := body.conditions.departments:
         with service_session() as svc:
-            names = section_names(svc, _institution_id(claims))
-            if why := unknown_sections(names, in_sections):
+            if why := unknown_departments(that_take_requests(svc, _institution_id(claims)), named_departments):
                 raise HTTPException(status_code=422, detail=why)
     return _request_change(conn, claims, "approval.rule_add", "doa_rule", None,
                            body.model_dump(mode="json", exclude_none=True))

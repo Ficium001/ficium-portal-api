@@ -26,7 +26,7 @@ def test_one_banks_slow_query_holds_up_nobody_else(bank: Any, api: Any) -> None:
         time.sleep(0.3)
         started = time.monotonic()
         assert api("zoe").get("/health").status_code == 200
-        assert api("zoe").get("/groups").status_code == 200
+        assert api("zoe").get("/members").status_code == 200
         assert time.monotonic() - started < 2 and answers == [], "answered while ann still waits"
     finally:
         other.rollback()

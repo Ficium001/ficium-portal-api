@@ -28,17 +28,10 @@ def name(m: str) -> str:
     return f"COALESCE(NULLIF(btrim({m}.full_name), ''), {m}.email)"
 
 
-def groups(m: str) -> str:
-    """SQL: the two tables that member's access comes from."""
-    return (f'LEFT JOIN institution."group" cg ON cg.id = {m}.custom_group_id '
-            f"LEFT JOIN institution.system_group sg ON sg.id = {m}.group_id")
-
-
 def can_act(m: str) -> str:
     """SQL: whether they could act on a deal themselves (deps.may and deps.refuse_viewer)."""
-    return (f"({m}.active AND COALESCE({m}.member_role, 'maker') <> 'viewer' "
-            f"AND ({m}.is_primary_admin OR COALESCE(sg.slug, '') = 'institution_admin' "
-            "OR COALESCE(cg.module_permissions, sg.module_permissions) && ARRAY['*', 'inst:pipeline']))")
+    return (f"({m}.active AND COALESCE({m}.member_role, 'maker') <> 'viewer' AND EXISTS "
+            f"(SELECT 1 FROM institution.access_of({m}.id) a WHERE a.is_admin OR a.modules && ARRAY['*', 'inst:pipeline']))")
 
 
 _TASKS = f"""
@@ -56,7 +49,7 @@ _TASKS = f"""
       FROM marketplace.deal_task t
       JOIN institution.institution i ON i.id = t.institution_id
       JOIN marketplace.loan_pipeline lp ON lp.id = t.pipeline_id
-      JOIN institution.member who ON who.id = t.assignee_id {groups("who")}
+      JOIN institution.member who ON who.id = t.assignee_id
       JOIN institution.member asker ON asker.id = t.asked_by
       LEFT JOIN institution.member closer ON closer.id = t.closed_by
       LEFT JOIN marketplace.pipeline_stage_instance psi ON psi.id = t.stage_id

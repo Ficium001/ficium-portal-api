@@ -42,13 +42,15 @@ pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 
 
 class Flow:
-    def __init__(self, w: World, conn: Any, modules: dict[str, list[str]]) -> None:
-        self.w, self.conn, self.modules = w, conn, modules
+    def __init__(self, w: World, conn: Any) -> None:
+        self.w, self.conn = w, conn
         self.http = TestClient(app)
 
     def claims(self, member: str) -> dict[str, Any]:
-        return {"sub": self.w.uid[member], "institution_id": self.w.bank, "member_id": member,
-                "user_role": "member", "module_permissions": self.modules[member], "role": "authenticated"}
+        """As core/member_context.py builds them: what their departments open now."""
+        admin, modules, role = self.w.q("SELECT a.is_admin, a.modules, m.member_role FROM institution.member m CROSS JOIN LATERAL institution.access_of(m.id) a WHERE m.id = %s", member)
+        return {"sub": self.w.uid[member], "institution_id": self.w.bank, "member_id": member, "role": "authenticated",
+                "user_role": "institution_admin" if admin else "member", "module_permissions": modules, "member_role": role}
 
     @contextlib.contextmanager
     def role(self, name: str, claims: dict[str, Any] | None) -> Iterator[Session]:
@@ -95,7 +97,7 @@ def f(monkeypatch: pytest.MonkeyPatch) -> Iterator[Flow]:
     outer = conn.begin()
     try:
         w = World(conn.connection.cursor())
-        flow = Flow(w, conn, {w.maker: ["inst:marketplace", "inst:bids"], w.checker: ["inst:bid_approval"], w.outsider: []})
+        flow = Flow(w, conn)
 
         @contextlib.contextmanager
         def service() -> Iterator[Session]:
@@ -272,7 +274,7 @@ def test_ficium_switches_products_on_and_off_for_a_bank(f: Flow) -> None:
 
 def test_a_bank_cannot_license_itself(f: Flow) -> None:
     w = f.w
-    member = next(iter(f.modules))
+    member = w.maker
     for sql in ("UPDATE institution.product_config SET enabled = true",
                 "DELETE FROM institution.product_config",
                 "INSERT INTO institution.product_config (institution_id, product_id) "

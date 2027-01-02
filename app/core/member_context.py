@@ -9,11 +9,11 @@ at each request (ficium-identity docs/CUTOVER.md, section 4):
                     institution_admin system group), else "member" - which no admin
                     check accepts, so access then comes from module permissions only.
                     A Keycloak token can never yield super_admin or staff roles.
-         module_permissions: the member's custom group, else their system group.
-         member_role: maker | checker | viewer | api_operator. A viewer reads, never writes.
+         module_permissions: what their departments open (institution.access_of, db/150).
+         member_role: what they do there. viewer only looks: reads, never writes.
 
-Result: one claims shape for every endpoint. And a member removed or moved to another
-group loses access on their next request, not when their token expires.
+Result: one claims shape for every endpoint. And a member removed, or moved to
+another department, loses access on their next request, not when their token expires.
 """
 
 from __future__ import annotations
@@ -27,14 +27,12 @@ from .db import service_session
 _SQL = text("""
     SELECT m.id::text             AS member_id,
            m.institution_id::text AS institution_id,
-           (m.is_primary_admin OR COALESCE(sg.slug, '') = 'institution_admin') AS is_admin,
-           COALESCE(cg.module_permissions, sg.module_permissions, '{}'::text[]) AS modules,
+           a.is_admin, a.modules,
            COALESCE(m.member_role, 'maker') AS member_role,
            i.keycloak_realm
       FROM institution.member m
       JOIN institution.institution i ON i.id = m.institution_id
-      LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
-      LEFT JOIN institution.system_group sg ON sg.id = m.group_id
+      CROSS JOIN LATERAL institution.access_of(m.id) a
      WHERE m.auth_user_id = CAST(:sub AS uuid) AND m.active
      LIMIT 2
 """)

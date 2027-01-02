@@ -20,12 +20,12 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
+import psycopg2
 import pytest
-
-psycopg = pytest.importorskip("psycopg")
-from psycopg import errors  # noqa: E402
-from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: E402
+from psycopg2 import errors
+from psycopg2.extensions import make_dsn, parse_dsn
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -43,13 +43,38 @@ if not ADMIN_DSN:
 MIGRATIONS_DIR = os.environ.get("ISOLATION_MIGRATIONS_DIR", str(ROOT / "db"))
 
 
+class Session:
+    """A connection that answers execute() itself."""
+
+    def __init__(self, dsn: str, *, autocommit: bool = False) -> None:
+        self.conn = psycopg2.connect(dsn)
+        self.conn.autocommit = autocommit
+
+    def execute(self, sql: str, args: tuple = ()) -> Any:
+        cur = self.conn.cursor()
+        cur.execute(sql, args or None)
+        return cur
+
+    def rollback(self) -> None:
+        self.conn.rollback()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
 @pytest.fixture(scope="module")
 def cell() -> Iterator[str]:
     """A fresh bank cell: db/baseline + every migration, exactly as migrate.py builds one."""
     name = "iso_" + uuid.uuid4().hex[:12]
-    admin = psycopg.connect(ADMIN_DSN, autocommit=True)
+    admin = Session(ADMIN_DSN, autocommit=True)
     admin.execute(f'CREATE DATABASE "{name}"')
-    dsn = make_conninfo(**{**conninfo_to_dict(ADMIN_DSN), "dbname": name})
+    dsn = make_dsn(**{**parse_dsn(ADMIN_DSN), "dbname": name})
     try:
         rc = migrate.main(
             ["--apply", "--fresh"], {"MIGRATIONS_DIR": MIGRATIONS_DIR, "PORTAL_DB_DSN": dsn}
@@ -66,9 +91,9 @@ def cell() -> Iterator[str]:
 
 @pytest.fixture(scope="module")
 def banks(cell: str) -> dict[str, dict[str, str]]:
-    """Two banks, each with one member, one group and one audit event."""
+    """Two banks, each with one member, one department, one committee and one audit event."""
     out: dict[str, dict[str, str]] = {}
-    with psycopg.connect(cell, autocommit=True) as c:
+    with Session(cell, autocommit=True) as c:
         for key in ("a", "b"):
             iid, uid = str(uuid.uuid4()), str(uuid.uuid4())
             c.execute(
@@ -84,8 +109,14 @@ def banks(cell: str) -> dict[str, dict[str, str]]:
                 (iid, uid, f"user@bank-{key}.test", f"User {key.upper()}"),
             ).fetchone()[0]
             c.execute(
-                'INSERT INTO institution."group" (institution_id, slug, label) VALUES (%s, %s, %s)',
-                (iid, f"g-{key}", f"Group {key.upper()}"),
+                "INSERT INTO institution.department (institution_id, key, name)"
+                " VALUES (%s, 'sales', %s)",
+                (iid, f"Sales {key.upper()}"),
+            )
+            c.execute(
+                "INSERT INTO institution.approval_committee (institution_id, name, quorum_type,"
+                " quorum_value, created_by) VALUES (%s, 'Credit', 'count', 1, %s)",
+                (iid, uid),
             )
             c.execute(
                 "INSERT INTO audit.event (actor_type, institution_id, action, outcome, metadata)"
@@ -97,12 +128,12 @@ def banks(cell: str) -> dict[str, dict[str, str]]:
 
 
 @contextmanager
-def as_member(cell: str, who: dict[str, str]) -> Iterator[psycopg.Connection]:
+def as_member(cell: str, who: dict[str, str]) -> Iterator[Session]:
     """A session exactly as portal-api's tenant session sets it: claims + role authenticated.
     Everything is rolled back."""
     import json
 
-    with psycopg.connect(cell) as c:
+    with Session(cell) as c:
         claims = {
             "sub": who["sub"],
             "institution_id": who["institution_id"],
@@ -118,6 +149,9 @@ def as_member(cell: str, who: dict[str, str]) -> Iterator[psycopg.Connection]:
             c.rollback()
 
 
+# Its policy reads the parent row, which has row-level security of its own.
+THROUGH = {"marketplace.bid_version": "marketplace.bid"}
+
 BANK_TABLES = """
     SELECT c.oid, n.nspname || '.' || c.relname AS tbl, c.relrowsecurity AS rls
       FROM pg_class c
@@ -130,7 +164,7 @@ BANK_TABLES = """
 
 
 def test_every_bank_table_the_api_can_touch_is_bank_scoped(cell: str) -> None:
-    with psycopg.connect(cell) as c:
+    with Session(cell) as c:
         tables = c.execute(BANK_TABLES).fetchall()
         assert tables, "no bank tables found: the cell was not built"
         problems = []
@@ -147,12 +181,16 @@ def test_every_bank_table_the_api_can_touch_is_bank_scoped(cell: str) -> None:
             ).fetchall():
                 # A permissive policy must tie rows to the caller's bank (institution_id) or to
                 # the caller themself (auth_user_id); a policy that is merely true opens the table.
+                if tbl in THROUGH and f"FROM {THROUGH[tbl]} " in expr:
+                    continue
                 if "institution_id" not in expr and "auth_user_id" not in expr:
                     problems.append(f"{tbl}: policy {name} is not scoped to the bank")
         assert not problems, "\n".join(problems)
 
 
-@pytest.mark.parametrize("table", ["institution.member", 'institution."group"', "audit.event"])
+@pytest.mark.parametrize("table", [
+    "institution.member", "institution.department", "institution.approval_committee",
+    "audit.event"])
 def test_another_banks_rows_are_invisible(cell: str, banks: dict, table: str) -> None:
     a, b = banks["a"], banks["b"]
     with as_member(cell, a) as c:
@@ -166,15 +204,16 @@ def test_own_bank_is_visible_so_the_isolation_check_is_not_vacuous(cell: str, ba
     a = banks["a"]
     with as_member(cell, a) as c:
         assert c.execute("SELECT count(*) FROM institution.member").fetchone()[0] == 1
-        assert c.execute('SELECT count(*) FROM institution."group"').fetchone()[0] == 1
+        assert c.execute("SELECT count(*) FROM institution.department").fetchone()[0] == 1
 
 
 def test_cannot_insert_into_another_bank(cell: str, banks: dict) -> None:
     a, b = banks["a"], banks["b"]
     with as_member(cell, a) as c, pytest.raises(errors.InsufficientPrivilege):
         c.execute(
-            "INSERT INTO institution.\"group\" (institution_id, slug, label) VALUES (%s, 'x', 'x')",
-            (b["institution_id"],),
+            "INSERT INTO institution.approval_committee (institution_id, name, quorum_type,"
+            " quorum_value, created_by) VALUES (%s, 'x', 'count', 1, %s)",
+            (b["institution_id"], a["sub"]),
         )
 
 
@@ -182,7 +221,7 @@ def test_cannot_change_or_delete_another_banks_rows(cell: str, banks: dict) -> N
     a, b = banks["a"], banks["b"]
     with as_member(cell, a) as c:
         n = c.execute(
-            "UPDATE institution.\"group\" SET label = 'hijacked' WHERE institution_id = %s",
+            "UPDATE institution.approval_committee SET name = 'hijacked' WHERE institution_id = %s",
             (b["institution_id"],),
         ).rowcount
         assert n == 0
@@ -193,7 +232,8 @@ def test_cannot_change_or_delete_another_banks_rows(cell: str, banks: dict) -> N
         )
     with as_member(cell, a) as c:
         n = c.execute(
-            'DELETE FROM institution."group" WHERE institution_id = %s', (b["institution_id"],)
+            "DELETE FROM institution.approval_committee WHERE institution_id = %s",
+            (b["institution_id"],),
         ).rowcount
         assert n == 0
 
@@ -209,7 +249,7 @@ def test_a_bank_cannot_move_its_member_into_another_bank(cell: str, banks: dict)
 
 def test_one_login_belongs_to_one_bank(cell: str, banks: dict) -> None:
     a, b = banks["a"], banks["b"]
-    with psycopg.connect(cell) as c, pytest.raises(errors.UniqueViolation):
+    with Session(cell) as c, pytest.raises(errors.UniqueViolation):
         c.execute(
             "INSERT INTO institution.member (institution_id, auth_user_id, email, member_role)"
             " VALUES (%s, %s, 'other@bank-b.test', 'maker')",
@@ -219,7 +259,7 @@ def test_one_login_belongs_to_one_bank(cell: str, banks: dict) -> None:
 
 def test_one_email_belongs_to_one_bank_whatever_the_case(cell: str, banks: dict) -> None:
     b = banks["b"]
-    with psycopg.connect(cell) as c, pytest.raises(errors.UniqueViolation):
+    with Session(cell) as c, pytest.raises(errors.UniqueViolation):
         c.execute(
             "INSERT INTO institution.member (institution_id, auth_user_id, email, member_role)"
             " VALUES (%s, %s, 'USER@BANK-A.TEST', 'maker')",
@@ -231,7 +271,7 @@ def test_bank_sessions_cannot_run_owner_rights_marketplace_functions(cell: str) 
     """db/100: SECURITY DEFINER functions in marketplace run as their owner and some take the
     acting consumer or bank as a parameter; a bank session (authenticated) must not run them.
     portal-api calls them as portal_service only."""
-    with psycopg.connect(cell, autocommit=True) as c:
+    with Session(cell, autocommit=True) as c:
         rows = c.execute(
             "SELECT p.oid::regprocedure::text,"
             "       has_function_privilege('authenticated', p.oid, 'EXECUTE'),"
@@ -240,7 +280,11 @@ def test_bank_sessions_cannot_run_owner_rights_marketplace_functions(cell: str) 
             " WHERE n.nspname = 'marketplace' AND p.prosecdef"
         ).fetchall()
     assert rows, "no owner-rights marketplace functions found: the check would be vacuous"
-    assert [r[0] for r in rows if r[1]] == [], "callable by bank sessions"
+    # my_chat_threads asks who is signed in; due_now only counts working hours.
+    safe = ("marketplace.my_chat_threads(", "marketplace.due_now(")
+    assert [r[0] for r in rows if r[1] and not r[0].startswith(safe)] == [], (
+        "callable by bank sessions"
+    )
     names = {r[0].split("(")[0] for r in rows if r[2]}
     assert {"marketplace.accept_bid", "marketplace.close_expired_windows"} <= names, (
         "portal_service lost access"

@@ -29,6 +29,7 @@ from ..core.db import service_session
 from ..core.net_worth import net_worth_limits, with_limits
 from ..core.roles import INSTITUTION_ADMIN_ROLES
 from ..deps import current_claims, require_module, tenant_conn
+from .departments import shares_work
 
 router = APIRouter(
     prefix="/pipelines/templates",
@@ -71,6 +72,11 @@ class DocumentIn(_Strict):
     max_age_days: int | None = Field(default=None, ge=1, le=3650)
 
 
+class DepartmentRule(_Strict):
+    department: str = Field(max_length=40)
+    when: list[dict[str, Any]] = Field(max_length=12)
+
+
 class StageIn(_Strict):
     id: UUID | None = None
     stage_key: StageKey = "custom"
@@ -82,7 +88,9 @@ class StageIn(_Strict):
     decision_source: Literal["internal", "external"] = "internal"
     borrower_label: OptionalName = None
     borrower_visible: bool = True
-    department: Annotated[str | None, BeforeValidator(_blank_is_none)] = Field(default=None, max_length=30)   # a key of the bank's (db/143)
+    # One of the bank's departments by key, or "@offer": whoever made the offer (db/150). None: anyone who works on deals.
+    department: Annotated[str | None, BeforeValidator(_blank_is_none)] = Field(default=None, max_length=40)
+    department_rules: list[DepartmentRule] | None = Field(default=None, max_length=10)   # the first that fits does the stage instead
     alongside: bool = False                         # starts together with the stage before it
     only_when: list[dict[str, Any]] | None = Field(default=None, max_length=12)   # none: always needed
     documents: list[DocumentIn] = Field(default_factory=list, max_length=50)
@@ -157,14 +165,16 @@ def list_workflows(claims: dict = Depends(current_claims), conn: Session = Depen
 
 @router.get("/choices")
 def stage_choices(claims: dict = Depends(current_claims)) -> dict:
-    """What a stage can be given: the bank's departments, and what it can depend on."""
+    """What a stage can be given: the departments whose people open deals, and what it can depend on.
+    gives_steps: the bank has the add-on that gives stages to departments."""
     iid = _institution(claims)
     with service_session() as conn:
-        policy = conn.execute(text("SELECT institution.live_departments(CAST(:iid AS uuid))"), {"iid": iid}).scalar()
+        departments = conn.execute(text("""
+            SELECT key, name, 'inst:marketplace' = ANY (opens) AS offers, 'inst:pipeline' = ANY (opens) AS deals FROM institution.department
+             WHERE institution_id = CAST(:iid AS uuid) AND removed_at IS NULL ORDER BY name
+        """), {"iid": iid}).mappings().all()
         fields = conn.execute(text("SELECT institution.step_fields(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or []
-        sections = conn.execute(text("SELECT institution.live_section_policy(CAST(:iid AS uuid))"), {"iid": iid}).scalar()
-        return {"departments": [{"key": d["key"], "name": d["name"]} for d in (policy or {}).get("departments", [])],
-                "sections": [{"key": s["key"], "name": s["name"]} for s in (sections or {}).get("sections", [])],
+        return {"departments": [dict(d) for d in departments], "gives_steps": shares_work(conn, iid),
                 "fields": with_limits(fields, net_worth_limits(conn, iid))}
 
 

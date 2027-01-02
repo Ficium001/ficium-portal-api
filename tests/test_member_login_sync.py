@@ -41,6 +41,9 @@ class _Result:
     def fetchall(self) -> list[Any]:
         return [] if self._row is None else [self._row]
 
+    def scalar_one(self) -> Any:
+        return next(iter(vars(self._row).values()))
+
 
 class Recorder:
     """Stands in for a SQLAlchemy Session; records (sql, params) and replays scripted rows."""
@@ -148,14 +151,16 @@ def test_edit_queues_one_action_per_field_and_lowercases_email() -> None:
                          ("submit_for_approval", _queued()), ("FROM governance.action", _queued())])
     r = _install(t).patch(
         f"/members/{MEMBER}",
-        json={"email": "  New.Person@Example.com ", "member_role": "checker"},
+        json={"email": "  New.Person@Example.com ", "full_name": " New Person",
+              "member_role": "checker"},
     )
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "pending_approval"
     _no_direct_writes(t)
     payloads = [c[1]["p"] for c in t.calls if "submit_for_approval" in c[0]]
     assert len(payloads) == 2
-    assert '"new.person@example.com"' in payloads[0]
+    assert '"New Person"' in payloads[0] and '"new.person@example.com"' in payloads[1]
+    assert "checker" not in "".join(payloads), "what they do comes from their departments (db/150)"
 
 
 def test_primary_admin_cannot_be_deactivated_or_edited() -> None:
@@ -184,11 +189,9 @@ def test_execute_update_only_reports_what_the_database_did() -> None:
 def _action(**payload: Any) -> SimpleNamespace:
     base = {
         "email": "New.User@Example.com",
-        "username": "New.User",
         "first_name": "New",
         "last_name": "User",
-        "custom_group_id": str(uuid.uuid4()),
-        "member_role": "maker",
+        "departments": [{"key": "sales", "role": "works"}],
     }
     return SimpleNamespace(
         id=ACTION,
@@ -253,7 +256,7 @@ def kc() -> Any:
 def test_provision_creates_login_member_and_marks_action_in_one_privileged_session(
         kc: FakeDir) -> None:
     tenant = Recorder(script=[("FROM governance.action a", _action())])
-    svc = Recorder()
+    svc = Recorder(script=[("INSERT INTO institution.member", SimpleNamespace(id=MEMBER))])
     r = _provision(tenant, svc)
     assert r.status_code == 200, r.text
     body = r.json()
@@ -268,6 +271,8 @@ def test_provision_creates_login_member_and_marks_action_in_one_privileged_sessi
     assert claim[1]["me"] == CHECKER and claim[1]["cat"] == "user.create"
     member = next(c for c in svc.calls if "INSERT INTO institution.member" in c[0])
     assert member[1]["uid"] == NEW_UID and member[1]["iid"] == INST
+    put = next(c for c in svc.calls if "institution.set_departments" in c[0])
+    assert put[1]["mid"] == MEMBER and put[1]["d"] == '[{"key": "sales", "role": "works"}]'
 
 
 def test_provision_never_links_a_login_that_belongs_to_another_institution(kc: FakeDir) -> None:

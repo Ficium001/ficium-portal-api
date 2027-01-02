@@ -1,11 +1,10 @@
 """Pending four-eyes changes for the caller's bank, read from governance.action.
 
-User and group changes are submitted through governance.submit (db/040) and wait
-in governance.action. The Users and Groups screens used to list
-institution.pending_actions, an older table nothing writes to any more, so a
-bank never saw its own pending changes (found 2026-12-04, phase B). The rows are
-returned in the shape those screens already read; RLS (tenant session) limits
-them to the caller's bank.
+Changes to people are submitted through governance.submit (db/040) and wait in
+governance.action. The People screen used to list institution.pending_actions, an
+older table nothing writes to any more, so a bank never saw its own pending changes
+(found 2026-12-04, phase B). The rows are returned in the shape that screen reads;
+RLS (tenant session) limits them to the caller's bank.
 """
 
 from __future__ import annotations
@@ -32,11 +31,11 @@ _IDS = ("id", "maker_id", "institution_id", "checker_id", "resource_id")
 _TIMES = ("initiated_at", "checked_at", "expires_at", "executed_at", "created_at")
 
 
-CATEGORY_PREFIXES = frozenset({"user.", "group."})
+CATEGORY_PREFIXES = frozenset({"user."})
 
 
 def pending_actions(conn: Session, category_prefix: str) -> list[dict[str, Any]]:
-    """Pending changes whose category starts with category_prefix ("user." or "group.")."""
+    """Pending changes whose category starts with category_prefix."""
     if category_prefix not in CATEGORY_PREFIXES:
         raise ValueError(f"unknown category prefix {category_prefix!r}")
     out = []

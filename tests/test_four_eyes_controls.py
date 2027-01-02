@@ -116,8 +116,8 @@ def test_single_control_is_audited() -> None:
 # ── one module: autobid's approver check ──────────────────────────────────────
 
 
-def _member(role: str = "checker") -> ab.Member:
-    row = SimpleNamespace(member_id=ME, institution_id=INST, is_admin=False, member_role=role,
+def _member(checks: bool = True) -> ab.Member:
+    row = SimpleNamespace(member_id=ME, institution_id=INST, is_admin=False, checks=checks,
                           modules=["inst:autobid"])
     return ab.Member(row, {"sub": ME})
 
@@ -146,9 +146,9 @@ def test_autobid_someone_else_never_asks_the_switch() -> None:
         assert ab._approver(_member(), str(uuid.uuid4()), "autobid.rule_approve") is False
 
 
-def test_autobid_maker_role_still_cannot_approve() -> None:
+def test_autobid_needs_a_checker_of_a_department_that_opens_it() -> None:
     with pytest.raises(HTTPException) as e:
-        ab._approver(_member("maker"), ME, "autobid.rule_approve")
+        ab._approver(_member(checks=False), ME, "autobid.rule_approve")
     assert e.value.status_code == 403
 
 

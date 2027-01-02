@@ -66,23 +66,13 @@ def _ctx(claims: dict[str, Any]) -> tuple[str, str]:
     return str(iid), str(uid)
 
 
-def _modules(conn: Session, uid: str) -> list[str]:
-    row = conn.execute(text("""
-        SELECT COALESCE(cg.module_permissions, pg.module_permissions, '{}'::text[]) AS modules
-          FROM institution.member m
-          LEFT JOIN institution."group"      cg ON cg.id = m.custom_group_id
-          LEFT JOIN institution.system_group pg ON pg.id = m.group_id
-         WHERE m.auth_user_id = CAST(:uid AS uuid) AND m.active
-         LIMIT 1
-    """), {"uid": uid}).first()
-    return list(row.modules) if row and row.modules else []
-
-
 def _require(conn: Session, claims: dict[str, Any], key: str) -> None:
     if claims.get("user_role") in ("super_admin", "institution_super_admin"):
         return
-    mods = _modules(conn, str(claims.get("sub")))
-    if "*" not in mods and key not in mods:
+    if not conn.execute(text("""
+        SELECT a.is_admin OR :key = ANY (a.modules) FROM institution.member m CROSS JOIN LATERAL institution.access_of(m.id) a
+         WHERE m.auth_user_id = CAST(:uid AS uuid) AND m.active
+    """), {"uid": str(claims.get("sub")), "key": key}).scalar():
         raise HTTPException(status_code=403, detail=f"Requires '{key}'.")
 
 
