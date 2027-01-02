@@ -306,6 +306,28 @@ def test_a_department_can_let_the_whole_bank_see_its_cases(t: Flow) -> None:
     assert w.request in _sees(t, "sam") and w.request not in _sees(t, "rita"), "Retail keeps its own to itself"
 
 
+def test_an_offer_waits_only_for_who_can_decide_on_it(t: Flow) -> None:
+    """Everybody sees the cases of Private banking, and only its head can approve its offers."""
+    live(t, {"see": "bank"}, admins=True)
+    t.w.four_eyes("bid.submit", True)
+    _ok(_offer(t, "rita", _new(t, **RICH)))
+
+    def waits(who: str) -> tuple[int, int, int, list[bool]]:
+        """(listed, needs me, the number in the menu, what the Bids page says)"""
+        http = t.as_(getattr(t.w, who)).http
+        counts = _ok(http.get("/approvals/queue/counts", params={"scope": "bids"}))
+        return (counts["pending"], counts["needs_me"], _ok(http.get("/portal/badges"))["pending_bid_actions"],
+                [a["can_decide"] for a in _ok(http.get("/marketplace/workspace"))["awaiting"]])
+
+    assert waits("head") == (1, 1, 1, [True]) and waits("checker") == (1, 1, 1, [True])      # its head, and an administrator who sees every case
+    assert waits("cara") == (1, 0, 0, [False])       # she checks in Retail
+    assert waits("rita")[3] == [False]
+    [a] = _ok(t.as_(t.w.cara).http.get("/approvals/pending", params={"scope": "bids"}))
+    assert a["can_decide"] is False and a["maker_name"] == "Rita"
+    _refused(t.as_(t.w.cara).http.post(f"/approvals/{a['id']}/approve", json={}), 409, "one of its checkers or its head decides")
+    assert _ok(t.as_(t.w.head).http.post(f"/approvals/{a['id']}/approve", json={}))
+
+
 @pytest.mark.parametrize(("admins", "seen"), [(True, 2), (False, 0)])
 def test_administrators_see_every_case_or_only_those_of_their_departments(t: Flow, admins: bool, seen: int) -> None:
     live(t, admins=admins)

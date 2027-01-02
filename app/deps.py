@@ -232,7 +232,7 @@ def require_permission(*module_keys: str, write: bool = False):
     return _check
 
 
-# Requests and offers hold what a client earns and owes: for those who price, approve or follow them.
+# Requests and offers hold what a client earns and owes: for who prices, approves or follows them.
 OFFERS = ("inst:marketplace", "inst:bids", "inst:bid_approval")
 
 

@@ -232,7 +232,7 @@ _TO_PRICE_SQL = """
 _AWAITING_SQL = """
     SELECT a.id AS action_id, a.category, a.label, a.resource_label, a.change -> 'rows' AS changes,
            a.payload, a.created_at, a.expires_at, m.full_name AS maker_name, a.maker_role,
-           (m.auth_user_id = CAST(:sub AS uuid)) AS is_mine,
+           (m.auth_user_id = CAST(:sub AS uuid)) AS is_mine, governance.mine_to_decide(a) AS can_decide,
            r.id AS request_id, b.id AS bid_id, r.consumer_ref, rc.full_name AS client_name, p.label AS product_label, p.pricing,
            r.currency, least(a.expires_at, r.bid_window_closes_at) AS decide_by, r.bid_window_closes_at
       FROM governance.action a

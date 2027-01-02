@@ -195,8 +195,11 @@ def list_departments(claims: dict[str, Any] = Depends(current_claims)) -> dict[s
             "departments": [{**r["doc"], "requests": r["requests"], "steps": r["steps"],
                              "used_by": [{"kind": u["kind"], "what": u["what"]} for u in uses if u["key"] == r["doc"]["key"]]} for r in docs],
             "shares_work": shares_work(svc, iid), "sends_requests": any(u["kind"] == "requests" and u["key"] for u in uses),
-            "problems": list(svc.execute(text("SELECT institution.department_problems(CAST(:iid AS uuid))"), {"iid": iid}).scalars()),
+            # Who is in no department the list of people shows, by name.
+            "problems": list(svc.execute(text("SELECT p FROM institution.department_problems(CAST(:iid AS uuid)) p WHERE p NOT LIKE '% is in no department, so they open nothing. Give them one.'"), {"iid": iid}).scalars()),
             "pending": pending(svc, iid, CATEGORY),
+            # Keys that are never used again: rules and past cases name them.
+            "gone": list(svc.execute(text("SELECT key FROM institution.department WHERE institution_id = CAST(:iid AS uuid) AND removed_at IS NOT NULL ORDER BY key"), {"iid": iid}).scalars()),
             "products": [dict(p) for p in svc.execute(text("""
                 SELECT p.id::text AS id, p.label FROM institution.product_config c JOIN catalog.product p ON p.id = c.product_id AND p.active
                   JOIN catalog.product_family f ON f.id = p.family_id WHERE c.institution_id = CAST(:iid AS uuid) AND c.enabled ORDER BY f.sort_order, p.sort_order

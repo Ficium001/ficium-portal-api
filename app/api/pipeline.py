@@ -309,7 +309,8 @@ def get_pipeline(
         ORDER BY psi.position
     """), {"pid": pipeline_id, "iid": institution_id, "me": claims.get("member_id")}))
         history = _rows(svc.execute(text("""
-        SELECT e.stage_id, d.label AS stage, e.what, COALESCE(o.full_name, o.email) AS owner, COALESCE(b.full_name, b.email) AS by, e.reason, e.at
+        SELECT e.stage_id, d.label AS stage, e.what, COALESCE(o.full_name, o.email) AS owner, COALESCE(b.full_name, b.email) AS by, e.reason, e.at,
+               (SELECT x.name FROM institution.department x WHERE x.institution_id = e.institution_id AND x.key = e.department_key) AS department
           FROM marketplace.step_event e JOIN marketplace.pipeline_stage_instance s ON s.id = e.stage_id
           JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
           LEFT JOIN institution.member o ON o.id = e.owner_id LEFT JOIN institution.member b ON b.id = e.by_member

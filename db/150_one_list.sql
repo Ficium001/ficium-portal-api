@@ -1407,6 +1407,16 @@ BEGIN
               FROM jsonb_each(was) a JOIN jsonb_each(now_) b ON b.key = a.key WHERE a.value <> b.value) x));
 END $$;
 
+/** Does this waiting request wait for the person who is signed in? For the lists and their counts: approving it asks again. An offer is
+    decided on by the department that has the client's request. */
+CREATE FUNCTION governance.mine_to_decide(a governance.action) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+  SELECT a.status = 'pending' AND a.maker_id IS DISTINCT FROM me.member_id AND me.member_role <> 'viewer'
+     AND (a.category NOT LIKE 'bid.%' OR coalesce((institution.request_section(a.institution_id, me.member_id,
+            coalesce((a.payload ->> 'request_id')::uuid, (SELECT b.request_id FROM marketplace.bid b WHERE b.id = (a.payload ->> 'bid_id')::uuid))) ->> 'can_check')::boolean, true))
+    FROM institution.current_member_ctx() me WHERE me.institution_id = a.institution_id
+$$;
+
 DO $mig$
 DECLARE
   e record; d text;
@@ -1488,6 +1498,7 @@ INSERT INTO governance.four_eyes_catalog (category, label, screen, default_on, l
   ('departments.change', 'Change departments', 'Setup › People and departments', true, true, 'It decides what people open and who sees which client, so it always needs a second person.', 'inst:team', 46),
   ('work.policy_set', 'Change where new requests go', 'Setup › Workflows', true, true, 'It decides who sees which client, so it always needs a second person.', 'inst:departments', 47);
 UPDATE governance.four_eyes_catalog SET screen = 'Setup › People and departments' WHERE screen = 'Setup › Users';
+UPDATE governance.four_eyes_catalog SET screen = 'Setup › Workflows' WHERE screen = 'Setup › Deal workflows';
 -- A request made on a screen that is gone can't be approved any more.
 UPDATE governance.action SET status = 'cancelled', updated_at = now()
  WHERE status = 'pending' AND (category IN ('group.create', 'group.update_modules', 'group.delete', 'user.assign_group', 'sections.policy_set', 'departments.policy_set') OR (category = 'user.create' AND NOT payload ? 'departments'));
@@ -1694,8 +1705,9 @@ DO $$ DECLARE f regprocedure; BEGIN
               'institution.departments_named', 'marketplace.step_department', 'marketplace.step_targets', 'marketplace.step_keeper', 'marketplace.deal_keeper', 'marketplace.step_act', 'marketplace.move_step', 'institution.heads', 'institution.cases_of',
               'institution.hand_over', 'institution.signer_words', 'institution.cannot_do_step', 'institution.cannot_sign', 'institution.department_problems', 'institution.check_departments', 'institution.department_doc', 'institution.departments_now', 'institution.change_departments', 'institution.set_departments',
               'institution.departments_wrong', 'institution.work_policy_problem', 'institution.set_work_policy', 'institution.who_opens', 'institution.departments_of', 'governance.department_facts', 'governance.departments_words',
-              'governance.describe_departments_change', 'governance.access_rows', 'governance.gets_words', 'governance.describe_work_policy', 'governance.checked_access_change') LOOP
+              'governance.describe_departments_change', 'governance.access_rows', 'governance.gets_words', 'governance.describe_work_policy', 'governance.checked_access_change',
+              'governance.mine_to_decide') LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated; GRANT EXECUTE ON FUNCTION %s TO portal_service', f, f);
   END LOOP;
 END $$;
-GRANT EXECUTE ON FUNCTION institution.hand_over(uuid, uuid, text) TO authenticated;   -- it asks who is signed in
+GRANT EXECUTE ON FUNCTION institution.hand_over(uuid, uuid, text), governance.mine_to_decide(governance.action) TO authenticated;   -- they ask who is signed in

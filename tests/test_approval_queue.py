@@ -147,9 +147,9 @@ def test_counts_split_needs_me_from_pending() -> None:
     conn = FakeConn({
         "current_member_ctx": [SimpleNamespace(id=ME)],
         "GROUP BY": [
-            SimpleNamespace(state="pending", n=3, not_mine=1),
-            SimpleNamespace(state="expired", n=4, not_mine=4),
-            SimpleNamespace(state="approved", n=9, not_mine=9),
+            SimpleNamespace(state="pending", n=3, mine=1),
+            SimpleNamespace(state="expired", n=4, mine=0),
+            SimpleNamespace(state="approved", n=9, mine=0),
         ],
     })
     assert _client(conn).get("/approvals/queue/counts?scope=bids").json() == {

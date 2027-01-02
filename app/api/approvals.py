@@ -136,9 +136,12 @@ _ROW_COLUMNS = """
     scope, label, risk, institution_id, maker_id, maker_role,
     resource_type, resource_id, resource_label, payload, payload_before, change,
     checker_id, checker_role, checker_note, checked_at,
+    (SELECT coalesce(nullif(btrim(m.full_name), ''), m.email) FROM institution.member m WHERE m.id = action.maker_id) AS maker_name,
+    (SELECT coalesce(nullif(btrim(m.full_name), ''), m.email) FROM institution.member m WHERE m.id = action.checker_id) AS checker_name,
     execution_status, executed_at, execution_error, expires_at,
     created_at        AS initiated_at,
-    created_at, updated_at
+    created_at, updated_at,
+    governance.mine_to_decide(action) AS can_decide
 """
 
 
@@ -150,8 +153,8 @@ def _serialise_action(row, me: str | None) -> dict:
     for k in ("checked_at", "executed_at", "expires_at", "initiated_at", "created_at", "updated_at"):
         if r.get(k) is not None:
             r[k] = r[k].isoformat()
-    # Four-eyes: you can never approve your own. The UI uses this to keep your
-    # own submissions out of "needs you" and to show them as waiting on others.
+    # Four-eyes: you can never approve your own. can_decide says whether it waits for you:
+    # not your own, nor what an administrator or another department decides on (db/150).
     r["is_mine"] = me is not None and r.get("maker_id") == me
     return r
 
@@ -250,28 +253,26 @@ def queue_counts(
     conn:   Session = Depends(tenant_conn),
     claims: dict    = Depends(get_claims),
 ) -> dict[str, int]:
-    """Counts for the four tabs, plus `needs_me`: pending items the caller did
-    not initiate (the only ones they are allowed to decide)."""
+    """Counts for the four tabs, plus `needs_me`: pending items the caller may decide on."""
     is_super, prefixes = _queue_visibility(claims, scope)
     zero = {s: 0 for s in _QUEUE_STATES} | {"needs_me": 0}
     if not prefixes and not is_super:
         return zero
-    me = _maybe_my_member_id(conn)
     rows = conn.execute(
         # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
         text(
             f"SELECT ({_EFFECTIVE_STATUS}) AS state, count(*) AS n, "
-            "count(*) FILTER (WHERE maker_id IS DISTINCT FROM CAST(:me AS uuid)) AS not_mine "
+            "count(*) FILTER (WHERE status = 'pending' AND governance.mine_to_decide(action)) AS mine "
             "FROM governance.action WHERE true " + _SCOPE_SQL + " GROUP BY 1"
         ),
-        {"is_super": is_super, "prefixes": prefixes, "scope": scope, "me": me},
+        {"is_super": is_super, "prefixes": prefixes, "scope": scope},
     ).fetchall()
     out = dict(zero)
     for r in rows:
         if r.state in _QUEUE_STATES:
             out[r.state] = int(r.n)
         if r.state == "pending":
-            out["needs_me"] = int(r.not_mine)
+            out["needs_me"] = int(r.mine)
     return out
 
 

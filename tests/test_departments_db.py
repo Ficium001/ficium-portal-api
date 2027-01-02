@@ -179,6 +179,7 @@ def test_names_are_swapped_in_one_go_and_keys_never_used_again(t: Flow) -> None:
     w.q("RESET ROLE")
     assert dict(w.q("SELECT jsonb_object_agg(key, name) FROM institution.department WHERE institution_id = %s", w.bank)) == {"private": "Retail", "retail": "Private banking", "office": "Back office"}
     set_up(t, {**private, "people": [*private["people"], *retail["people"]]}, remove=({"key": "retail", "to": None},))
+    assert _ok(t.as_(w.maker).http.get(URL))["gone"] == ["retail"]
     _refused(asks(t, retail), 409, "its key belonged to a department you removed")
     set_up(t, {**retail, "key": "retail_2"})       # the name is free again
 

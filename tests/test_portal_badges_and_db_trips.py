@@ -58,7 +58,7 @@ def client(modules: list[str], **lists: Any):
                                  for m in (True, False, False)],
                       "completed": [{"booked": True}, {"booked": False}]},
         "envelopes": [{"status": "sent"}, {"status": "completed"}],
-        "pending": {"bids": [{"action_status": "pending"}], "internal": []},
+        "pending": {"bids": [{"action_status": "pending", "can_decide": True}], "internal": []},
         "inbox": [{"my_vote": None}, {"my_vote": "approve"}],
         "threads": [{"request_id": "r1"}, {"request_id": "r2"}],
     }
@@ -156,8 +156,8 @@ def test_module_licensing_is_cached() -> None:
 
 
 def test_own_pending_items_do_not_count_as_needing_me() -> None:
-    mine = {"action_status": "pending", "is_mine": True}
-    theirs = {"action_status": "pending", "is_mine": False}
+    mine = {"action_status": "pending", "is_mine": True, "can_decide": False}
+    theirs = {"action_status": "pending", "is_mine": False, "can_decide": True}
     queues = {"bids": [mine, theirs, theirs], "internal": [mine]}
     with client(["pipeline"], pending=queues) as (c, _):
         body = c.get("/portal/badges").json()

@@ -402,7 +402,7 @@ def _client(d: Row) -> Section:
 
     add("Purpose", p.get("loan_purpose"), _words)
     add(*_tier(d))
-    add("Section", d.get("section_name"))
+    add("Department", d.get("section_name"))
     add("Looked after by", d.get("looked_after_by"))
     add("Risk score", d["risk_score"], lambda v: f"{float(v):g} out of 100")
     add("Work", f.get("employment_status"), lambda v: _words(v) + (
