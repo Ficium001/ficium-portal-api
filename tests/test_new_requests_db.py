@@ -261,7 +261,9 @@ def test_another_department_finds_nothing_anywhere(t: Flow) -> None:
     w = t.w
     w.q("UPDATE marketplace.request SET metadata = %s WHERE id = %s", json.dumps(RICH), w.request)
     live(t)
-    assert w.request in _sees(t, "rita") and w.request not in _sees(t, "sam") and w.request not in _sees(t, "office")
+    assert w.request in _sees(t, "rita") and w.request not in _sees(t, "sam")
+    for path in ("requests", "workspace", "workspace/history?stage=won", "my-bids"):       # opens deals, not requests or offers
+        assert t.as_(w.office).http.get(f"/marketplace/{path}").status_code == 403, path
     for who in ("sam", "maker"):      # administrators too: this bank said so
         assert _step(t, who, w.request, "take").status_code == 404
         assert _offer(t, who, w.request).status_code >= 400
@@ -298,7 +300,7 @@ def test_a_department_can_let_the_whole_bank_see_its_cases(t: Flow) -> None:
     set_up(t, *selling(t, {"see": "bank"}))
     send(t, rules())
     rich = _new(t, **RICH)
-    assert rich in _sees(t, "sam") and rich in _sees(t, "office")
+    assert rich in _sees(t, "sam")
     r = _offer(t, "sam", rich)
     assert r.status_code >= 400 and "This request is with Private banking, so the offer is theirs to make" in r.text
     assert w.request in _sees(t, "sam") and w.request not in _sees(t, "rita"), "Retail keeps its own to itself"
@@ -315,10 +317,10 @@ def test_a_bank_that_sends_nothing_anywhere_has_one_list(t: Flow) -> None:
     w = t.w
     set_up(t, *selling(t))
     assert w.q("SELECT count(*) FROM marketplace.request_section") == 0
-    assert w.request in _sees(t, "office") and _row(t, "sam", w.request)["department"] is None
+    assert w.request in _sees(t, "rita") and _row(t, "sam", w.request)["department"] is None
     send(t, rules())
     send(t, rules(requests=None))
-    assert w.request in _sees(t, "office") and _ok(t.http.get(URL + "/mine"))["shared"] is False
+    assert w.request in _sees(t, "rita") and _ok(t.http.get(URL + "/mine"))["shared"] is False
 
 
 # ── Offers ───────────────────────────────────────────────────────────────────

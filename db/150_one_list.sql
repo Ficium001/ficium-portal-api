@@ -1606,6 +1606,9 @@ BEGIN
 END $mig$;
 
 -- 11. From groups to departments ------------------------------------------------------------------------------------
+CREATE TABLE ops.member_role_before_150 (member_id uuid PRIMARY KEY REFERENCES institution.member(id) ON DELETE CASCADE, member_role text);
+ALTER TABLE ops.member_role_before_150 ENABLE ROW LEVEL SECURITY;
+COMMENT ON TABLE ops.member_role_before_150 IS 'Whose member_role db/150 changed, and from what: for its rollback. Goes in the next release.';
 DO $move$
 DECLARE v text;
 BEGIN
@@ -1634,6 +1637,8 @@ BEGIN
 
   -- An administrator does, and is never one who only looks.
   UPDATE institution.member m SET member_role = 'maker' FROM one_list_before b WHERE b.id = m.id AND b.admin AND m.member_role = 'viewer';
+
+  INSERT INTO ops.member_role_before_150 (member_id, member_role) SELECT m.id, b.member_role FROM one_list_before b JOIN institution.member m ON m.id = b.id AND m.member_role IS DISTINCT FROM b.member_role;
 
   -- The same pages and the same products as before, for every active person.
   SELECT string_agg(format('%s opened %s, would open %s', b.id, b.opens, a.modules), '; ') INTO v FROM one_list_before b CROSS JOIN LATERAL institution.access_of(b.id) a
@@ -1672,8 +1677,13 @@ COMMENT ON TABLE institution."group" IS 'Not read since db/150, where every grou
 COMMENT ON TABLE institution.section_policy IS 'Not read since db/150 (institution.department, institution.work_policy). Goes in the next release.';
 COMMENT ON TABLE institution.department_policy IS 'Not read since db/150 (institution.department). Goes in the next release.';
 COMMENT ON TABLE marketplace.request_section IS 'Which department of the bank has a request ("section" in the older names), who looks after it and when an answer is due.';
-DROP FUNCTION institution.section_policy_problem(uuid, jsonb), institution.apply_section_policy(governance.action), institution.next_in_section(uuid, jsonb, uuid, uuid), institution.deals_are_theirs(uuid),
-  institution.departments_problem(uuid, jsonb), institution.apply_departments(governance.action), institution.department_too_small(jsonb, text, text), institution.department_people(jsonb),
+-- Somebody who still has one of the two old pages open is told, instead of an error.
+CREATE OR REPLACE FUNCTION institution.section_policy_problem(p_institution uuid, p jsonb) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$ SELECT 'Sections are now departments. Refresh this page.'::text $$;
+CREATE OR REPLACE FUNCTION institution.departments_problem(p_institution uuid, p jsonb) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$ SELECT 'Departments have a new page. Refresh this one.'::text $$;
+DROP FUNCTION institution.apply_section_policy(governance.action), institution.next_in_section(uuid, jsonb, uuid, uuid), institution.deals_are_theirs(uuid),
+  institution.apply_departments(governance.action), institution.department_too_small(jsonb, text, text), institution.department_people(jsonb),
   governance.section_words(uuid, jsonb, text), governance.describe_sections(uuid, jsonb), governance.work_hours_words(jsonb), governance.department_words(jsonb), governance.describe_departments(uuid, jsonb), governance._group_label(text);
 
 -- 13. Who may call what ------------------------------------------------------------------------------------------------------

@@ -13,14 +13,14 @@ from ..core.db import service_session
 from ..core.departments import for_bank
 from ..core.live import require_live
 from ..core.webhooks import queue_event
-from ..deps import current_claims, require_permission, tenant_conn
+from ..deps import OFFERS, current_claims, require_permission, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["marketplace"])
 
 def _row(r) -> dict: return dict(r._mapping)
 
 # ── GET /marketplace/requests ─────────────────────────────────────────────────
-@router.get("/requests", dependencies=[Depends(require_live)])
+@router.get("/requests", dependencies=[Depends(require_live), Depends(require_permission(*OFFERS))])
 def list_requests(
     product_type: str | None = Query(default=None),
     conn: Session = Depends(tenant_conn),
@@ -130,7 +130,7 @@ def market_intelligence(
 
 
 # ── GET /marketplace/my-bids ──────────────────────────────────────────────────
-@router.get("/my-bids")
+@router.get("/my-bids", dependencies=[Depends(require_permission(*OFFERS, "inst:analytics"))])
 def list_my_bids(
     status: str | None = Query(default=None),
     claims: dict = Depends(current_claims),
@@ -230,7 +230,7 @@ def withdraw_bid(
 
 
 # Who the client is: for the people who price, approve or handle the offer, nobody else.
-_CLIENT = [Depends(require_permission("inst:bids", "inst:marketplace", "inst:bid_approval", "inst:pipeline"))]
+_CLIENT = [Depends(require_permission(*OFFERS, "inst:pipeline"))]
 
 
 @router.get("/bids/{bid_id}/reveal", dependencies=_CLIENT)

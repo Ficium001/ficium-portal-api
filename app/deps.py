@@ -232,6 +232,10 @@ def require_permission(*module_keys: str, write: bool = False):
     return _check
 
 
+# Requests and offers hold what a client earns and owes: for those who price, approve or follow them.
+OFFERS = ("inst:marketplace", "inst:bids", "inst:bid_approval")
+
+
 def sees_deal(request: Request, claims: dict[str, Any] = Depends(current_claims)) -> None:
     """Router dependency for a deal's own pages: someone in another department of the bank does not
     find it (db/150). Those pages read on a service session, where row-level security is off."""

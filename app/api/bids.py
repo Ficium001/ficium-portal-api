@@ -34,9 +34,10 @@ from ..core.departments import for_bank
 from ..core.fees import FeeStructure
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..deps import current_claims, tenant_conn
+from ..deps import OFFERS, current_claims, require_permission, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["bids"])
+_READS = [Depends(require_permission(*OFFERS))]
 
 PAGE = 25
 
@@ -255,7 +256,7 @@ MARKET_SQL = """
 """
 
 
-@router.get("/workspace")
+@router.get("/workspace", dependencies=_READS)
 def workspace(
     claims: dict = Depends(current_claims),
     conn: Session = Depends(tenant_conn),
@@ -321,7 +322,7 @@ def workspace(
     }
 
 
-@router.get("/workspace/history")
+@router.get("/workspace/history", dependencies=_READS)
 def history(
     stage: Literal["won", "lost"] = Query(...),
     offset: int = Query(default=0, ge=0, le=100_000),
@@ -458,7 +459,7 @@ def timeline(bid: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
-@router.get("/bids/{bid_id}")
+@router.get("/bids/{bid_id}", dependencies=[Depends(require_permission(*OFFERS, "inst:pipeline"))])
 def get_bid(
     bid_id: str,
     claims: dict = Depends(current_claims),
