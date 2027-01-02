@@ -44,7 +44,7 @@ Two doors, one per kind of caller. A person's sign-in does not open `/v1`, and a
 | Path | What |
 |------|------|
 | `/health`, `/health/database`, `/health/sign-in` | Alive; and 200, or 503 when the database or the sign-in does not work |
-| `/session`, `/institutions/me`, `/members`, `/groups` | Who is signed in, their bank, colleagues and permissions |
+| `/session`, `/institutions/me`, `/members`, `/institution/departments` | Who is signed in, their bank, colleagues and permissions |
 | `/marketplace/requests`, `/marketplace/bids`, `/marketplace/my-bids` | Open requests, and the bank's own offers |
 | `/v1/autobid` | Rules that make offers by themselves (people only, whatever the prefix says) |
 | `/approvals`, `/approval-engine` | What waits for a second person, and the rules for it |
@@ -268,7 +268,7 @@ tests/                  *_db.py need a Postgres. INTEGRATION_SETUP.md: the ones 
 2. Set all environment variables above in Railway → Variables.
 3. Under Settings → Networking, generate a public domain, port 8000.
 4. `GET /health` → `{"status":"ok",...}` confirms liveness.
-5. `GET /members/my-group` without a token → `401` confirms auth gate.
+5. `GET /members/my-access` without a token → `401` confirms auth gate.
 
 **GitHub Actions workflows:**
 - `ci.yml` — ruff + mypy + pytest on every push
