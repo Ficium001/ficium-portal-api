@@ -21,7 +21,7 @@ class EntityParams:
     product_type: str | None = None
     secured: bool | None = None
     tenor_months: int | None = None
-    section: str | None = None
+    department: str | None = None     # the one that made the offer
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,7 @@ def is_secured(product_type: str | None, collateral_type: str | None) -> bool:
 def facility(
     *, amount: Decimal | None, currency: str | None, product_type: str | None,
     tenor_months: int | None, risk_tier: str | None, secured: bool | None,
-    weakest: str = RISK_TIERS[-1], section: str | None = None,
+    weakest: str = RISK_TIERS[-1], department: str | None = None,
 ) -> EntityParams:
     """The figures the approval rules look at for a facility: the same for a real deal and for
     the simulator. What nobody knows is read the careful way, so a rule about risk or security
@@ -55,7 +55,7 @@ def facility(
     tier = (risk_tier or "").strip().upper()
     return EntityParams(
         entity_type="facility", amount=amount, currency=currency, product_type=product_type,
-        tenor_months=tenor_months, secured=bool(secured), section=section,
+        tenor_months=tenor_months, secured=bool(secured), department=department,
         risk_tier=tier if tier in TIER_LETTERS else weakest,
     )
 
@@ -78,8 +78,8 @@ def _matches(cond: dict[str, Any], p: EntityParams) -> bool:
     if "risk_tiers" in cond and cond["risk_tiers"]:
         if p.risk_tier not in cond["risk_tiers"]:
             return False
-    if "sections" in cond and cond["sections"]:
-        if p.section not in cond["sections"]:
+    if "departments" in cond and cond["departments"]:
+        if p.department not in cond["departments"]:
             return False
     if "product_types" in cond and cond["product_types"]:
         if p.product_type not in cond["product_types"]:

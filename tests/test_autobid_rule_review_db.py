@@ -37,8 +37,8 @@ def b(f: Flow, monkeypatch: pytest.MonkeyPatch) -> Any:
     # CI's database starts without the list of modules.
     w.q("INSERT INTO entitlements.module (module_code, name, billing_model) VALUES ('AUTOBID', 'Autobid', 'flat') ON CONFLICT DO NOTHING")
     w.q("INSERT INTO entitlements.institution_entitlement (institution_id, module_code, valid_from) VALUES (%s, 'AUTOBID', now() - interval '1 day')", w.bank)
-    w.q("""UPDATE institution."group" SET module_permissions = array_append(module_permissions, 'inst:autobid') WHERE institution_id = %s""", w.bank)
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
+    w.opens(w.maker, "inst:marketplace", "inst:bids", "inst:autobid")
+    w.opens(w.checker, "inst:bids", "inst:autobid")
 
     def call(who: str, method: str, path: str, body: Any = None) -> Any:
         kw = {} if body is None else {"json": body}
@@ -93,7 +93,7 @@ def test_a_version_nobody_read_is_not_approved(b: Any, f: Flow) -> None:
 
 def test_the_maker_cannot_approve_it(b: Any, f: Flow) -> None:
     w = f.w
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.maker)
+    w.role(w.maker, "checks")
     rule, first = _submitted(b, w)
     r = b(w.maker, "post", f"/{rule}/approve", {"version_id": first})
     assert r.status_code == 403 and "Four eyes" in r.json()["detail"]

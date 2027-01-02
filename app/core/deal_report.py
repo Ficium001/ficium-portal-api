@@ -78,7 +78,7 @@ _STAGES = text("""
            timezone(i.timezone, psi.completed_at) AS completed_at, timezone(i.timezone, marketplace.due_now(psi.sla_due_at, psi.client_since, psi.client_paused, i.id)) AS due_at,
            psi.client_since IS NOT NULL AND psi.client_paused AS clock_stopped,
            psi.approval_instance_id, coalesce(nullif(btrim(o.full_name), ''), o.email) AS owner, marketplace.left_out(psi.id) IS NOT NULL AS left_out,
-           institution.department_of(institution.live_departments(i.id), coalesce(psi.department_key, d.department_key)) ->> 'name' AS department,
+           (SELECT y.name FROM institution.department y WHERE y.institution_id = i.id AND y.key = coalesce(psi.department_key, marketplace.step_department(psi.id))) AS department,
            institution.user_display_name(i.id, psi.submitted_by) AS submitted_by,
            institution.user_display_name(i.id, psi.approved_by) AS approved_by
       FROM marketplace.pipeline_stage_instance psi
@@ -108,13 +108,10 @@ _DECISIONS = text("""
      ORDER BY c.created_at DESC
 """)
 _APPROVER = text("""
-    SELECT CASE WHEN c.name IS NOT NULL THEN 'the ' || c.name || CASE WHEN c.name ILIKE '%committee%' THEN '' ELSE ' committee' END
-                WHEN sd.approver_role IS NOT NULL THEN 'an approver with the ' || replace(sd.approver_role, '_', ' ') || ' role'
-                ELSE 'an approver' END
+    SELECT institution.signer_words(sd, ai.institution_id, ai.entity_id)
       FROM institution.approval_stage_instance si
       JOIN institution.approval_instance ai ON ai.id = si.instance_id
       JOIN institution.approval_stage_def sd ON sd.id = si.stage_def_id
-      LEFT JOIN institution.approval_committee c ON c.id = sd.committee_id
      WHERE ai.id = :instance AND ai.institution_id = CAST(:iid AS uuid) AND ai.status = 'in_progress' AND si.status = 'active'
      ORDER BY si.seq LIMIT 1
 """)

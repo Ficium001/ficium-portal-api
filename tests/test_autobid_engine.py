@@ -374,7 +374,7 @@ def _decide_with(monkeypatch: pytest.MonkeyPatch, action: dict[str, Any],
 
     monkeypatch.setattr(eng, "service_session", fake_session)
     monkeypatch.setattr(eng, "for_bank", lambda conn, iid, rows: [
-        {**r, "client_tier": None, "section": None} for r in rows])
+        {**r, "client_tier": None, "department": None} for r in rows])
     monkeypatch.setattr(eng, "_can_bid", lambda conn, iid: (True, []))
     monkeypatch.setattr(eng, "reference_rates", lambda conn, iid: refs)
     monkeypatch.setattr(eng, "bank_limits", lambda conn, iid, products: {})

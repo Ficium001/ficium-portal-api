@@ -89,8 +89,10 @@ def _record(conn: Session, claims: dict[str, Any], what: str, task: dict[str, An
 
 
 _PEOPLE = f"""
-    SELECT m.id, {tasks.name("m")} AS name, COALESCE(cg.label, sg.label) AS team, m.id = CAST(:me AS uuid) AS is_me
-      FROM institution.member m {tasks.groups("m")}
+    SELECT m.id, {tasks.name("m")} AS name, m.id = CAST(:me AS uuid) AS is_me,
+           (SELECT string_agg(d.name, ', ' ORDER BY d.name) FROM institution.department_member dm
+              JOIN institution.department d ON d.id = dm.department_id WHERE dm.member_id = m.id) AS team
+      FROM institution.member m
      WHERE m.institution_id = CAST(:iid AS uuid) AND {tasks.can_act("m")}
      ORDER BY lower({tasks.name("m")}), m.id
 """
@@ -107,7 +109,7 @@ def _must_be_able(conn: Session, iid: str, me: str, asked: list[UUID]) -> None:
     if not set(asked) <= {p["id"] for p in _people(conn, iid, me)}:
         raise HTTPException(status_code=422, detail=(
             "One of these people can't work on deals. Pick someone from the list, or give them "
-            "access to Deals under Team."))
+            "access to Deals under People and departments."))
 
 
 @router.get("/tasks/people", dependencies=_READS)

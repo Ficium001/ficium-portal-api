@@ -12,13 +12,12 @@ import pytest
 from app.api import work_calendar
 from app.api.internal_admin import ChannelError, _c_holidays_set, _q_holidays_list
 from app.core import public_holidays
+from tests.one_bank import RICH, _new, chain, rules, selling, send, set_up, t  # noqa: F401
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
+from tests.test_deal_steps_db import _deal, _do, _s, _steps, x  # noqa: F401
 from tests.test_deals_db import _win, d  # noqa: F401
-from tests.test_departments_db import _deal, _do, _live, _policy, _s, _steps, t, x  # noqa: F401
-from tests.test_origination_controls_db import _approve, _chain, _ok, _refused, _rule, a, o  # noqa: F401
-from tests.test_sections_db import _live as _sections
-from tests.test_sections_db import _policy as _section_policy
+from tests.test_origination_controls_db import _approve, _ok, _refused, _rule, a, o  # noqa: F401
 from tests.test_waiting_db import _review, _sent, c  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
@@ -30,8 +29,8 @@ WEEK: dict[str, Any] = {"days": [1, 2, 3, 4, 5], "from": "08:30", "to": "16:30",
 def _same_database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     from app.api import bids
 
-    if "x" in request.fixturenames or "c" in request.fixturenames:
-        request.getfixturevalue("x")
+    if {"t", "x", "c"} & set(request.fixturenames):
+        request.getfixturevalue("t")
         monkeypatch.setattr(work_calendar, "service_session", bids.service_session)
 
 
@@ -127,7 +126,6 @@ def test_a_calendar_that_cannot_work_is_refused_in_words(x: Flow, change: dict[s
 
 def test_the_steps_of_a_deal_count_in_it(x: Flow) -> None:
     _set(x, WEEK)
-    _live(x, _policy(x))
     _steps(x, [_s("File", "sales", sla_hours=48), _s("Contract", "legal", sla_hours=6), _s("Pay out", "operations")])
     pid = _win(x)
     assert _due(x, pid) == _counted(x, pid, WEEK, 16)
@@ -140,7 +138,6 @@ def test_the_steps_of_a_deal_count_in_it(x: Flow) -> None:
 
 
 def test_a_new_calendar_moves_the_deals_under_way(x: Flow) -> None:
-    _live(x, _policy(x))
     _steps(x, [_s("File", "sales", sla_hours=48), _s("Pay out", "operations")])
     pid = _win(x)
     assert _due(x, pid) == _counted(x, pid, None, 48)
@@ -169,7 +166,7 @@ def test_the_clients_stop_keeps_the_working_time_that_was_left(c: tuple[Flow, st
         _review(x, pid, name, "verify")
     _ok(_do(x, "sam", pid, "Client file", "advance"))
     sales = next(k for k in _ok(x.as_(x.w.head).http.get("/institution/departments/results"))["departments"] if k["key"] == "sales")
-    assert float(sales["hours"]) == 0.0 and sales["late"] == 0
+    assert float(sales["steps"]["hours"]) == 0.0 and sales["steps"]["late"] == 0
 
 
 def test_a_new_calendar_keeps_the_clients_days(c: tuple[Flow, str]) -> None:
@@ -181,29 +178,21 @@ def test_a_new_calendar_keeps_the_clients_days(c: tuple[Flow, str]) -> None:
     assert _due(x, pid) == _counted(x, pid, WEEK, 8 + 16)
 
 
-def test_a_section_counts_in_it_if_it_says_so(x: Flow) -> None:
-    _set(x, WEEK)
-    late = {"hours": 5, "then": None}
-    for hours, cal in ((True, WEEK), (None, None)):
-        _sections(x, _section_policy(x, {"late": late}, hours=hours))
-        rid = x.w.q("SELECT request_id FROM marketplace.request_section WHERE institution_id = %s LIMIT 1", x.w.bank)
-        if rid is None:
-            pytest.skip("no request was sorted")
-        x.w.q("UPDATE marketplace.request_section SET section_key = 'private' WHERE request_id = %s", rid)
-        x.w.q("SELECT institution.settle_request(%s, %s, true)", x.w.bank, rid)
-        assert x.w.q("SELECT due_at = institution.after_work_hours(now(), 5, %s, 'Indian/Mauritius') FROM marketplace.request_section WHERE request_id = %s", json.dumps(cal), rid)
-    _refused(x.as_(x.w.maker).http.put("/institution/sections", json={"policy": _section_policy(x, hours={"days": [1], "from": "08:00", "to": "16:00"})}), 422, "")
+def test_the_time_to_answer_a_request_counts_in_it_if_the_bank_says_so(t: Flow) -> None:
+    _set(t, WEEK)
+    set_up(t, *selling(t, {"late": {"hours": 5, "then": None}}))
+    for hours, cal in ((True, WEEK), (False, None)):
+        send(t, rules(requests={**rules()["requests"], "hours": hours}))
+        rid = _new(t, **RICH)
+        assert t.w.q("SELECT due_at = institution.after_work_hours(now(), 5, %s, 'Indian/Mauritius') FROM marketplace.request_section WHERE request_id = %s", json.dumps(cal), rid)
 
 
 def test_the_stages_of_a_credit_approval_count_in_it(x: Flow) -> None:
     w = x.w
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
-    chain = _chain(x, "Decide")
-    _rule(x, 10, "{}", chain)
-    w.q("RESET ROLE")
-    w.q("UPDATE institution.approval_stage_def SET sla_hours = 48 WHERE template_id = %s", chain)
+    decide = chain(x, "Decide", "legal", "head", sla_hours=48)
+    _rule(x, 10, "{}", decide)
     _set(x, WEEK)
-    asked = w.q("SELECT private.approvals_route(%s, 'facility', gen_random_uuid(), %s, '{}', %s, (SELECT id FROM institution.doa_rule WHERE template_id = %s))", w.bank, w.uid[w.maker], chain, chain)
+    asked = w.q("SELECT private.approvals_route(%s, 'facility', gen_random_uuid(), %s, '{}', %s, (SELECT id FROM institution.doa_rule WHERE template_id = %s))", w.bank, w.uid[w.maker], decide, decide)
     counted = "SELECT due_at = institution.after_work_hours(started_at, %s, %s, 'Indian/Mauritius') FROM institution.approval_stage_instance WHERE instance_id = %s AND seq = 1"
     assert w.q(counted, 16, json.dumps(WEEK), asked)
     _set(x, None)
@@ -287,7 +276,6 @@ def test_the_bank_changes_the_holidays_it_wants(x: Flow) -> None:
 
 
 def test_a_holiday_found_later_moves_the_deals_under_way(x: Flow) -> None:
-    _live(x, _policy(x))
     _steps(x, [_s("File", "sales", sla_hours=48), _s("Pay out", "operations")])
     _set(x, {**WEEK, "days": [1, 2, 3, 4, 5, 6, 7], "public": True, "closed": {}})
     pid = _win(x)

@@ -55,7 +55,7 @@ def test_a_change_asks_once_however_many_requests_there_are(full_bank: Any, api:
         ("put", "/institution/reference-rates/PLR", {"label": "Prime", "rate_pct": 7.5}, 1),
         ("put", "/institution/security", POLICY, 1),
         ("post", "/benefits", {"cat_id": category, "title": "Free transfer"}, 1),
-        ("patch", f"/members/{sam}", {"full_name": "Sam B", "member_role": "checker"}, 2),
+        ("patch", f"/members/{sam}", {"full_name": "Sam B", "email": "sam.b@bank.test"}, 2),
         ("post", f"/members/{sam}/deactivate", {}, 1),
     ]
     waiting = "SELECT count(*) FROM governance.action WHERE institution_id = %s"
@@ -69,13 +69,22 @@ def test_a_change_asks_once_however_many_requests_there_are(full_bank: Any, api:
     assert b.q("SELECT count(*) FROM governance.action WHERE institution_id = %s", b.b) == 0
 
 
-def test_the_standard_offer_setup_installs_in_one_click(full_bank: Any, api: Any, monkeypatch: Any) -> None:  # noqa: F811
+def test_the_standard_offer_setup_installs_with_one_choice(full_bank: Any, api: Any, monkeypatch: Any) -> None:  # noqa: F811
     from app.api.doc_templates import router as templates
 
     monkeypatch.setattr(templates, "run_async", lambda *_a, **_k: None)      # no file storage here
-    r = api("ann").post("/institution/offer-setup/install")
+    b, url = full_bank, "/institution/offer-setup/install"
+    b.department("credit", ["inst:pipeline"], sam="works")
+    assert api("ann").get("/institution/offer-setup/status").json()["credit_departments"] == [], "nobody there decides yet"
+    for body in ({}, {"credit_department": "credit"}):
+        r = api("ann").post(url, json=body)
+        assert r.status_code == 422 and "department that decides on credit" in r.text
+    b.department("credit", ["inst:pipeline"], sam="checks")
+    assert api("ann").get("/institution/offer-setup/status").json()["credit_departments"] == [{"key": "credit", "name": "Credit"}]
+    r = api("ann").post(url, json={"credit_department": "credit"})
     assert r.status_code == 200, r.text
-    b = full_bank
+    assert b.rows("SELECT s.department_key, s.department_role FROM institution.approval_stage_def s JOIN institution.approval_template t ON t.id = s.template_id "
+                  "WHERE t.institution_id = %s AND t.name = 'Credit approval (standard)'", b.a) == [["credit", "checks"]]
     assert b.q("SELECT count(*) FROM institution.doa_rule WHERE institution_id = %s", b.a) == 1
     assert b.q("SELECT count(*) FROM institution.doc_template WHERE institution_id = %s", b.a) == 1
 

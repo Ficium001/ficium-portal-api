@@ -17,6 +17,7 @@ request's log line (core/ratelimit.py, core/observability.py).
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, asynccontextmanager
@@ -69,15 +70,24 @@ async def _user_claims(token: str, origin: str = "") -> dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(e)) from e
 
 
+# What somebody who only looks may still send: their own notices, and questions that change nothing.
+_LOOKING = re.compile(
+    r"^(/notifications/.+|/marketplace/quote|/approval-engine/doa-rules/simulate|/v1/autobid/rules/preview"
+    r"|/institution/(client-tiers|work)/preview|/institution/departments/check)$")
+
+
 async def current_claims(request: Request, authorization: str = Header(default=""),
                          origin: str = Header(default="")) -> dict[str, Any]:
     """A signed-in person: verify the bearer token, return the claims or 401. The portal
-    address the request comes from (Origin) names the bank's realm (ADR 0009)."""
+    address the request comes from (Origin) names the bank's realm (ADR 0009). Somebody who only
+    looks is refused every change here, so no route can forget to (db/150)."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
     claims = await _user_claims(authorization[7:].strip(), origin)
     _name_caller(request, claims)
     await charge_caller(request, f"person:{claims.get('sub')}")
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not _LOOKING.match(request.url.path):
+        refuse_viewer(claims)
     return claims
 
 
@@ -169,7 +179,7 @@ def require_module(module_key: str):
     """
     Dependency factory — 403s unless the caller's institution is licensed
     for `module_key` (institution.licensed_modules: a pricing gate, distinct
-    from the per-user group module_permissions RBAC check).
+    from what the person's departments open).
 
     Usage:
         @router.get("", dependencies=[Depends(require_module("pipeline"))])
@@ -189,21 +199,21 @@ def require_module(module_key: str):
 
 
 def may(claims: dict[str, Any], *module_keys: str) -> bool:
-    """Whether this person's group opens one of these. Administrators may always."""
+    """Whether this person's departments open one of these. Administrators may always."""
     mine = claims.get("module_permissions") or []
     return (claims.get("user_role") in INSTITUTION_ADMIN_ROLES or "*" in mine
             or any(k in mine for k in module_keys))
 
 
 def refuse_viewer(claims: dict[str, Any]) -> None:
-    """A view-only member reads and never writes, whatever their group opens."""
+    """Somebody who only looks reads and never writes, whatever their departments open."""
     if claims.get("member_role") == "viewer":
         raise HTTPException(status_code=403,
-                            detail="Your role is view only, so you can't make changes.")
+                            detail="You only look, so you can't change anything.")
 
 
 def require_permission(*module_keys: str, write: bool = False):
-    """Dependency factory: what this person's group opens, next to what the bank is licensed
+    """Dependency factory: what this person's departments open, next to what the bank is licensed
     for (require_module). Any one of the keys is enough (may), and the refusal names the first.
     `write` also refuses view-only members.
 
@@ -215,7 +225,7 @@ def require_permission(*module_keys: str, write: bool = False):
         if not may(claims, *module_keys):
             raise HTTPException(status_code=403, detail=(
                 f"You need access to {MODULE_LABELS[module_keys[0]]} for this. "
-                "An administrator can add it to your group."))
+                "An administrator can add it to your department."))
         if write:
             refuse_viewer(claims)
         return claims
@@ -223,8 +233,8 @@ def require_permission(*module_keys: str, write: bool = False):
 
 
 def sees_deal(request: Request, claims: dict[str, Any] = Depends(current_claims)) -> None:
-    """Router dependency for a deal's own pages: someone in another section of the bank does not
-    find it (db/141). Those pages read on a service session, where row-level security is off."""
+    """Router dependency for a deal's own pages: someone in another department of the bank does not
+    find it (db/150). Those pages read on a service session, where row-level security is off."""
     pipeline_id = request.path_params.get("pipeline_id")
     if not pipeline_id:
         return

@@ -130,11 +130,10 @@ def test_an_offer_can_still_be_accepted_after_its_workflow_is_switched_off(d: Fl
 def _credit_approval_in_the_portal(w: Any) -> None:
     """Credit is decided by one checker in Ficium, not in the bank's own system."""
     w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
     chain = w.q("INSERT INTO institution.approval_template (institution_id, name, entity_type, status, created_by) "
                 "VALUES (%s, 'Credit', 'facility', 'active', %s) RETURNING id", w.bank, w.uid[w.maker])
-    w.q("INSERT INTO institution.approval_stage_def (template_id, seq, name, stage_type, approver_role, on_sla_breach) "
-        "VALUES (%s, 1, 'Credit approval', 'single', 'checker', 'notify')", chain)
+    w.q("INSERT INTO institution.approval_stage_def (template_id, seq, name, stage_type, department_key, department_role, on_sla_breach) "
+        "VALUES (%s, 1, 'Credit approval', 'single', %s, 'checks', 'notify')", chain, w.key[w.checker])
     w.q("INSERT INTO institution.doa_rule (institution_id, entity_type, priority, conditions, template_id, created_by) "
         "VALUES (%s, 'facility', 9999, '{}', %s, %s)", w.bank, chain, w.uid[w.maker])
 
@@ -144,11 +143,8 @@ def test_a_won_home_loan_runs_to_payout(d: Flow, credit: str) -> None:
     w = d.w
     if credit == "in the portal":
         _credit_approval_in_the_portal(w)
-    for m, mods in ((w.maker, ["inst:pipeline", "inst:marketplace", "inst:bids", "inst:approvals"]),
-                    (w.checker, ["inst:pipeline", "inst:bid_approval"])):
-        w.q('UPDATE institution."group" g SET module_permissions = %s FROM institution.member m '
-            "WHERE m.id = %s AND g.id = m.custom_group_id", mods, m)
-        d.modules[m] = mods
+    w.opens(w.maker, "inst:pipeline", "inst:marketplace", "inst:bids", "inst:approvals")
+    w.opens(w.checker, "inst:pipeline", "inst:bids", "inst:approvals")
     pid = _win(d)
 
     def deal() -> dict[str, Any]:

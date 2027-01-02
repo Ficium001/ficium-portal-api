@@ -96,7 +96,7 @@ def _run_sections() -> dict[str, int]:
 
 
 async def sections_once() -> dict[str, int] | None:
-    """Requests inside a bank: sort what was missed, tell heads what is late, move it (db/141)."""
+    """Requests inside a bank (db/150): to their department, told about when late, then moved."""
     try:
         done = await asyncio.to_thread(_run_sections)
     except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
@@ -170,7 +170,7 @@ async def run_forever(stop: asyncio.Event) -> None:
         await run_once()
         await publish_market_if_due()
         await institutions_once()
-        await sections_once()    # before automatic offers, which read the section
+        await sections_once()    # before automatic offers, which read the department
         await autobid_sweep()
         await steps_once()
         await clients_once()

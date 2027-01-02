@@ -5,18 +5,23 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..core import four_eyes
 from ..core.db import service_session
+from ..core.departments import refusal
 from ..core.identity import IdentityError, directory_for
 from ..core.pending import pending_actions
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..deps import current_claims, tenant_conn
+from ..deps import current_claims, require_permission, tenant_conn
 
 log = structlog.get_logger()
 
@@ -26,10 +31,7 @@ router = APIRouter(prefix="/members", tags=["members"])
 def _require_institution_admin(claims: dict) -> None:
     """
     Gate for member-management actions (role change, deactivate, reactivate,
-    password reset). Distinct from the platform-admin check in get_my_group
-    above — this one intentionally DOES include institution_admin, since
-    it's institution-side admins (e.g. a bank's own admin users) who are
-    meant to manage their own institution's members.
+    password reset): a bank's own administrators manage their own people.
     """
     if claims.get("user_role") not in INSTITUTION_ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Requires institution admin.")
@@ -60,89 +62,50 @@ def get_my_role(
     return _row(row)
 
 
-@router.get("/my-group")
-def get_my_group(
-    claims: dict = Depends(current_claims),
-    conn: Session = Depends(tenant_conn),
-) -> dict | None:
-    """
-    Resolve the caller's group and module_permissions.
-    Uses sub from the verified JWT directly (avoids auth.uid() inside
-    SECURITY DEFINER which may return null in pgbouncer transaction mode).
-    Priority: custom institution group > platform system group.
-    """
-    sub = claims.get("sub")
-    if not sub:
+_ACCESS = """
+    SELECT m.id::text AS member_id, a.is_admin, coalesce(m.member_role, 'maker') AS member_role, a.modules, a.products::text[] AS products,
+           institution.departments_of(m.id) AS departments
+      FROM institution.member m CROSS JOIN LATERAL institution.access_of(m.id) a
+     WHERE m.auth_user_id = CAST(:uid AS uuid) AND m.active
+"""
+
+
+@router.get("/my-access")
+def get_my_access(claims: dict = Depends(current_claims)) -> dict | None:
+    """What the caller opens, and the departments it comes from. products: null is every product."""
+    if not claims.get("sub"):
         return None
+    with service_session() as conn:
+        row = conn.execute(text(_ACCESS), {"uid": claims["sub"]}).fetchone()
+    return _row(row) if row else None
 
-    # 1. Custom institution group
-    row = conn.execute(
-        text("""
-            SELECT jsonb_build_object(
-                'id',                 g.id::TEXT,
-                'slug',               g.slug,
-                'label',              g.label,
-                'description',        COALESCE(g.description, ''),
-                'module_permissions', to_jsonb(g.module_permissions),
-                'user_type',          'institution',
-                'is_system',          g.is_system
-            ) AS grp
-            FROM  institution.member im
-            JOIN  institution.group g ON g.id = im.custom_group_id
-            WHERE im.auth_user_id = :uid
-              AND im.active       = true
-            LIMIT 1
-        """),
-        {"uid": sub},
-    ).fetchone()
-    if row and row.grp:
-        return row.grp
 
-    # 2. Ficium system group fallback (member.group_id -> institution.system_group)
-    row = conn.execute(
-        text("""
-            SELECT jsonb_build_object(
-                'id',                 ug.id::TEXT,
-                'slug',               ug.slug,
-                'label',              ug.label,
-                'description',        COALESCE(ug.description, ''),
-                'module_permissions', to_jsonb(ug.module_permissions),
-                'user_type',          'institution',
-                'is_system',          ug.is_system
-            ) AS grp
-            FROM  institution.member im
-            JOIN  institution.system_group ug ON ug.id = im.group_id
-            WHERE im.auth_user_id = :uid
-              AND im.active       = true
-            LIMIT 1
-        """),
-        {"uid": sub},
-    ).fetchone()
-    if row and row.grp:
-        return row.grp
-
-    return None
+@router.get("/my-group")
+def get_my_group(claims: dict = Depends(current_claims)) -> dict | None:
+    """The same in the shape of a group, for pages opened before db/150. Goes in the next release."""
+    mine = get_my_access(claims)
+    return mine and {
+        "id": mine["member_id"], "slug": "institution_admin" if mine["is_admin"] else "member", "is_system": mine["is_admin"],
+        "label": "Administrator" if mine["is_admin"] else ", ".join(d["name"] for d in mine["departments"]),
+        "description": "", "module_permissions": mine["modules"], "user_type": "institution"}
 
 
 @router.get("")
 def list_members(
     include_inactive: bool = False,
-    conn: Session = Depends(tenant_conn),
+    claims: dict = Depends(current_claims),
 ) -> list[dict]:
-    """All members of the caller's institution (RLS-scoped). Active only by default.
+    """Everyone in the caller's bank, with their departments. Active only by default.
 
     Logins live in Keycloak, so there is no join to them here.
     Sign-in state comes from GET /members/{id} (Keycloak, read live)."""
-    where = "" if include_inactive else "WHERE active = true"
-    rows = conn.execute(
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        text(f"""
-            SELECT m.*
-            FROM institution.member m
-            {where}
-            ORDER BY m.created_at
-        """)
-    ).fetchall()
+    with service_session() as conn:
+        rows = conn.execute(text("""
+            SELECT m.*, institution.is_bank_admin(m.id) AS is_admin, institution.departments_of(m.id) AS departments, institution.is_away(m.id) AS away
+              FROM institution.member m
+             WHERE m.institution_id = CAST(:iid AS uuid) AND (:all OR m.active)
+             ORDER BY m.created_at
+        """), {"iid": claims.get("institution_id"), "all": include_inactive}).fetchall()
     return [_serialize(dict(r._mapping)) for r in rows]
 
 
@@ -187,6 +150,8 @@ def get_member(
     if row is None:
         raise HTTPException(status_code=404, detail="Member not found.")
     out = _serialize(dict(row._mapping))
+    with service_session() as svc:      # the row above is the caller's own bank's
+        out["departments"] = svc.execute(text("SELECT institution.departments_of(CAST(:mid AS uuid))"), {"mid": member_id}).scalar()
     if out.get("auth_user_id"):
         out["login"] = _keycloak_login(out["auth_user_id"], str(out["institution_id"]))
     return out
@@ -202,6 +167,118 @@ def _keycloak_login(uid: str, institution_id: str) -> dict:
     return {"available": True, "exists": st.exists, "enabled": st.enabled,
             "password_set": st.password_set, "authenticator_set": st.otp_set,
             "invite_pending": "UPDATE_PASSWORD" in st.pending_actions or not st.password_set}
+
+
+class InDepartment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    role: Literal["works", "checks", "head", "looks"]
+
+
+class NewPerson(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    first_name: str = Field(min_length=1, max_length=70)
+    last_name: str = Field(default="", max_length=70)
+    email: str = Field(min_length=3, max_length=255)
+    departments: list[InDepartment] = Field(min_length=1, max_length=40)
+
+
+class Departments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    departments: list[InDepartment] = Field(max_length=40)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class HandOver(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to: UUID | None = None          # None: each department shares it out
+    reason: str | None = Field(default=None, max_length=300)
+    only_check: bool = False        # say what would happen, and change nothing
+
+
+_TEAM = [Depends(require_permission("inst:team", write=True))]
+
+
+def _ask(conn: Session, category: str, member_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        asked = four_eyes.submit(conn, category, "member", member_id, payload)
+        conn.commit()
+    except DBAPIError as exc:
+        conn.rollback()
+        raise refusal(exc) from exc
+    return {"pending": not asked.executed, "status": asked.status, "action_id": asked.action_id}
+
+
+@router.post("", dependencies=_TEAM)
+def add_person(body: Annotated[NewPerson, Body()], conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    """One form and one approval: the person, and what they do in which departments. Whoever approves adds them
+    (POST /approvals/{id}/provision-user), and they get an email to set their password."""
+    return _ask(conn, "user.create", None, {
+        "first_name": body.first_name.strip(), "last_name": body.last_name.strip(), "email": body.email.strip().lower(),
+        "departments": [d.model_dump() for d in body.departments]})
+
+
+@router.put("/{member_id}/departments", dependencies=_TEAM)
+def change_persons_departments(
+    member_id: UUID, body: Annotated[Departments, Body()], conn: Session = Depends(tenant_conn),
+) -> dict[str, Any]:
+    """All of them: one that is left out is one they leave."""
+    reason = (body.reason or "").strip()
+    return _ask(conn, "user.departments", str(member_id), {
+        "member_id": str(member_id), "departments": [d.model_dump() for d in body.departments], **({"reason": reason} if reason else {})})
+
+
+@router.get("/{member_id}/cases")
+def persons_cases(member_id: UUID, claims: dict = Depends(current_claims)) -> dict[str, Any]:
+    """What somebody has open, and the colleagues who share a department with them. For themselves, whoever
+    leads one of their departments, and administrators."""
+    iid, me, them = claims.get("institution_id"), str(claims.get("member_id")), str(member_id)
+    with service_session() as svc:
+        if me != them and claims.get("user_role") not in INSTITUTION_ADMIN_ROLES and not svc.execute(
+                text("SELECT institution.heads(CAST(:me AS uuid), CAST(:them AS uuid))"), {"me": me, "them": them}).scalar():
+            raise HTTPException(status_code=403, detail="Only their head or an administrator can see this.")
+        of = {"iid": iid, "them": them}
+        if svc.execute(text("SELECT 1 FROM institution.member WHERE id = CAST(:them AS uuid) AND institution_id = CAST(:iid AS uuid)"), of).first() is None:
+            raise HTTPException(status_code=404, detail="Member not found.")
+        have = svc.execute(text("""
+            SELECT count(DISTINCT request_id) FILTER (WHERE pipeline_id IS NULL)::int AS requests,
+                   count(DISTINCT pipeline_id) FILTER (WHERE kind <> 'task')::int AS deals, count(*) FILTER (WHERE kind = 'task')::int AS tasks
+              FROM institution.cases_of(CAST(:them AS uuid))
+        """), of).mappings().one()
+        colleagues = svc.execute(text("""
+            SELECT m.id::text AS id, coalesce(nullif(btrim(m.full_name), ''), m.email) AS name, institution.is_away(m.id) AS away, string_agg(d.name, ', ' ORDER BY d.name) AS departments
+              FROM institution.department_member mine JOIN institution.department d ON d.id = mine.department_id
+              JOIN institution.department_member dm ON dm.department_id = d.id AND dm.role <> 'looks' AND dm.member_id <> mine.member_id
+              JOIN institution.member m ON m.id = dm.member_id AND m.active AND m.deactivated_at IS NULL
+             WHERE mine.member_id = CAST(:them AS uuid) AND mine.institution_id = CAST(:iid AS uuid) GROUP BY m.id ORDER BY 2
+        """), of).mappings().all()
+        rules = svc.execute(text("SELECT institution.work_rules(CAST(:iid AS uuid))"), {"iid": iid}).scalar() or {}
+    return {**have, "colleagues": [dict(c) for c in colleagues], "can_hand_over": me != them or bool(rules.get("holders"))}
+
+
+@router.post("/{member_id}/hand-over")
+def hand_over(member_id: UUID, body: Annotated[HandOver, Body()], conn: Session = Depends(tenant_conn)) -> dict[str, Any]:
+    """Everything they have open goes to one colleague, at once. left: what stays, and why."""
+    try:
+        done: dict[str, Any] = conn.execute(text("SELECT institution.hand_over(CAST(:them AS uuid), CAST(:to AS uuid), :why)"),
+                                            {"them": str(member_id), "to": str(body.to) if body.to else None, "why": body.reason}).scalar_one()
+        if body.only_check:
+            conn.rollback()
+        else:
+            conn.commit()
+    except DBAPIError as exc:
+        conn.rollback()
+        said = str(getattr(exc, "orig", exc)).split("\n")[0]
+        if "HANDOVER_NOT_FOUND" in said:
+            raise HTTPException(status_code=404, detail="Member not found.") from exc
+        if "HANDOVER_REFUSED: " in said:
+            raise HTTPException(status_code=409, detail=said.split("HANDOVER_REFUSED: ", 1)[1]) from exc
+        raise
+    return done
 
 
 def _submit(conn: Session, category: str, member_id: str, payload: dict) -> dict:
@@ -231,7 +308,8 @@ def update_member(
     conn: Session = Depends(tenant_conn),
 ) -> dict:
     """
-    Request a change to a member's full_name, email and/or member_role.
+    Request a change to a member's full_name and/or email. What they do is set by their
+    departments (PUT /members/{id}/departments).
     Each changed field becomes one four-eyes action (user.update); nothing
     changes until a second person approves. Primary admin cannot be modified.
     Previously applied instantly by one admin (bypassing four-eyes).
@@ -245,14 +323,6 @@ def update_member(
         changes["full_name"] = str(body["full_name"]).strip()
     if body.get("email"):
         changes["email"] = str(body["email"]).strip().lower()
-    if body.get("member_role"):
-        allowed_roles = {"maker", "checker", "viewer", "analyst"}
-        if body["member_role"] not in allowed_roles:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid role. Must be one of: {sorted(allowed_roles)}",
-            )
-        changes["member_role"] = body["member_role"]
     if not changes:
         raise HTTPException(status_code=422, detail="Nothing to update.")
 

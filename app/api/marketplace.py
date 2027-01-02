@@ -10,8 +10,8 @@ from sqlalchemy.orm import Session
 
 from ..core.config import settings
 from ..core.db import service_session
+from ..core.departments import for_bank
 from ..core.live import require_live
-from ..core.sections import for_bank
 from ..core.webhooks import queue_event
 from ..deps import current_claims, require_permission, tenant_conn
 

@@ -117,16 +117,17 @@ def test_only_people_who_can_work_on_deals_can_be_asked(t: Any) -> None:
     _refused(_ask(t, w.maker, [str(uuid.uuid4())]), 422, refused)
     _access(t, outsider=[DEALS])
     assert names() == {"Nam", "Sha", "Kis"}
-    w.q("UPDATE institution.member SET member_role = 'viewer' WHERE id = %s", w.outsider)
+    w.role(w.outsider, "looks")
     assert names() == {"Nam", "Sha"}                                  # reads deals, never acts on one
-    _refused(_ask(t, w.outsider, [w.checker]), 403, "view only")
-    w.q("UPDATE institution.member SET member_role = 'checker', active = false WHERE id = %s", w.outsider)
+    _refused(_ask(t, w.outsider, [w.checker]), 403, "only look")
+    w.role(w.outsider, "checks")
+    w.q("UPDATE institution.member SET active = false WHERE id = %s", w.outsider)
     assert names() == {"Nam", "Sha"}
     _access(t, outsider=[])
     w.q("UPDATE institution.member SET active = true, is_primary_admin = true WHERE id = %s", w.outsider)
     assert names() == {"Nam", "Sha", "Kis"}                           # an administrator may always
     me = next(p for p in _ok(t.as_(w.maker).http.get("/tasks/people")) if p["is_me"])
-    assert me["name"] == "Nam" and me["team"] == "G"
+    assert me["name"] == "Nam" and me["team"] == "Maker"
 
 
 def test_what_cannot_be_asked(t: Any) -> None:
@@ -150,6 +151,7 @@ def test_another_bank_sees_and_touches_nothing(t: Any) -> None:
     other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved, timezone) "
                 "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true, 'Indian/Mauritius') RETURNING id::text")
     w.q("SET LOCAL session_replication_role = origin")
+    w.q("DELETE FROM institution.department_member WHERE member_id = %s", w.outsider)
     w.q("UPDATE institution.member SET institution_id = %s, is_primary_admin = true WHERE id = %s", other, w.outsider)
     http = t.as_(w.outsider).http
     _refused(http.post(f"/pipelines/{t.pid}/tasks", json={"what": "x", "people": [w.outsider]}), 404, "Deal not found")

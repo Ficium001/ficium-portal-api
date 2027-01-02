@@ -45,9 +45,9 @@ from ...core.booking import (
 from ...core.credit_decision import CreditDecisionInput, record_decision
 from ...core.db import service_session as _svc
 from ...core.deal_steps import finish_step
+from ...core.departments import for_bank
 from ...core.fees import FeeStructure
 from ...core.ratelimit import limiter
-from ...core.sections import for_bank
 from ...deps import api_key_claims
 from ..bids import ImproveBody, conditions_text, stored_conditions
 from ..pipeline import documents_gate, queue_stage_changed

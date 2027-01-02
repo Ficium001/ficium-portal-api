@@ -30,6 +30,7 @@ class World:
         self.bank, self.maker, self.checker, self.outsider = (str(uuid.uuid4()) for _ in range(4))
         self.uid = {m: str(uuid.uuid4()) for m in (self.maker, self.checker, self.outsider)}
         self.request, self.consumer = str(uuid.uuid4()), str(uuid.uuid4())
+        self.key: dict[str, str] = {}   # the department each person has to themselves
         self._seed()
 
     def q(self, sql: str, *args: Any) -> Any:
@@ -66,36 +67,17 @@ class World:
                 c,
                 m,
             )
+        q("""INSERT INTO institution.system_group (id, slug, label, module_permissions, created_by)
+             VALUES (gen_random_uuid(),'institution_admin','Administrator','{*,inst:esign}',gen_random_uuid()) ON CONFLICT (slug) DO NOTHING""")
         q(
             """INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved, timezone)
              VALUES (%s,'Test Bank','Test Bank Ltd','commercial_bank','MUS',true,'Indian/Mauritius')""",
             self.bank,
         )
-        groups = {
-            self.maker: ["inst:marketplace", "inst:bids"],
-            self.checker: ["inst:bid_approval"],
-            self.outsider: [],
-        }
-        for m, mods in groups.items():
-            g = str(uuid.uuid4())
-            q(
-                """INSERT INTO institution."group" (id, institution_id, slug, label, module_permissions, created_by)
-                 VALUES (%s,%s,%s,'G',%s,%s)""",
-                g,
-                self.bank,
-                "g" + g[:6],
-                mods,
-                m,
-            )
-            q(
-                """INSERT INTO institution.member (id, institution_id, auth_user_id, email, custom_group_id)
-                 VALUES (%s,%s,%s,%s,%s)""",
-                m,
-                self.bank,
-                self.uid[m],
-                f"{m[:6]}@bank.test",
-                g,
-            )
+        for m, email in ((self.maker, "maker"), (self.checker, "checker"), (self.outsider, "outsider")):
+            q("INSERT INTO institution.member (id, institution_id, auth_user_id, email) VALUES (%s,%s,%s,%s)",
+              m, self.bank, self.uid[m], f"{m[:6]}@bank.test")
+            self.key[m] = email
         q(
             "INSERT INTO institution.product_config (institution_id, product_id, enabled) VALUES (%s,%s,true)",
             self.bank,
@@ -107,6 +89,34 @@ class World:
         q("SET LOCAL session_replication_role = origin")
         # With triggers off the product came on without its workflow (db/115). No bank is like that.
         q("SELECT institution.ensure_workflow(%s,%s)", self.bank, self.product)
+        self.department(self.key[self.maker], ["inst:marketplace", "inst:bids"], {self.maker: "works"})
+        self.department(self.key[self.checker], ["inst:bids"], {self.checker: "checks"})
+        self.department(self.key[self.outsider], [], {self.outsider: "works"})
+
+    def department(self, key: str, opens: list[str], people: dict[str, str], name: str | None = None, **more: Any) -> None:
+        """A department as it should be: what its people open, and who is in it as what (db/150)."""
+        self.q(
+            """INSERT INTO institution.department (institution_id, key, name, opens) VALUES (%s,%s,%s,%s)
+                 ON CONFLICT (institution_id, key) DO UPDATE SET opens = excluded.opens, name = excluded.name""",
+            self.bank, key, name or key.capitalize(), opens)
+        for column, value in more.items():
+            self.q(f"UPDATE institution.department SET {column} = %s WHERE institution_id = %s AND key = %s",
+                   json.dumps(value) if isinstance(value, dict) else value, self.bank, key)
+        self.q("DELETE FROM institution.department_member WHERE department_id = (SELECT id FROM institution.department WHERE institution_id = %s AND key = %s)", self.bank, key)
+        for member, role in people.items():
+            self.q("""INSERT INTO institution.department_member (department_id, institution_id, member_id, role)
+                      SELECT id, institution_id, %s, %s FROM institution.department WHERE institution_id = %s AND key = %s""", member, role, self.bank, key)
+
+    def opens(self, member: str, *modules: str, products: list[str] | None = None) -> None:
+        """What one person opens, through the department they have to themselves."""
+        self.q("UPDATE institution.department SET opens = %s, products = %s::uuid[] WHERE key = %s AND id IN (SELECT department_id FROM institution.department_member WHERE member_id = %s)",
+               list(modules), products, self.key[member], member)
+
+    def admin(self, *members: str) -> None:
+        self.q("UPDATE institution.member SET is_primary_admin = true WHERE id = ANY (%s::uuid[])", list(members))
+
+    def role(self, member: str, role: str) -> None:
+        self.q("UPDATE institution.department_member SET role = %s WHERE member_id = %s", role, member)
 
     def new_request(self, rid: str, country: str = "MU", currency: str = "MUR") -> None:
         self.q(
@@ -266,13 +276,9 @@ def test_unlicensed_product_refused_at_submission(w: World) -> None:
     w.refused(lambda: w.submit(w.payload()), "not licensed for Home Loan")
 
 
-def test_product_scope_of_the_group_applies(w: World) -> None:
-    w.q(
-        """UPDATE institution."group" SET product_scope = %s::uuid[] WHERE created_by = %s""",
-        [str(uuid.uuid4())],
-        w.maker,
-    )
-    w.refused(lambda: w.submit(w.payload()), "does not price this product")
+def test_products_of_the_department_apply(w: World) -> None:
+    w.opens(w.maker, "inst:marketplace", "inst:bids", products=[str(uuid.uuid4())])
+    w.refused(lambda: w.submit(w.payload()), "None of your departments prices this product")
 
 
 def test_one_offer_waiting_per_request(w: World) -> None:

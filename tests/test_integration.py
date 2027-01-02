@@ -434,51 +434,39 @@ class TestPortalBidding:
 @requires_portal
 class TestPortalMakerChecker:
 
+    @staticmethod
+    def _ask(cur) -> tuple[str, str]:
+        """A new department, asked for by whoever is signed in: (its key, the request)."""
+        key = "zz_" + uuid.uuid4().hex[:6]
+        doc = {"key": key, "name": key, "about": "", "opens": ["inst:dashboard"], "products": None,
+               "people": [], "give": "open", "see": "bank", "offer": "anyone", "tell": "owner",
+               "auto": True, "late": None}
+        return key, scalar(cur, """
+            SELECT institution.submit_for_approval(
+              'departments.change', 'departments', NULL, %s::jsonb)
+        """, (json.dumps({"save": [doc], "remove": []}),))
+
     def test_submit_then_approve_by_different_member(self):
         """Full loop: a maker submits, a different member approves, it executes."""
         with rolled_back_tx(PORTAL_DSN) as cur:
-            maker_id  = str(uuid.uuid4())
-            maker_uid = str(uuid.uuid4())
-            cur.execute("""
-                INSERT INTO institution.member
-                  (id, institution_id, auth_user_id, email, full_name, role,
-                   is_primary_admin, active)
-                VALUES (%s,%s,%s,'mk@z.mu','MK','member',false,true)
-            """, (maker_id, MCB_INSTITUTION_ID, maker_uid))
-
-            become_authenticated(cur, sub=maker_uid,
-                                 institution_id=MCB_INSTITUTION_ID)
-            slug      = "zz_grp_" + uuid.uuid4().hex[:6]
-            action_id = scalar(cur, """
-                SELECT institution.submit_for_approval(
-                  'group.create','group', gen_random_uuid(),
-                  %s::jsonb)
-            """, (json.dumps({"slug": slug, "label": "ZZ",
-                              "module_permissions": []}),))
+            _, maker_uid = add_member(cur, admin=True)
+            become_authenticated(cur, sub=maker_uid, institution_id=MCB_INSTITUTION_ID)
+            key, action_id = self._ask(cur)
             assert action_id is not None
 
-            become_authenticated(cur, sub=MCB_ADMIN_AUTH_UID,
-                                 institution_id=MCB_INSTITUTION_ID)
+            become_authenticated(cur, sub=MCB_ADMIN_AUTH_UID, institution_id=MCB_INSTITUTION_ID)
             cur.execute("SELECT institution.approve_action(%s, 'ok')", (action_id,))
-
-            status = scalar(cur,
-                "SELECT status FROM governance.action WHERE id = %s", (action_id,))
-            assert status == "approved"
-            grp_count = scalar(cur,
-                "SELECT count(*) FROM institution.\"group\" WHERE slug = %s", (slug,))
-            assert grp_count == 1
+            assert scalar(cur, "SELECT status FROM governance.action WHERE id = %s",
+                          (action_id,)) == "approved"
+            assert scalar(cur, "SELECT count(*) FROM institution.department WHERE key = %s",
+                          (key,)) == 1
 
     def test_maker_cannot_approve_own_action(self):
         """Four-eyes control: the maker is blocked from approving their own action."""
         with rolled_back_tx(PORTAL_DSN) as cur:
             become_authenticated(cur, sub=MCB_ADMIN_AUTH_UID,
                                  institution_id=MCB_INSTITUTION_ID)
-            slug      = "zz_self_" + uuid.uuid4().hex[:6]
-            action_id = scalar(cur, """
-                SELECT institution.submit_for_approval(
-                  'group.create','group', gen_random_uuid(), %s::jsonb)
-            """, (json.dumps({"slug": slug, "label": "ZZ",
-                              "module_permissions": []}),))
+            _, action_id = self._ask(cur)
             with pytest.raises(psycopg2.Error):
                 cur.execute("SELECT institution.approve_action(%s, 'self')",
                             (action_id,))
@@ -488,12 +476,7 @@ class TestPortalMakerChecker:
         with rolled_back_tx(PORTAL_DSN) as cur:
             become_authenticated(cur, sub=MCB_ADMIN_AUTH_UID,
                                  institution_id=MCB_INSTITUTION_ID)
-            slug      = "zz_exp_" + uuid.uuid4().hex[:6]
-            action_id = scalar(cur, """
-                SELECT institution.submit_for_approval(
-                  'group.create','group', gen_random_uuid(), %s::jsonb)
-            """, (json.dumps({"slug": slug, "label": "ZZ",
-                              "module_permissions": []}),))
+            _, action_id = self._ask(cur)
             # Force expires_at into the past. As the SETUP role: bank users may
             # not edit approval records at all (db/040), which is the point.
             cur.execute("RESET ROLE")

@@ -298,7 +298,7 @@ def get_pipeline(
              AND psi.status NOT IN ('completed','skipped'))  AS sla_breached,
             psd.alongside,
             marketplace.left_out(psi.id) AS left_out,
-            institution.department_of(institution.live_departments(CAST(:iid AS uuid)), COALESCE(psi.department_key, psd.department_key)) ->> 'name' AS department,
+            (SELECT d.name FROM institution.department d WHERE d.institution_id = CAST(:iid AS uuid) AND d.key = COALESCE(psi.department_key, marketplace.step_department(psi.id))) AS department,
             marketplace.step_work(CAST(:me AS uuid), psi.id) AS work,
             -- documents placeholder (extend when doc uploads are wired in)
             '[]'::jsonb AS documents
@@ -549,7 +549,7 @@ def _submit_for_credit_approval(
                cp.code AS product_code, cp.label AS product_label,
                COALESCE(r.currency, cp.currency, 'MUR') AS currency, COALESCE(r.home_rate, 1) AS home_rate,
                institution.client_tier(lp.institution_id, r.id) AS client_tier,
-               rs.section_key, rs.section_name,
+               od.key AS department_key, od.name AS department_name,
                r.params ->> 'collateral_type' AS collateral_type,
                marketplace.client_names(ba.full_name, ba.co_applicants) AS borrower_name
         FROM marketplace.loan_pipeline lp
@@ -557,8 +557,8 @@ def _submit_for_credit_approval(
         LEFT JOIN catalog.product cp ON cp.id = r.product_id
         LEFT JOIN marketplace.bid_acceptance ba
                ON ba.request_id = lp.request_id AND ba.institution_id = lp.institution_id
-        LEFT JOIN marketplace.request_section rs
-               ON rs.request_id = lp.request_id AND rs.institution_id = lp.institution_id
+        LEFT JOIN institution.department od
+               ON od.institution_id = lp.institution_id AND od.key = marketplace.offer_department(lp.id)
         WHERE lp.id = :pid
     """), {"pid": pipeline_id})) or {}
 
@@ -573,7 +573,7 @@ def _submit_for_credit_approval(
     params = doa.facility(
         amount=home_amount,
         currency=deal.get("currency"), risk_tier=tier.get("code"), weakest=tier.get("weakest") or "D",
-        section=deal.get("section_key"),
+        department=deal.get("department_key"),
         product_type=deal.get("product_code"), secured=secured,
         tenor_months=deal.get("deal_term_months"),
     )
@@ -595,7 +595,7 @@ def _submit_for_credit_approval(
         "currency": deal.get("currency"),
         "risk_tier": tier.get("code"),
         "risk_tier_name": tier.get("name"),
-        "section": deal.get("section_name"),
+        "department": deal.get("department_name"),
         "secured": secured,
         "product_code": deal.get("product_code"),
         "product_label": deal.get("product_label"),
@@ -659,8 +659,9 @@ def _own_deal(conn: Session, institution_id: str | None, pipeline_id: str, stage
 class OwnerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    what: Literal["take", "give", "put_back"]
+    what: Literal["take", "give", "put_back", "move"]
     member_id: UUID | None = None
+    department: str | None = Field(default=None, max_length=40)     # to move: one the workflow names for this stage
     reason: str | None = Field(default=None, max_length=300)
 
 
@@ -675,31 +676,36 @@ class SendBackBody(BaseModel):
 
 
 @router.get("/{pipeline_id}/stages/{stage_id}/people", dependencies=_READS)
-def stage_people(pipeline_id: UUID, stage_id: UUID, claims: dict = Depends(current_claims)) -> list[dict]:
-    """The people of the stage's department (without one: everybody who works on deals), and what each has."""
+def stage_people(pipeline_id: UUID, stage_id: UUID, claims: dict = Depends(current_claims)) -> dict:
+    """people: who works in the stage's department (without one: everybody who works on deals), and what each has.
+    departments: the others that the workflow lets do this stage."""
     with service_session() as conn:
         _own_deal(conn, claims.get("institution_id"), str(pipeline_id), str(stage_id))
-        return _rows(conn.execute(text("""
-            SELECT m.id::text AS id, COALESCE(m.full_name, m.email) AS name, s.owner_id = m.id AS has_it,
+        people = _rows(conn.execute(text("""
+            SELECT m.id::text AS id, COALESCE(NULLIF(btrim(m.full_name), ''), m.email) AS name, dm.role, s.owner_id = m.id AS has_it,
                    institution.is_away(m.id) AS away, institution.can_work_on(m.id, l.id) AS can,
                    (SELECT count(*) FROM marketplace.pipeline_stage_instance x JOIN marketplace.loan_pipeline y ON y.id = x.pipeline_id AND y.status = 'active'
                      WHERE x.owner_id = m.id AND x.status = 'active')::int AS waiting
               FROM marketplace.pipeline_stage_instance s JOIN marketplace.loan_pipeline l ON l.id = s.pipeline_id
-              CROSS JOIN LATERAL (SELECT institution.department_of(institution.live_departments(l.institution_id), s.department_key) AS dept) d
+              LEFT JOIN institution.department d ON d.institution_id = l.institution_id AND d.key = s.department_key AND d.removed_at IS NULL
               JOIN institution.member m ON m.institution_id = l.institution_id AND m.active AND m.deactivated_at IS NULL
-             WHERE s.id = CAST(:sid AS uuid) AND CASE WHEN d.dept IS NULL THEN institution.can_work_on(m.id, l.id) ELSE institution.in_department(d.dept, m.id) END
+              LEFT JOIN institution.department_member dm ON dm.department_id = d.id AND dm.member_id = m.id
+             WHERE s.id = CAST(:sid AS uuid) AND CASE WHEN d.id IS NULL THEN institution.can_work_on(m.id, l.id) ELSE dm.role <> 'looks' END
              ORDER BY 2
         """), {"sid": str(stage_id)}))
+        others = _rows(conn.execute(text("SELECT key, name FROM marketplace.step_targets(CAST(:sid AS uuid))"), {"sid": str(stage_id)}))
+    return {"people": people, "departments": others}
 
 
 @router.post("/{pipeline_id}/stages/{stage_id}/owner", dependencies=_WRITES)
 def stage_owner(pipeline_id: UUID, stage_id: UUID, body: OwnerBody, claims: dict = Depends(current_claims)) -> dict:
-    """Takes effect at once, and is kept in the deal's history."""
+    """Takes effect at once, and is kept in the deal's history. The deadline does not start again."""
     with service_session() as conn:
         _own_deal(conn, claims.get("institution_id"), str(pipeline_id), str(stage_id))
         try:
-            conn.execute(text("SELECT marketplace.step_act(CAST(:me AS uuid), CAST(:sid AS uuid), :what, CAST(:to AS uuid), :why)"),
-                         {"me": claims.get("member_id"), "sid": str(stage_id), "what": body.what, "to": str(body.member_id) if body.member_id else None, "why": body.reason})
+            conn.execute(text("SELECT marketplace.step_act(CAST(:me AS uuid), CAST(:sid AS uuid), :what, CAST(:to AS uuid), :why, :department)"),
+                         {"me": claims.get("member_id"), "sid": str(stage_id), "what": body.what, "to": str(body.member_id) if body.member_id else None,
+                          "why": body.reason, "department": body.department})
         except DBAPIError as exc:
             conn.rollback()
             raise refusal(exc) from exc

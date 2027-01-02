@@ -4,8 +4,8 @@ from __future__ import annotations
 
 # Routing refuses an approval that nobody other than the submitter could approve.
 NO_APPROVER_MESSAGE = (
-    "Nobody else can approve this yet. Give a colleague the required role "
-    "(or committee seat) under Setup > Team, then submit again."
+    "Nobody else can approve this yet. Add a checker or head to that department, or a seat to "
+    "the committee, under Setup, then submit again."
 )
 
 

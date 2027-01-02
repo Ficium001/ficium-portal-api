@@ -46,6 +46,29 @@ def full_bank(bank: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     return bank
 
 
+def test_somebody_who_only_looks_changes_nothing(full_bank: Any, api: Any) -> None:
+    """Every route that writes, asked by a person whose department only lets them look. Refused before
+    anything else is read, except what is their own or changes nothing."""
+    full_bank.department("staff", ["inst:settings", "inst:marketplace", "inst:pipeline", "inst:team"], sam="looks")
+    allowed, asked = [], 0
+    try:
+        for path, operations in main.app.openapi()["paths"].items():
+            if path in BANK_API or path.startswith(("/integration/", "/internal/", "/health", "/esign/public/", "/access-requests")):
+                continue
+            url = re.sub(r"\{(\w+)\}", lambda m: "PLR" if m[1] == "code" else str(uuid.uuid4()), path)
+            for method in {"post", "put", "patch", "delete"} & set(operations):
+                r = api("sam").delete(url) if method == "delete" else getattr(api("sam"), method)(url, json={})
+                asked += 1
+                if not (r.status_code == 403 and "You only look" in r.text):
+                    allowed.append(path)
+    finally:
+        full_bank.department("staff", ["inst:settings"], sam="works")
+    assert asked > 110
+    assert sorted(set(allowed)) == [
+        "/approval-engine/doa-rules/simulate", "/institution/client-tiers/preview", "/institution/departments/check", "/institution/work/preview",
+        "/marketplace/quote", "/notifications/emails", "/notifications/mark-all-read", "/notifications/{notification_id}/mark-read", "/v1/autobid/rules/preview"]
+
+
 def test_every_read_answers(full_bank: Any, api: Any) -> None:
     reads = _reads()
     assert len(reads) > 80, "the route list came out short"

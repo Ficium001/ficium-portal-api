@@ -46,6 +46,7 @@ Ficium-Signature: t=1764150000,v1=5d2a…
     "allocation_mode": null,
     "test": false,
     "client_tier": { "source": "bank", "code": "B", "name": "Strong" },
+    "department": { "key": "retail", "name": "Retail", "owner": "Anjali Doe" },
     "section": { "key": "retail", "name": "Retail", "owner": "Anjali Doe" },
     "facts": {
       "product": "personal_loan", "amount": 500000, "term_months": 60, "currency": "MUR",
@@ -74,9 +75,10 @@ figure itself is never sent.
 own tiers are in use, a client who fits none of them is never bid on automatically, and your engine
 is not asked: a person decides.
 
-`section` is where the request went inside your bank and who looks after it (Setup › Sections); null
-without sections. The key is also in the facts, so a rule can price one section only. A section can
-refuse automatic offers: your engine is then not asked.
+`department` is where the request went inside your bank and who looks after it (Setup › Workflows);
+null if your requests go to one shared list. The key is also in the facts, so a rule can price one
+department only. A department can refuse automatic offers: your engine is then not asked. `section` is
+the same as `department`, under its older name.
 
 `dsr_post_pct` is the client's debt ratio with this loan. With *Rules, then your engine* it is worked
 out at your winning rule's price, interest included. In every other case nobody has named a rate yet,

@@ -62,7 +62,7 @@ def t(a: Flow, monkeypatch: pytest.MonkeyPatch) -> Flow:
         monkeypatch.setattr(m, "service_session", bids.service_session)
     monkeypatch.setattr(entitlements, "resolve_entitlement", lambda iid, module: None)     # the bank has every module
     _access(a, maker=["inst:marketplace", "inst:bids", "inst:pipeline", "inst:approvals", "inst:products", "inst:autobid"],
-            checker=["inst:bid_approval", "inst:products", "inst:pipeline", "inst:approvals"])
+            checker=["inst:bids", "inst:products", "inst:pipeline", "inst:approvals"])
     return a
 
 
@@ -161,7 +161,6 @@ def test_credit_approval_reads_the_same_tiers(t: Flow) -> None:
     _live(t)
     _says(t, dsr_post_pct=90)       # in none of the bank's tiers
     w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id = %s", w.checker)
     _rule(t, 10, '{"risk_tiers": ["C"]}', _chain(t, "Weakest"))
     _rule(t, 9999, "{}", _chain(t, "Everything else"))
     pid = _win(t)

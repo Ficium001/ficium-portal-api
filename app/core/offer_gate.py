@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (SQL reads better on one line)
 """
 Server-side gate for sending a deal's documents for signature.
 
@@ -27,6 +28,8 @@ from datetime import datetime
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from .db import service_session
 
 # Template category -> e-sign envelope type. Anything that binds the bank to
 # lend is an offer. Deal envelopes are gated regardless; this is the label.
@@ -62,22 +65,32 @@ def _when(ts: datetime | None) -> str:
     return ts.strftime("%d %b %Y %H:%M UTC") if ts else ""
 
 
-def _approver_text(conn: Session, institution_id: str, stage) -> str:
-    if stage.committee_name:
-        return f"the {stage.committee_name} committee"
-    role = stage.approver_role
-    if not role:
-        return "an eligible approver"
-    names = [r.full_name for r in conn.execute(text("""
-        SELECT full_name FROM institution.member
-        WHERE institution_id = CAST(:iid AS uuid) AND active AND member_role = :role
-          AND full_name IS NOT NULL
-        ORDER BY full_name LIMIT 3
-    """), {"iid": str(institution_id), "role": role}).fetchall()]
-    if not names:
-        return (f"a member with the '{role}' role — nobody on your team has that "
-                f"role yet, so add one under Team")
-    return f"{' or '.join(names)} ('{role}' role)"
+def _waiting_at(institution_id: str, instance_id: object, pipeline_id: str) -> str:
+    """The step a credit approval waits at, who signs it and by when. Read on the service's session: who is in
+    which department is not for a bank user's own to ask (db/150)."""
+    with service_session() as svc:
+        stage = svc.execute(text("""
+            SELECT si.id, si.seq, si.due_at, sd.name, sd.committee_id, institution.signer_words(sd, CAST(:iid AS uuid), CAST(:pid AS uuid)) AS signer
+              FROM institution.approval_stage_instance si
+              JOIN institution.approval_stage_def sd ON sd.id = si.stage_def_id
+              JOIN institution.approval_instance i ON i.id = si.instance_id AND i.institution_id = CAST(:iid AS uuid)
+             WHERE si.instance_id = :id AND si.status = 'active'
+             ORDER BY si.seq LIMIT 1
+        """), {"id": instance_id, "iid": str(institution_id), "pid": str(pipeline_id)}).fetchone()
+        if stage is None:
+            return "Credit approval is in progress. Try again shortly."
+        who = str(stage.signer)
+        if stage.committee_id is None:
+            names = svc.execute(text("""
+                SELECT coalesce(nullif(btrim(m.full_name), ''), m.email) AS name FROM institution.member m
+                 WHERE m.institution_id = CAST(:iid AS uuid) AND m.active AND m.deactivated_at IS NULL
+                   AND institution.approvals_is_eligible(:stage, m.auth_user_id)
+                 ORDER BY 1 LIMIT 3
+            """), {"iid": str(institution_id), "stage": stage.id}).fetchall()
+            who = (f"{' or '.join(n.name for n in names)} ({who})" if names else
+                   f"{who}, and there is none yet: add one under People and departments")
+    due = f", due {_when(stage.due_at)}" if stage.due_at else ""
+    return f'Waiting for credit approval: step {stage.seq} "{stage.name}" is with {who}{due}.'
 
 
 def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> ApprovalState:
@@ -134,23 +147,7 @@ def deal_approval(conn: Session, institution_id: str, pipeline_id: str) -> Appro
         ))
 
     if inst.status == "in_progress":
-        stage = conn.execute(text("""
-            SELECT si.seq, si.due_at, sd.name, sd.approver_role,
-                   c.name AS committee_name
-            FROM institution.approval_stage_instance si
-            JOIN institution.approval_stage_def sd ON sd.id = si.stage_def_id
-            LEFT JOIN institution.approval_committee c ON c.id = sd.committee_id
-            WHERE si.instance_id = :id AND si.status = 'active'
-            ORDER BY si.seq LIMIT 1
-        """), {"id": inst.id}).fetchone()
-        if stage is None:
-            return ApprovalState("pending", str(inst.id),
-                                 "Credit approval is in progress. Try again shortly.")
-        due = f", due {_when(stage.due_at)}" if stage.due_at else ""
-        return ApprovalState("pending", str(inst.id), (
-            f"Waiting for credit approval: step {stage.seq} \"{stage.name}\" is with "
-            f"{_approver_text(conn, institution_id, stage)}{due}."
-        ))
+        return ApprovalState("pending", str(inst.id), _waiting_at(institution_id, inst.id, pipeline_id))
 
     when = f" on {_when(inst.resolved_at)}" if inst.resolved_at else ""
     return ApprovalState("rejected", str(inst.id), (

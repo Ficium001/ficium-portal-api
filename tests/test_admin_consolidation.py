@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,14 +96,14 @@ def _conn(session):
     return _dep
 
 
-def test_my_group_never_reads_the_retired_admin_tables():
+def test_my_access_never_reads_the_retired_admin_tables(monkeypatch):
     """Ficium staff are not portal members; the old admin_users path (always empty) is gone
-    (db/091). A login with no membership simply has no group."""
+    (db/091). A login with no membership simply opens nothing."""
     session = RecordingSession(_Result(), _Result())
+    monkeypatch.setattr("app.api.members.service_session", lambda: nullcontext(session))
     app.dependency_overrides[current_claims] = _claims()
-    app.dependency_overrides[tenant_conn] = _conn(session)
     try:
-        r = TestClient(app, raise_server_exceptions=False).get("/members/my-group")
+        r = TestClient(app, raise_server_exceptions=False).get("/members/my-access")
     finally:
         app.dependency_overrides.clear()
     assert r.status_code == 200 and r.json() is None

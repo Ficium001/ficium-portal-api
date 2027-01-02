@@ -14,23 +14,20 @@ from app import maintenance
 from app.api import client_wait, deal_tasks, portal_badges
 from app.core import bank_emails, deal_report
 from app.core import deal_tasks as core
+from tests.one_bank import _notices, t  # noqa: F401
 from tests.test_bid_flow_db import Flow, f  # noqa: F401
 from tests.test_bid_rules_db import DSN
-from tests.test_deals_db import _win, d  # noqa: F401
-from tests.test_departments_db import (  # noqa: F401
+from tests.test_deal_steps_db import (  # noqa: F401
     _at,
     _deal,
     _do,
     _id,
-    _live,
-    _policy,
     _s,
     _steps,
-    t,
     x,
 )
+from tests.test_deals_db import _win, d  # noqa: F401
 from tests.test_origination_controls_db import _approve, _ok, _refused, _shown, a, o  # noqa: F401
-from tests.test_sections_db import _notices
 
 pytestmark = pytest.mark.skipif(not DSN, reason="BID_RULES_DSN not set")
 WAIT = "/institution/client-wait"
@@ -47,7 +44,6 @@ def c(x: Flow, monkeypatch: pytest.MonkeyPatch) -> tuple[Flow, str]:
 
     async def post(*_: Any) -> None: ...
     monkeypatch.setattr(core, "send_email", post)
-    _live(x, _policy(x))
     _steps(x, [_s("Client file", "sales", documents=[{"name": "Payslips"}, {"name": "Bank statement"}, {"name": "Photo", "mandatory": False}]), _s("Contract", "legal"), _s("Pay out", "operations")])
     pid = _win(x)
     x.w.q("SELECT marketplace.ensure_deal_documents(%s)", pid)
@@ -112,7 +108,6 @@ def test_a_step_is_with_the_client_until_the_bank_has_something_to_do(c: tuple[F
 
 
 def test_a_paper_the_bank_or_somebody_else_brings_is_not_the_clients_wait(x: Flow) -> None:
-    _live(x, _policy(x))
     _steps(x, [_s("File", "sales", documents=[{"name": "Payslips"}, {"name": "Valuation", "provided_by": "third_party"}]), _s("Pay out", "operations")])
     pid = _win(x)
     x.w.q("SELECT marketplace.ensure_deal_documents(%s)", pid)
@@ -133,7 +128,7 @@ def test_the_banks_clock_stops_if_the_bank_says_so(c: tuple[Flow, str], pause: b
     assert _step(x, pid)["sla_breached"] is not pause
     left = x.w.q("SELECT extract(epoch FROM sla_due_at - now())::int FROM marketplace.pipeline_stage_instance WHERE pipeline_id = %s AND status = 'active'", pid)
     assert abs(left - (86400 if pause else -86400)) < 120
-    took = next(k for k in _ok(x.as_(x.w.head).http.get("/institution/departments/results"))["departments"] if k["key"] == "sales")
+    took = next(k for k in _ok(x.as_(x.w.head).http.get("/institution/departments/results"))["departments"] if k["key"] == "sales")["steps"]
     assert float(took["client_hours"]) == 48.0 and took["late"] == (0 if pause else 1)
 
 
@@ -145,7 +140,7 @@ def test_time_with_the_client_is_not_the_departments(c: tuple[Flow, str]) -> Non
         _review(x, pid, name, "verify")
     x.w.q("UPDATE marketplace.pipeline_stage_instance SET started_at = started_at - interval '5 hours' WHERE pipeline_id = %s AND status = 'active'", pid)
     _ok(_do(x, "sam", pid, "Client file", "advance"))
-    sales = next(k for k in _ok(x.as_(x.w.head).http.get("/institution/departments/results"))["departments"] if k["key"] == "sales")
+    sales = next(k for k in _ok(x.as_(x.w.head).http.get("/institution/departments/results"))["departments"] if k["key"] == "sales")["steps"]
     assert (float(sales["hours"]), float(sales["client_hours"])) == (5.0, 48.0)
 
 

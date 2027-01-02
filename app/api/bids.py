@@ -30,10 +30,10 @@ from ..core.answers import AnswerBody, record_answer
 from ..core.bidding import refusal
 from ..core.counter_offer import eligible, repayment_share
 from ..core.db import service_session
+from ..core.departments import for_bank
 from ..core.fees import FeeStructure
 from ..core.live import require_live
 from ..core.roles import INSTITUTION_ADMIN_ROLES
-from ..core.sections import for_bank
 from ..deps import current_claims, tenant_conn
 
 router = APIRouter(prefix="/marketplace", tags=["bids"])

@@ -109,20 +109,19 @@ def test_a_counter_offer_says_what_the_client_was_told(r: Flow) -> None:
 def test_the_people_deciding_the_credit_can_read_it_without_deals(r: Flow) -> None:
     w = r.w
     w.q("UPDATE institution.pipeline_stage_def SET decision_source = 'internal'")
-    w.q("UPDATE institution.member SET member_role = 'checker' WHERE id IN (%s, %s)", w.checker, w.outsider)
     _rule(r, 1, "{}", _chain(r, "Credit"))
     pid = _win(r)
     stage = _to(r, pid, "board_approval")
-    _access(r, checker=["inst:bid_approval"], outsider=[])
+    _access(r, checker=[], outsider=[])
+    w.role(w.outsider, "checks")                                          # a checker, but of another department
     no = "You need access to Deals"
     for path in ("standing", "report.pdf"):                              # nothing to decide yet
         _refused(r.as_(w.checker).http.get(f"/pipelines/{pid}/{path}"), 403, no)
     _ok(r.as_(w.maker).http.post(f"/pipelines/{pid}/stages/{stage['id']}/advance", json={}))
     said = _standing(r, pid, w.checker)
-    assert "waiting for an approver with the checker role since" in said["headline"]
+    assert "waiting for a checker of Checker since" in said["headline"]
     assert "Home Loan" in _pdf(r, pid, w.checker)
     _refused(r.http.get(f"/pipelines/{pid}"), 403, no)                    # the deal page itself stays closed
-    w.q("UPDATE institution.member SET member_role = 'maker' WHERE id = %s", w.outsider)
     _refused(r.as_(w.outsider).http.get(f"/pipelines/{pid}/report.pdf"), 403, no)
     _access(r, outsider=[CREDIT])                                         # looks after who approves credit
     _standing(r, pid, w.outsider)
@@ -154,7 +153,11 @@ def test_another_bank_and_a_deal_that_does_not_exist(r: Flow) -> None:
     other = w.q("INSERT INTO institution.institution (name, legal_name, institution_type, country, approved, timezone) "
                 "VALUES ('Other', 'Other', 'commercial_bank', 'MUS', true, 'Indian/Mauritius') RETURNING id::text")
     w.q("SET LOCAL session_replication_role = origin")
+    w.q("DELETE FROM institution.department_member WHERE member_id = %s", w.outsider)
     w.q("UPDATE institution.member SET institution_id = %s WHERE id = %s", other, w.outsider)
+    w.q("""WITH d AS (UPDATE institution.department SET institution_id = %s WHERE institution_id = %s AND key = %s RETURNING id, institution_id)
+           INSERT INTO institution.department_member (department_id, institution_id, member_id, role) SELECT id, institution_id, %s, 'works' FROM d""",
+        other, w.bank, w.key[w.outsider], w.outsider)
     for keys, status, words in (([DEALS], 404, "Deal not found"), ([CREDIT], 403, "You need access to Deals")):
         _access(r, outsider=keys)
         for path in ("standing", "report.pdf"):

@@ -74,8 +74,8 @@ INTEREST_PRODUCTS = frozenset({"fixed_deposit"})
 FIELDS: dict[str, str] = {
     # the request
     "product": "str",
-    # The bank's own section it went to (db/141). Left out when the bank has none.
-    "section": "str",
+    # The department of the bank it went to (db/150). Left out when requests go to one shared list.
+    "department": "str",
     "amount": "num",
     "term_months": "num",
     "currency": "str",
@@ -880,18 +880,18 @@ def select_winning_rule(
 
 def vocabulary(
     tiers: Sequence[str] = RISK_TIERS, tier_names: Mapping[str, str] | None = None,
-    sections: Mapping[str, str] | None = None, net_worth_limits: Sequence[int] = (),
+    departments: Mapping[str, str] | None = None, net_worth_limits: Sequence[int] = (),
 ) -> dict[str, Any]:
     """What the portal's rule builder offers: fields, operators, enums, and the bank's tiers."""
     return {
         "fields": [
             {"field": f, "kind": k, "ops": sorted(ops_for(f))} for f, k in FIELDS.items()
-            if f != "section" or sections
+            if f != "department" or departments
         ],
         "products": list(PRODUCT_TYPES),
         "risk_tiers": list(tiers),
         "tier_names": dict(tier_names or {}),
-        "sections": dict(sections or {}),
+        "departments": dict(departments or {}),
         "net_worth_limits": list(net_worth_limits),
         "grid": {"max_bands": MAX_BANDS, "max_term_months": 480},
         "margin_pct": {"min": -50, "max": 50},

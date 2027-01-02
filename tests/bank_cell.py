@@ -55,18 +55,25 @@ class Cell:
     def _seed(self) -> None:
         self.q("INSERT INTO catalog.currency (code, name, symbol) VALUES ('MUR','Rupee','Rs') ON CONFLICT DO NOTHING")
         self.q("INSERT INTO catalog.country (code, name, currency, iso3) VALUES ('MU','Mauritius','MUR','MUS') ON CONFLICT DO NOTHING")
-        family, admins, staff = (str(uuid.uuid4()) for _ in range(3))
+        family = str(uuid.uuid4())
         self.q("INSERT INTO catalog.product_family (id, code, label) VALUES (%s,'cell_family','Loans')", family)
         self.q("INSERT INTO catalog.product (id, family_id, code, label) VALUES (%s,%s,'cell_loan','Personal loan')", self.product, family)
-        for gid, slug, modules in ((admins, "institution_admin", ["inst:settings", "inst:dual_control"]), (staff, "cell_staff", ["inst:settings"])):
-            self.q("INSERT INTO institution.system_group (id, slug, label, module_permissions, created_by) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (slug) DO NOTHING", gid, slug, slug, modules, str(uuid.uuid4()))
+        self.q("INSERT INTO institution.system_group (id, slug, label, module_permissions, created_by) VALUES (%s,'institution_admin','institution_admin','{inst:settings,inst:dual_control}',%s) ON CONFLICT (slug) DO NOTHING", str(uuid.uuid4()), str(uuid.uuid4()))
         admins = self.q("SELECT id::text FROM institution.system_group WHERE slug = 'institution_admin'")
         for bank, name in ((self.a, "Bank A"), (self.b, "Bank B")):
             self.q("INSERT INTO institution.institution (id, name, legal_name, institution_type, country, approved) VALUES (%s,%s,%s,'commercial_bank','MU',true)", bank, name, name)
             self.q("INSERT INTO institution.product_config (institution_id, product_id, enabled) VALUES (%s,%s,true)", bank, self.product)
-        for who, bank, group in (("ann", self.a, admins), ("bob", self.a, admins), ("sam", self.a, staff), ("zoe", self.b, admins)):
+        for who, bank, group in (("ann", self.a, admins), ("bob", self.a, admins), ("sam", self.a, None), ("zoe", self.b, admins)):
             self.q("INSERT INTO institution.member (institution_id, auth_user_id, email, full_name, active, group_id, member_role) VALUES (%s,%s,%s,%s,true,%s,'maker')",
                    bank, self.uid[who], f"{who}@bank.test", who.capitalize(), group)
+        self.department("staff", ["inst:settings"], sam="works")
+
+    def department(self, key: str, opens: list[str], **people: str) -> None:
+        """In bank A: what its people open, and who is in it as what (db/150)."""
+        self.q("INSERT INTO institution.department (institution_id, key, name, opens) VALUES (%s,%s,%s,%s) ON CONFLICT (institution_id, key) DO UPDATE SET opens = excluded.opens", self.a, key, key.capitalize(), opens)
+        for who, role in people.items():
+            self.q("INSERT INTO institution.department_member (department_id, institution_id, member_id, role) SELECT d.id, d.institution_id, m.id, %s FROM institution.department d JOIN institution.member m ON m.auth_user_id = %s "
+                   "WHERE d.institution_id = %s AND d.key = %s ON CONFLICT (department_id, member_id) DO UPDATE SET role = excluded.role", role, self.uid[who], self.a, key)
 
     def audit(self, action: str) -> int:
         return self.q("SELECT count(*) FROM audit.event WHERE action = %s", action)

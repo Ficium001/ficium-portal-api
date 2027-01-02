@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..core.bidding import refusal
 from ..core.db import service_session
+from ..core.departments import refusal as departments_refusal
 from ..core.identity import IdentityError, directory, directory_for, realm_of_institution
 from ..core.observability import describe_error
 from ..core.roles import INSTITUTION_ADMIN_ROLES
@@ -42,13 +43,13 @@ CATEGORY_MODULE: dict[str, str | None] = {
     "benefit":  "inst:benefits",
     "product":  "inst:products",
     "user":     "inst:team",
-    "group":    "inst:team",
+    "departments": None,   # what people open, and who sees which client (db/150)
+    "work":     None,      # which department gets a new request (db/150)
     "api_key":  None,      # db/116
     "webhook":  None,      # db/116
     "approval": None,      # who approves credit (db/122)
     "workflow": None,      # which stages and documents a deal goes through (db/126)
     "sla":      "inst:settings",
-    "sections": None,      # who sees which client (db/141)
     "document": "inst:documents",
     "security": "inst:settings",
     # Switching four-eyes off: only admins see and approve it (db/044).
@@ -301,10 +302,12 @@ def submit_for_approval(
         raise HTTPException(status_code=422, detail="Use /approval-engine for this.")
     if action_category.split(".")[0] == "workflow":
         raise HTTPException(status_code=422, detail="Use /pipelines/templates for this.")
+    if action_category.split(".")[0] in ("departments", "work") or action_category in ("user.create", "user.departments"):
+        raise HTTPException(status_code=422, detail="Use /institution/departments, /institution/work or /members for this.")
 
     # ── Resource lock: block if another pending action exists for this resource ──
     if resource_id:
-        # Extract the domain prefix (e.g. "group" from "group.update_modules")
+        # Extract the domain prefix (e.g. "user" from "user.update")
         domain = action_category.split(".")[0]
         conflict = conn.execute(
             text("""
@@ -390,7 +393,7 @@ def approve_action(
         if "BID_REFUSED: " in msg:
             # db/111: it stopped being an offer the bank can make while it waited.
             raise HTTPException(status_code=409, detail=msg.split("BID_REFUSED: ", 1)[1].split("\n")[0]) from e
-        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: ", "WORKFLOW_REFUSED: ", "TIERS_REFUSED: ", "SECTIONS_REFUSED: ", "DEPARTMENTS_REFUSED: ", "CLIENT_WAIT_REFUSED: ", "WORK_CALENDAR_REFUSED: ", "NET_WORTH_REFUSED: ", "BID_REFUSED: "):
+        for refused in ("INTEGRATION_REFUSED: ", "APPROVAL_REFUSED: ", "WORKFLOW_REFUSED: ", "TIERS_REFUSED: ", "DEPARTMENTS_REFUSED: ", "CLIENT_WAIT_REFUSED: ", "WORK_CALENDAR_REFUSED: ", "NET_WORTH_REFUSED: ", "BID_REFUSED: "):
             if refused in msg:
                 raise HTTPException(status_code=409, detail=msg.split(refused, 1)[1].split("\n")[0]) from e
         raise HTTPException(status_code=400, detail=describe_error(e)) from e
@@ -450,7 +453,7 @@ def provision_user_from_action(
 ) -> dict:
     """
     Provision a new institution user after a user.create action is approved: a Keycloak
-    login (realm `ficium`) and the institution.member row linking it to the bank and group.
+    login and the institution.member row linking it to the bank, with their departments.
     The person sets their own password from Keycloak's emailed link; nobody sees it.
     """
 
@@ -473,27 +476,22 @@ def provision_user_from_action(
 
     payload        = row.payload
     email          = (payload.get("email") or "").strip().lower()
-    username       = (payload.get("username") or "").strip().lower()
     first_name     = (payload.get("first_name") or "").strip()
     last_name      = (payload.get("last_name") or "").strip()
     full_name      = f"{first_name} {last_name}".strip() or email
-    custom_group_id = payload.get("custom_group_id")
-    member_role    = payload.get("member_role", "maker")
+    departments    = payload.get("departments") or []
     institution_id = str(row.institution_id)
 
     if not email:
         raise HTTPException(status_code=400, detail="No email in action payload.")
-    if not username:
-        raise HTTPException(status_code=400, detail="No username in action payload.")
-    if not custom_group_id:
-        raise HTTPException(status_code=400, detail="No custom_group_id in action payload.")
+    if not departments:
+        raise HTTPException(status_code=400, detail="No departments in action payload.")
 
-    return _provision_user_keycloak(conn, action_id, email, full_name, institution_id,
-                                    custom_group_id, member_role)
+    return _provision_user_keycloak(conn, action_id, email, full_name, institution_id, departments)
 
 
 def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_name: str,
-                             institution_id: str, custom_group_id: str, member_role: str) -> dict:
+                             institution_id: str, departments: list[dict]) -> dict:
     """Keycloak mode: the login is a Keycloak user and the new person sets their own
     password from an emailed link. Nobody, the approver included, sees a password.
     Same guard as before: only the approving checker, once (db/043)."""
@@ -519,16 +517,17 @@ def _provision_user_keycloak(conn: Session, action_id: str, email: str, full_nam
         if created:
             # No group_id: the database gives the ordinary one (assign_default_member_group). It used
             # to be institution_admin, and since sign-in moved to Keycloak that group is what makes an
-            # administrator (core/member_context.py): everyone a bank added was one, whatever group
-            # it had chosen for them.
-            svc.execute(text("""
-                INSERT INTO institution.member
-                    (institution_id, auth_user_id, email, full_name, role,
-                     is_primary_admin, active, custom_group_id, member_role)
-                VALUES (:iid, CAST(:uid AS uuid), :email, :full_name, 'member',
-                        false, true, :cgid, :mrole)
-            """), {"iid": institution_id, "uid": uid, "email": email, "full_name": full_name,
-                   "cgid": custom_group_id, "mrole": member_role})
+            # administrator (core/member_context.py): everyone a bank added was one, whatever it had
+            # chosen for them. What they open and do comes from their departments (db/150).
+            member = svc.execute(text("""
+                INSERT INTO institution.member (institution_id, auth_user_id, email, full_name, role, is_primary_admin, active)
+                VALUES (:iid, CAST(:uid AS uuid), :email, :full_name, 'member', false, true) RETURNING id
+            """), {"iid": institution_id, "uid": uid, "email": email, "full_name": full_name}).scalar_one()
+            try:
+                svc.execute(text("SELECT institution.set_departments(CAST(:iid AS uuid), :mid, CAST(:d AS jsonb))"),
+                            {"iid": institution_id, "mid": member, "d": json.dumps(departments)})
+            except DBAPIError as exc:      # one of them went since: nobody is added half
+                raise departments_refusal(exc) from exc
     # Committed. The email goes out after, so it never invites someone who was not added.
     email_sent = _send_setup_email(uid, institution_id, new_user=True)
     return {

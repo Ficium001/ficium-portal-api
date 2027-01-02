@@ -113,7 +113,7 @@ def read_deal(loan_id: Annotated[uuid.UUID, LOAN_ID], claims: dict[str, Any] = D
         stages = conn.execute(text("""
             SELECT s.id AS stage_id, d.stage_key::text AS stage_key, d.label, s.position, s.status::text AS status,
                    d.requires_maker_checker, d.approval_route AS credit_decision,
-                   institution.department_of(institution.live_departments(CAST(:iid AS uuid)), COALESCE(s.department_key, d.department_key)) ->> 'name' AS department, s.started_at, marketplace.due_now(s.sla_due_at, s.client_since, s.client_paused, CAST(:iid AS uuid)) AS due_at, s.completed_at
+                   (SELECT y.name FROM institution.department y WHERE y.institution_id = CAST(:iid AS uuid) AND y.key = COALESCE(s.department_key, marketplace.step_department(s.id))) AS department, s.started_at, marketplace.due_now(s.sla_due_at, s.client_since, s.client_paused, CAST(:iid AS uuid)) AS due_at, s.completed_at
               FROM marketplace.pipeline_stage_instance s JOIN institution.pipeline_stage_def d ON d.id = s.stage_def_id
              WHERE s.pipeline_id = CAST(:id AS uuid) ORDER BY s.position"""), of).mappings().all()
         documents = conn.execute(text("""

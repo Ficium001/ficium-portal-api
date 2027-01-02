@@ -68,16 +68,16 @@ from ..core.bidding import refusal
 from ..core.client_tiers import bank_tiers, tiers_named, unclassified, unknown_tiers
 from ..core.counter_offer import BankLimits
 from ..core.db import service_session
+from ..core.departments import (
+    departments_named,
+    for_bank,
+    no_automatic_offers,
+    that_take_requests,
+    unknown_departments,
+)
 from ..core.entitlements import require_module
 from ..core.net_worth import net_worth_limits, unknown_net_worth
 from ..core.problems import Problem
-from ..core.sections import (
-    for_bank,
-    no_automatic_offers,
-    section_names,
-    sections_named,
-    unknown_sections,
-)
 from ..core.ssrf import WebhookUrlError, validate_webhook_url
 from ..deps import current_claims, tenant_conn
 
@@ -102,7 +102,7 @@ class Member:
         self.id = str(row.member_id)
         self.institution_id = str(row.institution_id)
         self.is_admin = bool(row.is_admin)
-        self.role = row.member_role or "maker"
+        self.checks = bool(row.checks)
         self.modules = list(row.modules or [])
         self.claims = claims
 
@@ -112,7 +112,7 @@ class Member:
 
     @property
     def may_approve(self) -> bool:
-        return self.may_use and (self.is_admin or self.role == "checker")
+        return self.may_use and (self.is_admin or self.checks)
 
 
 def _member(conn: Session, claims: dict[str, Any]) -> Member:
@@ -120,8 +120,11 @@ def _member(conn: Session, claims: dict[str, Any]) -> Member:
         raise HTTPException(status_code=403, detail="No institution context.")
     row = conn.execute(
         text(
-            "SELECT member_id, institution_id, is_admin, member_role, modules "
-            "FROM institution.current_member_ctx_v2()"
+            # checks: a checker or head of a department that opens automatic offers, not of any other.
+            "SELECT c.member_id, c.institution_id, c.is_admin, c.modules, EXISTS ("
+            "  SELECT 1 FROM institution.department_member dm JOIN institution.department d ON d.id = dm.department_id"
+            "   WHERE dm.member_id = c.member_id AND dm.role IN ('checks', 'head') AND 'inst:autobid' = ANY (d.opens)) AS checks "
+            "FROM institution.current_member_ctx_v2() c"
         )
     ).first()
     if row is None:
@@ -253,12 +256,12 @@ def _validate_payload(predicate: Any, action: Any, guardrails: Any) -> None:
 
 
 def _know_tiers(svc: Session, institution_id: str, predicate: Any, action: Any) -> None:
-    """A rule can only name tiers, sections and net worth limits the bank has."""
+    """A rule can only name tiers, departments and net worth limits the bank has."""
     if named := tiers_named(predicate, action):
         if why := unknown_tiers(bank_tiers(svc, institution_id), named):
             raise HTTPException(status_code=422, detail=why)
-    if in_sections := sections_named(predicate):
-        if why := unknown_sections(section_names(svc, institution_id), in_sections):
+    if in_departments := departments_named(predicate):
+        if why := unknown_departments(that_take_requests(svc, institution_id, routed=True), in_departments):
             raise HTTPException(status_code=422, detail=why)
     if why := unknown_net_worth(svc, institution_id, predicate):
         raise HTTPException(status_code=422, detail=why)
@@ -714,7 +717,7 @@ def _preview(svc: Session, institution_id: str, body: PreviewRequest, rows: Any,
     sample: list[dict[str, Any]] = []
     matched, total_amount, priced_n, declined_n = 0, 0.0, 0, 0
     for r in rows:
-        if unclassified(r["client_tier"]) or no_automatic_offers(r["section"]):
+        if unclassified(r["client_tier"]) or no_automatic_offers(r["department"]):
             continue    # as the engine does: a person decides
         facts = build_facts(r)
         limit = limits.get(str(r["product_id"]))
@@ -1015,7 +1018,7 @@ def get_config(
     with service_session() as svc:
         market = _market(svc, m.institution_id)
         tiers = bank_tiers(svc, m.institution_id)
-        sections = section_names(svc, m.institution_id)
+        departments = that_take_requests(svc, m.institution_id, routed=True)
         limits = net_worth_limits(svc, m.institution_id)
     return {
         "config": live,
@@ -1023,7 +1026,7 @@ def get_config(
         "pending_change": p,
         "active_rules": active_rules,
         "me": {"member_id": m.id, "may_approve": m.may_approve, "is_admin": m.is_admin},
-        "vocabulary": {**vocabulary(tiers.codes, tiers.names, sections, limits), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
+        "vocabulary": {**vocabulary(tiers.codes, tiers.names, departments, limits), "product_ids": _product_ids(conn, list(PRODUCT_TYPES))},
         "decision_contract": autobid_decision.CONTRACT,
     }
 
@@ -1372,6 +1375,7 @@ _SAMPLE_REQUEST: dict[str, Any] = {
     "created_at": None,
     "allocation_mode": None,
     "client_tier": {"source": "ficium", "code": "B", "name": None},
+    "department": None,
     "section": None,
     "facts": {
         "product": "personal_loan",
